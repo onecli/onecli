@@ -3,6 +3,7 @@ import type { SessionUserContext } from "./middleware/auth/session";
 import type { AgentSessionPrincipal } from "./services/agent-session-auth";
 import type { CheckedIdentityKey } from "./services/auth-key-check";
 import type { IdentityPrincipal } from "./services/identity-auth";
+import type { SignupCaller } from "./services/agent-signup-service";
 
 export type ApiEnv = {
   Variables: {
@@ -46,5 +47,11 @@ export type ApiEnv = {
      * of looking the key up again. Never read for access on its own.
      */
     checkedIdentityKey?: CheckedIdentityKey;
+    /**
+     * Set on a `/v2` route with `auth: "signupKey"`: the sign-up whose own
+     * key the caller sent, and the key's identity while it has a row. Set
+     * together with `identity` for a key that checked out as one.
+     */
+    signupKey?: SignupCaller;
   };
 };

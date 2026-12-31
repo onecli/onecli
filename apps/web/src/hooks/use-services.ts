@@ -11,6 +11,7 @@ import {
 } from "@tanstack/react-query";
 import { useCallback } from "react";
 import { toast } from "sonner";
+import type { KeyValueInput } from "@/lib/api/v2-sources";
 import { useQueryKeys } from "@/hooks/use-query-keys";
 import { keepPreviousWithin } from "@/lib/api/keep-previous";
 import type { QueryKeys } from "@/lib/api/keys";
@@ -22,16 +23,18 @@ import {
   get,
   list,
   listDeleted,
-  move,
   permissions,
   putPermissions,
+  refreshPermissions,
   remove,
   renameService,
   replaceValue,
   restore,
+  setEnabled,
   setPlainHttp,
   type Service,
   type ServiceDetails,
+  type ServiceListFilter,
   type ServicePermissions,
   type NewKey,
   type PermissionsWrite,
@@ -41,21 +44,24 @@ import { retryUnlessRefused } from "@/lib/screens/refusals";
 
 /**
  * One page of a vault's services (`GET /v2/vaults/{id}/services`). The last page
- * of the SAME vault stays on screen while the next one loads. Another
- * vault's rows never do. `kind`: the services of that kind alone.
+ * of the SAME vault stays on screen while the next one loads (it is marked
+ * `isPlaceholderData`). Another vault's rows never do. `filter`: one kind,
+ * or the keys that read from one secret manager.
  */
 export const useVaultServices = (
   vaultId: string,
   cursor: string | null,
-  kind: Service["kind"] | null = null,
+  filter: ServiceListFilter = {},
+  { enabled = true }: { enabled?: boolean } = {},
 ) => {
   const queryKeys = useQueryKeys();
   const listKey = queryKeys.v2.services.list(vaultId);
   return useQuery<V2Page<Service>>({
-    queryKey: queryKeys.v2.services.page(vaultId, cursor, kind),
-    queryFn: () => list(vaultId, cursor, kind),
+    queryKey: queryKeys.v2.services.page(vaultId, cursor, filter),
+    queryFn: () => list(vaultId, { ...filter, cursor }),
     placeholderData: keepPreviousWithin(listKey),
     retry: retryUnlessRefused,
+    enabled,
   });
 };
 
@@ -63,16 +69,26 @@ export const useVaultServices = (
  * Every service of a vault in one list, read page after page: for a
  * picker, which must show all of what can be ticked. `truncated`: the
  * vault holds more than the most a start takes, and the rest is not here.
+ * `organizationId`: the vault's organization, where the URL names none
+ * (the page that approves a chat app's connection).
  */
-export const useEveryVaultService = (vaultId: string, enabled = true) => {
-  const queryKeys = useQueryKeys();
+export const useEveryVaultService = (
+  vaultId: string,
+  enabled = true,
+  organizationId?: string,
+) => {
+  const queryKeys = useQueryKeys(organizationId);
   return useQuery<{ services: Service[]; truncated: boolean }>({
     queryKey: queryKeys.v2.services.every(vaultId),
     queryFn: async () => {
       const services: Service[] = [];
       let cursor: string | null = null;
       do {
-        const page: V2Page<Service> = await list(vaultId, cursor);
+        const page: V2Page<Service> = await list(
+          vaultId,
+          { cursor },
+          organizationId,
+        );
         services.push(...page.data);
         cursor = page.nextCursor;
       } while (cursor !== null && services.length < SESSION_SERVICES_MAX);
@@ -80,6 +96,34 @@ export const useEveryVaultService = (vaultId: string, enabled = true) => {
         services: services.slice(0, SESSION_SERVICES_MAX),
         truncated: cursor !== null || services.length > SESSION_SERVICES_MAX,
       };
+    },
+    retry: retryUnlessRefused,
+    enabled,
+  });
+};
+
+/**
+ * Every app of a vault, every page, with no limit: a vault holds few, and
+ * a missing one must mean it is not there (an agent's connect link reads
+ * it to send a person to the account it already has, and the reconnect
+ * notice to name each app that needs a sign-in).
+ */
+export const useEveryVaultApp = (vaultId: string, enabled = true) => {
+  const queryKeys = useQueryKeys();
+  return useQuery<Service[]>({
+    queryKey: queryKeys.v2.services.everyApp(vaultId),
+    queryFn: async () => {
+      const services: Service[] = [];
+      let cursor: string | null = null;
+      do {
+        const page: V2Page<Service> = await list(vaultId, {
+          cursor,
+          kind: "app",
+        });
+        services.push(...page.data);
+        cursor = page.nextCursor;
+      } while (cursor !== null);
+      return services;
     },
     retry: retryUnlessRefused,
     enabled,
@@ -137,9 +181,9 @@ export const useServicePermissions = (id: string) => {
 };
 
 /**
- * What a service write makes stale: every service list and service (a move changes
- * two vaults), every permission (a move resets them) and the vaults, whose
- * rows count their services.
+ * What a service write or an app's sign-in makes stale: every service list
+ * and service, every permission and the vaults, whose rows count their
+ * services.
  */
 const afterServiceWrite = (queryClient: QueryClient, queryKeys: QueryKeys) =>
   Promise.all([
@@ -151,9 +195,9 @@ const afterServiceWrite = (queryClient: QueryClient, queryKeys: QueryKeys) =>
   ]);
 
 /**
- * A service that left a vault (moved, deleted, or a shared one taken away)
- * left every session that could use it. So what the sessions list, count
- * and offer is asked again.
+ * A service that left a vault (deleted, or a shared one taken away) left
+ * every session that could use it. So what the sessions list, count and
+ * offer is asked again.
  */
 export const sessionReadsStale = (
   queryClient: QueryClient,
@@ -164,33 +208,29 @@ export const sessionReadsStale = (
   });
 
 /**
- * The three writes show their own refusals where they were made (the
- * person is looking there), so none of them toasts an error. The server
- * drops the changed vaults from the gateway itself, both of them on a
- * move: the screen calls `/v2` only.
+ * A key added, deleted, brought back or given a new value may start or stop
+ * reading from a source, and each vault's sources list counts the keys that
+ * use it (`usedBy`). So every vault's sources list is asked again (only the
+ * one on screen refetches), and never a source's entries or live state.
  */
-export const useMoveService = () => {
-  const queryKeys = useQueryKeys();
-  const queryClient = useQueryClient();
-  return useMutation<Service, Error, { id: string; vaultId: string }>({
-    mutationFn: ({ id, vaultId }) => move(id, vaultId),
-    onSuccess: async (moved) => {
-      toast.success("Service moved");
-      queryClient.setQueryData(queryKeys.v2.services.detail(moved.id), moved);
-      await Promise.all([
-        afterServiceWrite(queryClient, queryKeys),
-        sessionReadsStale(queryClient, queryKeys),
-      ]);
-    },
+const sourceListsStale = (queryClient: QueryClient, queryKeys: QueryKeys) => {
+  const list = queryKeys.v2.sources.list("");
+  return queryClient.invalidateQueries({
+    queryKey: queryKeys.v2.sources.root(),
+    predicate: ({ queryKey }) =>
+      queryKey.length === list.length && queryKey.at(-1) === list.at(-1),
   });
 };
 
 /**
- * Gives a service a new name. The refusal (a name another service in the vault
- * has) shows in the dialog: no toast for it. The answer is what is stored
- * now, so the page shows it without asking again, keeping the extras the
- * read gave (`sentAs`, `addedBy`); the lists are asked again. The vaults
- * are left alone: a rename changes no count.
+ * Gives a service a new name. A service write shows its own refusal where
+ * it was made (the person is looking there), so none of them toasts an
+ * error, and the server drops the changed vault from the gateway itself:
+ * the screen calls `/v2` only. Here the refusal (a name another service in
+ * the vault has) shows in the dialog. The answer is what is stored now, so
+ * the page shows it without asking again, keeping the extras the read gave
+ * (`sentAs`, `addedBy`); the lists are asked again. The vaults are left
+ * alone: a rename changes no count.
  */
 export const useRenameService = () => {
   const queryKeys = useQueryKeys();
@@ -222,14 +262,14 @@ export interface CreateServiceInput {
  * What every way into a vault does once the service is there (a key, an
  * account sign-in, an app connect): one toast, the service in the cache, and
  * the lists and the vaults' counts asked for again, so they show it
- * without a reload.
+ * without a reload. `quiet`: no toast, for a page that says it itself.
  */
-export const useServiceAdded = () => {
+export const useServiceAdded = ({ quiet = false } = {}) => {
   const queryKeys = useQueryKeys();
   const queryClient = useQueryClient();
   return useCallback(
     async (service: Service, vaultName: string) => {
-      toast.success(`Added to ${vaultName}`);
+      if (!quiet) toast.success(`Added to ${vaultName}`);
       queryClient.setQueryData(
         queryKeys.v2.services.detail(service.id),
         service,
@@ -243,7 +283,7 @@ export const useServiceAdded = () => {
         }),
       ]);
     },
-    [queryClient, queryKeys],
+    [queryClient, queryKeys, quiet],
   );
 };
 
@@ -251,15 +291,21 @@ export const useServiceAdded = () => {
  * Adds a key to a vault. Its input holds the key's value, so the finished
  * call is dropped from memory at once (`gcTime: 0`) and nothing of the
  * input is put in the query cache: only the API's answer is, and that has
- * no field for a value.
+ * no field for a value. `quiet`: no toast, for a page that says it itself.
  */
-export const useCreateService = () => {
-  const added = useServiceAdded();
+export const useCreateService = ({ quiet = false } = {}) => {
+  const queryKeys = useQueryKeys();
+  const queryClient = useQueryClient();
+  const added = useServiceAdded({ quiet });
   return useMutation<Service, Error, CreateServiceInput>({
     mutationFn: ({ vaultId, key, idempotencyKey }) =>
       create(vaultId, key, idempotencyKey),
     gcTime: 0,
-    onSuccess: (made, { vaultName }) => added(made, vaultName),
+    onSuccess: (made, { vaultName }) =>
+      Promise.all([
+        added(made, vaultName),
+        sourceListsStale(queryClient, queryKeys),
+      ]),
   });
 };
 
@@ -283,6 +329,7 @@ export const useDeleteService = () => {
           queryKey: queryKeys.v2.vaults.root(),
         }),
         sessionReadsStale(queryClient, queryKeys),
+        sourceListsStale(queryClient, queryKeys),
       ]);
     },
   });
@@ -331,7 +378,10 @@ export const useRestoreService = () => {
         queryKeys.v2.services.detail(restored.id),
         restored,
       );
-      await afterServiceWrite(queryClient, queryKeys);
+      await Promise.all([
+        afterServiceWrite(queryClient, queryKeys),
+        sourceListsStale(queryClient, queryKeys),
+      ]);
     },
   });
 };
@@ -349,6 +399,43 @@ export const useDestroyService = () => {
       toast.success("Service deleted forever");
       await queryClient.invalidateQueries({
         queryKey: queryKeys.v2.services.lists(),
+      });
+    },
+  });
+};
+
+/**
+ * What an app's sign-in can change, read again: the services (a row drops
+ * its "Sign in again", and can use more tools), their permissions, and the
+ * vaults, which say whether an app still needs a sign-in. A connect window
+ * that stays open after a partial sign-in can answer more than once, and
+ * each answer needs this.
+ */
+export const useSignedInAgain = () => {
+  const queryKeys = useQueryKeys();
+  const queryClient = useQueryClient();
+  return useCallback(
+    () => void afterServiceWrite(queryClient, queryKeys),
+    [queryClient, queryKeys],
+  );
+};
+
+/**
+ * Reads again from the app what a service's key may do, after its
+ * permissions were changed there. The answer is what is kept now, so the
+ * tab shows it without asking again. A refusal is the caller's to say: it
+ * knows the app's name.
+ */
+export const useRefreshServicePermissions = () => {
+  const queryKeys = useQueryKeys();
+  const queryClient = useQueryClient();
+  return useMutation<ServicePermissions, Error, string>({
+    mutationFn: refreshPermissions,
+    onSuccess: async (read, id) => {
+      queryClient.setQueryData(queryKeys.v2.permissions.detail(id), read);
+      // The service's row and page carry a summary of these.
+      await queryClient.invalidateQueries({
+        queryKey: queryKeys.v2.services.root(),
       });
     },
   });
@@ -401,9 +488,28 @@ export const useSetServicePlainHttp = () => {
   });
 };
 
+/**
+ * Turns a service back on for agent sessions. The refusal shows where the
+ * button was pressed: no toast for it. The API flushes the vault from the
+ * gateway itself.
+ */
+export const useTurnOnService = () => {
+  const queryKeys = useQueryKeys();
+  const queryClient = useQueryClient();
+  return useMutation<Service, Error, { id: string }>({
+    mutationFn: ({ id }) => setEnabled(id, true),
+    onSuccess: async (saved) => {
+      queryClient.setQueryData(queryKeys.v2.services.detail(saved.id), saved);
+      await queryClient.invalidateQueries({
+        queryKey: queryKeys.v2.services.root(),
+      });
+    },
+  });
+};
+
 export interface ReplaceServiceValueInput {
   id: string;
-  value: string;
+  value: KeyValueInput;
   /** The version the person read, sent as If-Match. */
   version: number;
 }
@@ -424,9 +530,12 @@ export const useReplaceServiceValue = () => {
     onSuccess: async (saved) => {
       toast.success("Value replaced");
       queryClient.setQueryData(queryKeys.v2.services.detail(saved.id), saved);
-      await queryClient.invalidateQueries({
-        queryKey: queryKeys.v2.services.root(),
-      });
+      await Promise.all([
+        queryClient.invalidateQueries({
+          queryKey: queryKeys.v2.services.root(),
+        }),
+        sourceListsStale(queryClient, queryKeys),
+      ]);
     },
   });
 };

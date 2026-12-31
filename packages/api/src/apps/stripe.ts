@@ -1,3 +1,4 @@
+import { ConnectInputError } from "./connect-input-error";
 import type { AppDefinition } from "./types";
 
 /**
@@ -37,12 +38,12 @@ const resolveMetadata = async (
   const apiKey = fields.apiKey?.trim() ?? "";
 
   if (PUBLISHABLE_KEY.test(apiKey)) {
-    throw new Error(
+    throw new ConnectInputError(
       "That's a publishable key (pk_…), which can't read or change account data. Use a restricted key (rk_…) from the API keys page instead.",
     );
   }
   if (!USABLE_KEY.test(apiKey)) {
-    throw new Error(
+    throw new ConnectInputError(
       "That doesn't look like a Stripe API key. Create a restricted key (rk_…) on the API keys page in your Stripe Dashboard.",
     );
   }
@@ -107,6 +108,7 @@ const resolveMetadata = async (
   return {
     ...fallback,
     accountId: account.id,
+    accountName,
     email: account.email,
     // An explicit label wins, so multiple keys for one account stay tellable
     // apart; otherwise fall back to what Stripe calls the account.

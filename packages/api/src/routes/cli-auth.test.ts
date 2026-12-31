@@ -24,14 +24,6 @@ vi.mock("../middleware/auth", () => ({
     },
 }));
 
-const fresh = vi.hoisted(() => ({ ok: true }));
-vi.mock("../lib/recent-sign-in", () => ({
-  requireRecentSignIn: async () =>
-    fresh.ok
-      ? { ok: true }
-      : { ok: false, reason: "reauthentication_required" },
-}));
-
 vi.mock("@onecli/db", () => ({ db: {} }));
 
 // The server's pepper, on unless a test turns it off (the confirm route
@@ -153,7 +145,6 @@ const confirm = (origin?: string) =>
 describe("POST /confirm — origin gate", () => {
   beforeEach(() => {
     confirmCliAuthSession.mockClear();
-    fresh.ok = true;
     pepper.on = true;
   });
   afterEach(() => vi.unstubAllEnvs());
@@ -234,7 +225,6 @@ describe("POST /confirm makes a key", () => {
     auditRows.length = 0;
     firstRunVaultFor.mockReset();
     firstRunVaultFor.mockResolvedValue(null);
-    fresh.ok = true;
     pin();
   });
   afterEach(() => vi.unstubAllEnvs());
@@ -307,16 +297,6 @@ describe("POST /confirm makes a key", () => {
     const res = await confirm();
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ status: "ok" });
-  });
-
-  it("needs a recent sign-in", async () => {
-    fresh.ok = false;
-    const res = await confirm();
-    expect(res.status).toBe(403);
-    expect(await res.json()).toMatchObject({
-      error: { code: "reauthentication_required" },
-    });
-    expect(confirmCliAuthSession).not.toHaveBeenCalled();
   });
 
   it("refuses a body with no code", async () => {

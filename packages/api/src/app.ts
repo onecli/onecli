@@ -20,6 +20,7 @@ import type { ApiHooks } from "./hooks";
 import { installLegacyProjectCompat } from "./lib/legacy-project-compat";
 import { errorHandler, notFoundHandler } from "./middleware/error-handler";
 import { mountV2 } from "./lib/openapi/mount";
+import { mcpRoutes } from "./mcp/routes";
 import { API_V1_PREFIX, API_V2_PREFIX } from "./lib/api-surface";
 import { failureAudit } from "./middleware/failure-audit";
 import {
@@ -60,8 +61,6 @@ import { alwaysAllowRoutes } from "./routes/always-allow";
 import { orgSecretRoutes } from "./routes/org-secrets";
 import { orgConnectionRoutes } from "./routes/org-connections";
 import { orgAppRoutes, orgAppRoutesLegacy } from "./routes/org-apps";
-import { initSessionFreshness } from "./providers/session-freshness";
-import type { SessionFreshness } from "./providers/session-freshness";
 
 /**
  * Host-level overrides of the edition defaults. Every provider seam resolves
@@ -86,11 +85,6 @@ export interface CreateApiAppOptions {
    * onprem: group rules need the build's access check). */
   ruleActionGate?: RuleActionGate;
   sessionHooks?: Partial<SessionHooks>;
-  /**
-   * Where "confirm it's you" is read and recorded for this host's sign-in.
-   * No value: nothing counts as recent, so keys cannot be made.
-   */
-  sessionFreshness?: SessionFreshness;
   version?: string;
   /**
    * What this build adds to the shared API, routes included (`hooks.routes`,
@@ -111,13 +105,11 @@ export const createApiApp = (
   if (options?.policyValidator) initPolicyValidator(options.policyValidator);
   if (options?.ruleActionGate) initRuleActionGate(options.ruleActionGate);
   if (options?.sessionHooks) initSessionHooks(options.sessionHooks);
-  if (options?.sessionFreshness) {
-    initSessionFreshness(options.sessionFreshness);
-  }
 
-  // One router, two surfaces (`API_SURFACE_PREFIXES`). `/v1` is the clone
-  // below, unchanged. `/v2` is mounted on the root and shares the router, so
-  // this app's fetch serves both.
+  // One router for everything the api serves at its root
+  // (`API_SURFACE_PREFIXES`): two API surfaces and the MCP routes. `/v1` is
+  // the clone below, unchanged. `/v2` and the MCP routes are mounted on the
+  // root and share the router, so this app's fetch serves them all.
   const root = new Hono<ApiEnv>();
   // Before every route, so it sees the finished response of both surfaces.
   root.use(`${API_V1_PREFIX}/*`, failureAudit);
@@ -127,6 +119,8 @@ export const createApiApp = (
   root.use(`${API_V2_PREFIX}/*`, authDiscoveryHeaders);
   // `auth.md` and its RFC 9728 metadata, on the root beside both surfaces.
   root.route("/", agentDiscoveryRoutes());
+  // Chat apps over MCP: the endpoint, its sign-in and their two documents.
+  root.route("/", mcpRoutes(options?.version));
   const app = root.basePath(API_V1_PREFIX);
   app.onError(errorHandler);
   app.notFound(notFoundHandler);

@@ -7,20 +7,22 @@
 //! - Path pattern matching for injection rules
 
 pub mod default_interceptions;
+pub mod llm_choice;
 pub mod secret_choice;
 pub mod secret_inject;
+pub mod settled_path;
 
 use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
 
 use base64::Engine;
+use common::exec_run::ExecRun;
 use dashmap::DashMap;
 use hyper::header::{HeaderName, HeaderValue};
 use hyper::Request;
 use regex::Regex;
 use tracing::warn;
 
-use external_source::ExternalSourceCredential;
 pub use secret::Secret;
 
 // ── Data types ──────────────────────────────────────────────────────────
@@ -37,15 +39,24 @@ pub enum Injection {
         name: String,
         value: Secret,
     },
-    /// Replace a header only if it already exists in the request.
-    /// Used for OAuth: replace Authorization when the SDK sends the exchange
-    /// request, but leave x-api-key untouched on subsequent requests.
-    ReplaceHeader {
-        name: String,
-        value: Secret,
-    },
+    /// Remove the client's header `name`, which the rule's credential stands
+    /// in for (an Anthropic key sent in the header the agent did not use).
+    /// Applied after its rule's credential, and only when it went on, as
+    /// [`Injection::AddHeaderItem`] is: a credential that cannot be written
+    /// leaves the request as the agent sent it.
     RemoveHeader {
         name: String,
+    },
+    /// Add `item` to the comma-separated list in header `name`, keeping the
+    /// items the client listed, for a credential that is only read with a
+    /// flag beside it: an Anthropic OAuth token needs
+    /// `anthropic-beta: oauth-2025-04-20`. Applied after its rule's
+    /// credential, and only when it went on, so it travels with the
+    /// credential and never without it. Not counted as an injection of its
+    /// own.
+    AddHeaderItem {
+        name: String,
+        item: String,
     },
     /// Add or replace a URL query parameter.
     SetParam {
@@ -83,6 +94,9 @@ pub struct InjectionRule {
     /// The custom (generic) secret this rule came from, if any. Drives
     /// per-request disambiguation (`secret_choice`).
     pub secret: Option<secret_choice::SecretRef>,
+    /// The LLM key this rule came from, if any. Drives the per-request
+    /// choice among one provider's keys (`llm_choice`).
+    pub llm: Option<llm_choice::LlmKey>,
     /// The service whose value this rule carries (any secret, or an app
     /// connection), for the request log. Ids only: the event copies this
     /// ref out and never holds the rule.
@@ -134,6 +148,78 @@ pub const SERVICE_USER_PREFIX: &str = "service-";
 /// The longest id a `service-<id>` username carries.
 const MAX_SERVICE_USER_ID_LEN: usize = 128;
 
+/// The proxy username prefixes of the two words `onecli exec` says of the
+/// command a connection's calls belong to: which run of it
+/// (`run-<id>`), and its line (`cmd-<base64url of the line>`). They say what
+/// the `x-onecli-run` and `x-onecli-command` headers say on one request, for
+/// a client that can set a proxy but not a header. Read by
+/// [`ExecRun::read`], and only together: half of a run is no run.
+///
+/// They change nothing about whether a call may go. A card made for such a
+/// call shows the line, and a person can approve the whole command.
+pub const RUN_USER_PREFIX: &str = "run-";
+pub const COMMAND_USER_PREFIX: &str = "cmd-";
+
+/// What joins the words of a proxy username that says more than one thing
+/// (`service-<id>.run-<id>.cmd-<line>`). No word holds it, so a name splits
+/// one way only.
+const USER_WORD_SEPARATOR: char = '.';
+
+/// What a proxy username asks for, for every request of its connection.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct UserAsks<'a> {
+    service_id: Option<&'a str>,
+    exec_run: Option<ExecRun>,
+}
+
+impl<'a> UserAsks<'a> {
+    /// What `user` asks for: each of its words is one thing, said once. A
+    /// name with a word that is none of them, or with half of a run, asks
+    /// for nothing at all, as a mistyped id always did: a name is read
+    /// whole or not read.
+    fn of(user: &'a str) -> Self {
+        let (mut service_id, mut run, mut command) = (None, None, None);
+        for word in user.split(USER_WORD_SEPARATOR) {
+            let said_once = if let Some(id) = service_id_of(word) {
+                service_id.replace(id).is_none()
+            } else if let Some(id) = word.strip_prefix(RUN_USER_PREFIX) {
+                run.replace(id).is_none()
+            } else if let Some(line) = word.strip_prefix(COMMAND_USER_PREFIX) {
+                command.replace(line).is_none()
+            } else {
+                false
+            };
+            if !said_once {
+                return Self::default();
+            }
+        }
+        let exec_run = match (run, command) {
+            (None, None) => None,
+            (Some(run), Some(command)) => match ExecRun::read(run, command) {
+                Some(exec_run) => Some(exec_run),
+                None => return Self::default(),
+            },
+            _ => return Self::default(),
+        };
+        Self {
+            service_id,
+            exec_run,
+        }
+    }
+}
+
+/// The id a `service-<id>` word carries: 1 to 128 ASCII letters, digits,
+/// `_` or `-`. `None` for any other word.
+fn service_id_of(word: &str) -> Option<&str> {
+    let id = word.strip_prefix(SERVICE_USER_PREFIX)?;
+    let well_formed = !id.is_empty()
+        && id.len() <= MAX_SERVICE_USER_ID_LEN
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    well_formed.then_some(id)
+}
+
 /// Which path a CONNECT takes once its token is accepted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProxyLane {
@@ -166,8 +252,9 @@ impl ProxyLane {
 #[derive(Clone, PartialEq, Eq)]
 pub struct ProxyCredential {
     /// The username, when the pair had one. Carries no identity (the token
-    /// does): it selects the [`ProxyLane`], and a service for the connection
-    /// ([`Self::connection_id`]).
+    /// does): it selects the [`ProxyLane`], and for the connection a
+    /// service ([`Self::service_id`]) and the run of a command its calls
+    /// belong to ([`Self::exec_run`]).
     pub user: Option<String>,
     /// The session token. May be empty; callers reject that.
     pub token: String,
@@ -175,8 +262,9 @@ pub struct ProxyCredential {
 
 impl std::fmt::Debug for ProxyCredential {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The username can carry a command's line, which is never logged.
         f.debug_struct("ProxyCredential")
-            .field("user", &self.user)
+            .field("lane", &self.lane())
             .field("token", &"<redacted>")
             .finish()
     }
@@ -188,28 +276,41 @@ impl ProxyCredential {
         ProxyLane::from_user(self.user.as_deref())
     }
 
+    /// What the username asks for. One with none asks for nothing.
+    fn user_asks(&self) -> UserAsks<'_> {
+        self.user.as_deref().map(UserAsks::of).unwrap_or_default()
+    }
+
     /// The service the username names for every request of its connection
-    /// ([`SERVICE_USER_PREFIX`]). The id is 1 to 128 ASCII letters,
-    /// digits, `_` or `-`. Any other username names none, and means what it
-    /// meant before: nothing but the lane.
+    /// ([`SERVICE_USER_PREFIX`]). A username that is not well formed names
+    /// none.
     #[must_use]
     pub fn service_id(&self) -> Option<&str> {
-        let id = self.user.as_deref()?.strip_prefix(SERVICE_USER_PREFIX)?;
-        let well_formed = !id.is_empty()
-            && id.len() <= MAX_SERVICE_USER_ID_LEN
-            && id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-        well_formed.then_some(id)
+        self.user_asks().service_id
+    }
+
+    /// The run of a command the username says every request of its
+    /// connection belongs to ([`RUN_USER_PREFIX`], [`COMMAND_USER_PREFIX`]).
+    #[must_use]
+    pub fn exec_run(&self) -> Option<ExecRun> {
+        self.user_asks().exec_run
     }
 }
 
 /// Extract the session token from `Proxy-Authorization: Basic base64({user}:{token})`.
 /// Returns `None` if the header is missing or malformed.
+///
+/// The scheme's name is read in any case, as HTTP defines it (RFC 9110,
+/// 11.1): some clients write `basic`, among them PySocks, which Python's
+/// Google API client tunnels through.
 #[must_use]
 pub fn extract_proxy_credential<T>(req: &Request<T>) -> Option<ProxyCredential> {
     let value = req.headers().get("proxy-authorization")?.to_str().ok()?;
-    let encoded = value.strip_prefix("Basic ")?.trim();
+    let (scheme, encoded) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("Basic") {
+        return None;
+    }
+    let encoded = encoded.trim();
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(encoded)
         .ok()?;
@@ -261,8 +362,11 @@ pub fn apply_injections_tracked(
         if !path_matches(request_path, &rule.path_pattern) {
             continue;
         }
-        let before = count;
-
+        // The rule's credential first. What only goes with it (the agent's
+        // header it stands in for, a flag it needs) follows once it is on,
+        // so a credential that cannot be written leaves the request as the
+        // agent sent it, and counts as nothing.
+        let mut applied = 0;
         for injection in &rule.injections {
             match injection {
                 Injection::SetHeader { name, value } => {
@@ -271,7 +375,7 @@ pub fn apply_injections_tracked(
                         HeaderValue::from_str(value.expose()),
                     ) {
                         headers.insert(header_name, header_value);
-                        count += 1;
+                        applied += 1;
                     } else {
                         warn!(
                             header = %name,
@@ -279,30 +383,13 @@ pub fn apply_injections_tracked(
                         );
                     }
                 }
-                Injection::ReplaceHeader { name, value } => {
-                    if let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) {
-                        if headers.contains_key(&header_name) {
-                            if let Ok(header_value) = HeaderValue::from_str(value.expose()) {
-                                headers.insert(header_name, header_value);
-                                count += 1;
-                            }
-                        }
-                    }
-                }
-                Injection::RemoveHeader { name } => {
-                    if let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) {
-                        if headers.remove(&header_name).is_some() {
-                            count += 1;
-                        }
-                    }
-                }
                 Injection::SetParam { name, value } => {
                     apply_set_param(request_path, name, value.expose());
-                    count += 1;
+                    applied += 1;
                 }
                 Injection::SetPath { template, value } => {
                     if apply_set_path(request_path, template, value.expose()) {
-                        count += 1;
+                        applied += 1;
                     }
                 }
                 Injection::ReplacePathRegex {
@@ -312,19 +399,70 @@ pub fn apply_injections_tracked(
                 } => {
                     if apply_replace_path_regex(request_path, pattern, replacement, value.expose())
                     {
-                        count += 1;
+                        applied += 1;
                     }
                 }
+                Injection::RemoveHeader { .. } | Injection::AddHeaderItem { .. } => {}
             }
         }
-        if count > before {
-            if let Some(service) = &rule.service {
-                common::service_ref::push_unique(&mut services, service);
+        if applied == 0 {
+            continue;
+        }
+        for injection in &rule.injections {
+            match injection {
+                Injection::RemoveHeader { name } => {
+                    if let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) {
+                        if headers.remove(&header_name).is_some() {
+                            applied += 1;
+                        }
+                    }
+                }
+                Injection::AddHeaderItem { name, item } => add_header_item(headers, name, item),
+                _ => {}
             }
+        }
+        count += applied;
+        if let Some(service) = &rule.service {
+            common::service_ref::push_unique(&mut services, service);
         }
     }
 
     (count, services)
+}
+
+/// Add `item` to the comma-separated list in header `name` unless it is
+/// listed already. The list stays on one line, since a server may read only
+/// the first, and keeps every item the client sent, in its order.
+fn add_header_item(headers: &mut hyper::HeaderMap, name: &str, item: &str) {
+    let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) else {
+        warn!(header = %name, "header item skipped: invalid header name");
+        return;
+    };
+    let list = {
+        let mut items: Vec<&str> = Vec::new();
+        for value in headers.get_all(&header_name) {
+            let Ok(text) = value.to_str() else {
+                warn!(header = %name, "header item skipped: the client's value is not text");
+                return;
+            };
+            items.extend(
+                text.split(',')
+                    .map(str::trim)
+                    .filter(|listed| !listed.is_empty()),
+            );
+        }
+        if items.iter().any(|listed| listed.eq_ignore_ascii_case(item)) {
+            return;
+        }
+        items.push(item);
+        items.join(",")
+    };
+    match HeaderValue::from_str(&list) {
+        Ok(list) => {
+            headers.insert(header_name, list);
+        }
+        Err(_) => warn!(header = %name, "header item skipped: invalid header value"),
+    }
 }
 
 /// The rules whose path pattern covers `request_path`, in order: the filter
@@ -338,31 +476,41 @@ pub fn rules_on_path<'a>(
         .filter(move |rule| path_matches(request_path, &rule.path_pattern))
 }
 
-/// The ids of the secrets a request on `request_path` carries: the secret
-/// services of [`rules_on_path`], deduplicated in rule order. `rules` must be
-/// the request's final set (after secret disambiguation), the same one
-/// [`apply_injections_tracked`] is given. The policy decides a service
-/// permission only for a secret in this set.
-pub fn secret_ids_on_path(rules: &[InjectionRule], request_path: &str) -> Vec<String> {
-    let mut ids: Vec<String> = Vec::new();
+/// The secrets a request on `request_path` carries: the secret services of
+/// [`rules_on_path`], deduplicated in rule order. `rules` must be the
+/// request's final set (after secret disambiguation), the same one
+/// [`apply_injections_tracked`] is given.
+pub fn secrets_on_path<'a>(
+    rules: &'a [InjectionRule],
+    request_path: &'a str,
+) -> Vec<&'a common::service_ref::ServiceRef> {
+    let mut secrets = Vec::new();
     for rule in rules_on_path(rules, request_path) {
         if let Some(service) = &rule.service {
             if service.kind == common::service_ref::ServiceKind::Secret
-                && !ids.contains(&service.id)
+                && !secrets.contains(&service)
             {
-                ids.push(service.id.clone());
+                secrets.push(service);
             }
         }
     }
-    ids
+    secrets
+}
+
+/// The ids of [`secrets_on_path`]. The policy decides a service permission
+/// only for a secret in this set.
+pub fn secret_ids_on_path(rules: &[InjectionRule], request_path: &str) -> Vec<String> {
+    secrets_on_path(rules, request_path)
+        .into_iter()
+        .map(|secret| secret.id.clone())
+        .collect()
 }
 
 /// The names of the headers [`apply_injections`] sets on `request_path`:
-/// every `SetHeader` / `ReplaceHeader` of a matching rule whose value is a
-/// valid header value (one that is not is skipped there, and would leave the
-/// agent's own header in place). A replace of an absent header sets nothing,
-/// and there is nothing under its name to carry. What a request carries in
-/// these after injection is the credential, and only that.
+/// every `SetHeader` of a matching rule whose value is a valid header value
+/// (one that is not is skipped there, and would leave the agent's own header
+/// in place). What a request carries in these after injection is the
+/// credential, and only that.
 pub fn injected_header_names(rules: &[InjectionRule], request_path: &str) -> Vec<HeaderName> {
     let mut names: Vec<HeaderName> = Vec::new();
     for rule in rules {
@@ -370,9 +518,7 @@ pub fn injected_header_names(rules: &[InjectionRule], request_path: &str) -> Vec
             continue;
         }
         for injection in &rule.injections {
-            let (Injection::SetHeader { name, value } | Injection::ReplaceHeader { name, value }) =
-                injection
-            else {
+            let Injection::SetHeader { name, value } = injection else {
                 continue;
             };
             let (Ok(name), Ok(_)) = (
@@ -687,7 +833,8 @@ fn apply_replace_path_regex(
 /// - `"/prefix*"` — glob prefix (`/v1.0/me/messages*` matches `/v1.0/me/messages/123`)
 /// - exact match — path must equal pattern exactly
 ///
-/// Query strings in `request_path` are stripped before comparison.
+/// Query strings in `request_path` are stripped before comparison. Both sides
+/// are taken as settled (`settled_path`).
 pub fn path_matches(request_path: &str, pattern: &str) -> bool {
     let path = request_path.split('?').next().unwrap_or(request_path);
     if pattern == "*" {
@@ -706,8 +853,87 @@ pub fn path_matches(request_path: &str, pattern: &str) -> bool {
     path == pattern
 }
 
+/// [`path_matches`], also for the other spellings some services take as the
+/// same path: letter case, a repeated, trailing or encoded slash, an escape
+/// inside an escape, a space at the end, an extension (`/issues.json`), a
+/// parameter (`/issues;v=1`).
+///
+/// For rules that restrict only. A service that reads one of these spellings
+/// as the restricted endpoint must not get past the rule by it, and a service
+/// that does not would have no such endpoint. A rule that allows, and a key's
+/// path, stay exact. Mirrored in `packages/api/src/lib/path-match.ts`.
+pub fn path_matches_loosely(request_path: &str, pattern: &str) -> bool {
+    if path_matches(request_path, pattern) {
+        return true;
+    }
+    let path = request_path.split('?').next().unwrap_or(request_path);
+    // One spelling on both sides (most requests): the exact answer stands.
+    if has_one_spelling(path) && has_one_spelling(pattern) {
+        return false;
+    }
+    let path = settled_path::read_leniently(path);
+    let pattern = settled_path::read_leniently(pattern);
+    matches_folded(&path, &pattern)
+        || ((path.contains("%2f") || pattern.contains("%2f"))
+            && matches_folded(&path.replace("%2f", "/"), &pattern.replace("%2f", "/")))
+}
+
+fn matches_folded(path: &str, pattern: &str) -> bool {
+    let (path, pattern) = (bare_segments(path), bare_segments(pattern));
+    // A pattern with a wildcard gives its trailing slash a meaning (it pins
+    // the depth), and matches without it already.
+    let pattern = if pattern.contains('*') {
+        &pattern
+    } else {
+        without_tail(&pattern)
+    };
+    let whole = without_tail(&path);
+    path_matches(&path, pattern)
+        || path_matches(whole, pattern)
+        || without_extension(whole).is_some_and(|stem| path_matches(stem, pattern))
+}
+
+/// Whether a lenient service would read `path` in no other way.
+fn has_one_spelling(path: &str) -> bool {
+    let last = path.rsplit('/').next().unwrap_or(path);
+    !last.is_empty()
+        && !last.contains('.')
+        && !path.contains("//")
+        && !path
+            .bytes()
+            .any(|b| b.is_ascii_uppercase() || matches!(b, b'%' | b'+' | b';'))
+}
+
+/// `path` with every run of slashes as one, and no parameters on a segment.
+fn bare_segments(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    let mut in_parameter = false;
+    for c in path.chars() {
+        in_parameter = c != '/' && (in_parameter || c == ';');
+        if !in_parameter && (c != '/' || !out.ends_with('/')) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// `path` without the slash or spaces at its end (`+` is a space to some).
+fn without_tail(path: &str) -> &str {
+    // The first byte is the slash every path starts with.
+    let end = path.trim_end_matches(['/', ' ', '+']).len().max(1);
+    path.get(..end).unwrap_or(path)
+}
+
+/// `path` without the extension of its last segment, if it has one.
+fn without_extension(path: &str) -> Option<&str> {
+    let (stem, extension) = path.rsplit_once('.')?;
+    (!extension.contains('/') && !stem.ends_with('/')).then_some(stem)
+}
+
 fn has_mid_path_wildcard(pattern: &str) -> bool {
-    pattern.len() > 1 && pattern[..pattern.len() - 1].contains('*')
+    pattern
+        .find('*')
+        .is_some_and(|first| first + 1 < pattern.len())
 }
 
 /// Match patterns with `*` wildcards in path segments. Each `*` matches
@@ -773,46 +999,6 @@ fn segment_matches(segment: &str, pattern: &str) -> bool {
                 && segment.len() >= prefix.len() + suffix.len()
         }
     }
-}
-
-// ── Vault credential → injection rules ──────────────────────────────
-
-/// Convert a vault credential to injection rules for a given hostname.
-/// Anthropic uses `x-api-key`, everything else defaults to `Authorization: Bearer`.
-pub fn external_source_credential_to_rules(
-    hostname: &str,
-    cred: &ExternalSourceCredential,
-) -> Vec<InjectionRule> {
-    let password = match cred.password.as_deref() {
-        Some(p) if !p.is_empty() => p,
-        _ => return vec![],
-    };
-
-    let injections = match hostname {
-        "api.anthropic.com" => vec![
-            Injection::SetHeader {
-                name: "x-api-key".to_string(),
-                value: password.to_string().into(),
-            },
-            Injection::RemoveHeader {
-                name: "authorization".to_string(),
-            },
-        ],
-        _ => vec![Injection::SetHeader {
-            name: "authorization".to_string(),
-            value: format!("Bearer {password}").into(),
-        }],
-    };
-
-    vec![InjectionRule {
-        path_pattern: "*".to_string(),
-        injections,
-        secret: None,
-        // An external vault's entry has no stored service id to name.
-        service: None,
-        // Nor a setting to allow it over clear text: never sent over http://.
-        allow_plain_http: false,
-    }]
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────
@@ -893,6 +1079,27 @@ mod tests {
     fn extract_token_wrong_scheme() {
         let req = request_with_proxy_auth(Some("Bearer some_token"));
         assert_eq!(extract_proxy_credential(&req), None);
+    }
+
+    /// A scheme's name has no case (RFC 9110, 11.1). PySocks writes it in
+    /// lower case, and a client refused for that never reaches the gateway.
+    #[test]
+    fn extract_token_whatever_the_case_of_the_scheme() {
+        let pair = encode_basic_auth("not-a-onecli-token");
+        let encoded = pair.strip_prefix("Basic ").expect("a Basic pair");
+        for scheme in ["Basic", "basic", "BASIC"] {
+            let req = request_with_proxy_auth(Some(&format!("{scheme} {encoded}")));
+            assert_eq!(
+                token_of(&req).as_deref(),
+                Some("not-a-onecli-token"),
+                "{scheme}"
+            );
+        }
+        // Still only this scheme, and only as a word of its own.
+        for other in [format!("Basically {encoded}"), format!("Basic{encoded}")] {
+            let req = request_with_proxy_auth(Some(&other));
+            assert_eq!(extract_proxy_credential(&req), None, "{other}");
+        }
     }
 
     #[test]
@@ -1014,6 +1221,80 @@ mod tests {
         assert_eq!(with_user(Some(&too_long)).service_id(), None);
     }
 
+    /// A username says each thing in a word of its own, in any order, and
+    /// is read whole or not read: one with a word that says nothing, or
+    /// with half of a run, asks for nothing.
+    #[test]
+    fn a_username_names_a_service_and_a_run_only_when_every_word_reads() {
+        const RUN: &str = "Zm9vYmFyYmF6cXV4MTIzNA";
+        // "gh pr list"
+        const LINE: &str = "Z2ggcHIgbGlzdA";
+        let asks = |user: Option<&str>| {
+            let credential = ProxyCredential {
+                user: user.map(str::to_string),
+                token: "not-a-onecli-token".to_string(),
+            };
+            (
+                credential.service_id().map(str::to_string),
+                credential.exec_run().map(|run| (run.id, run.command)),
+            )
+        };
+        let service = |id: &str| Some(id.to_string());
+        let run = || Some((RUN.to_string(), "gh pr list".to_string()));
+        let user = |words: &[&str]| words.join(".");
+        let (run_word, line_word) = (format!("run-{RUN}"), format!("cmd-{LINE}"));
+        for (user, want) in [
+            (user(&[&run_word, &line_word]), (None, run())),
+            (user(&[&line_word, &run_word]), (None, run())),
+            (
+                user(&["service-c1", &run_word, &line_word]),
+                (service("c1"), run()),
+            ),
+            (
+                user(&[&run_word, "service-c1", &line_word]),
+                (service("c1"), run()),
+            ),
+            (user(&["service-c1"]), (service("c1"), None)),
+            // Half of a run is no run, and the name is not read at all.
+            (user(&[&run_word]), (None, None)),
+            (user(&[&line_word]), (None, None)),
+            (user(&["service-c1", &run_word]), (None, None)),
+            // A word that does not read, or one said twice.
+            (user(&["run-short", &line_word]), (None, None)),
+            (user(&[&run_word, "cmd-not base64"]), (None, None)),
+            (user(&[&run_word, "cmd-"]), (None, None)),
+            (user(&[&run_word, &run_word, &line_word]), (None, None)),
+            (user(&[&run_word, &line_word, &line_word]), (None, None)),
+            (user(&["service-c1", "service-c2"]), (None, None)),
+            (user(&["service-c1", "x"]), (None, None)),
+            (user(&["service-c1", ""]), (None, None)),
+            // A word the gateway once read is a word it does not know.
+            (user(&["hold"]), (None, None)),
+            (user(&["hold", "service-c1"]), (None, None)),
+            // The names that ask for nothing still do.
+            (user(&["x"]), (None, None)),
+            (user(&["open"]), (None, None)),
+            (user(&[""]), (None, None)),
+        ] {
+            assert_eq!(asks(Some(&user)), want, "user {user:?}");
+        }
+        assert_eq!(asks(None), (None, None));
+    }
+
+    /// Saying a run keeps the session on the MITM lane: only there does the
+    /// gateway read a call that could wait for a person.
+    #[test]
+    fn a_username_that_says_a_run_stays_on_the_mitm_lane() {
+        let user = "service-c1.run-Zm9vYmFyYmF6cXV4MTIzNA.cmd-Z2ggcHIgbGlzdA";
+        let encoded =
+            base64::engine::general_purpose::STANDARD.encode(format!("{user}:not-a-onecli-token"));
+        let req = request_with_proxy_auth(Some(&format!("Basic {encoded}")));
+        let credential = extract_proxy_credential(&req).expect("a credential");
+        assert_eq!(credential.lane(), ProxyLane::Mitm);
+        assert_eq!(credential.service_id(), Some("c1"));
+        assert_eq!(credential.exec_run().expect("a run").command, "gh pr list");
+    }
+
     /// Naming a service keeps the session on the MITM lane: the choice is
     /// only meaningful where the gateway reads the requests.
     #[test]
@@ -1027,17 +1308,19 @@ mod tests {
         assert_eq!(cred.token, "not-a-onecli-token");
     }
 
-    /// A credential one `?` away from a log line must never print its token.
+    /// A credential one `?` away from a log line must never print its token,
+    /// nor its username: that can carry a command's line.
     #[test]
-    fn credential_debug_redacts_the_token() {
+    fn credential_debug_redacts_the_token_and_the_username() {
         let cred = ProxyCredential {
-            user: Some("open".to_string()),
+            user: Some("run-Zm9vYmFyYmF6cXV4MTIzNA.cmd-Z2ggcHIgbGlzdA".to_string()),
             token: "not-a-onecli-token-secret".to_string(),
         };
         let shown = format!("{cred:?}");
-        assert!(shown.contains("open"), "{shown}");
+        assert!(shown.contains("Mitm"), "{shown}");
         assert!(shown.contains("<redacted>"), "{shown}");
         assert!(!shown.contains("not-a-onecli-token-secret"), "{shown}");
+        assert!(!shown.contains("Z2ggcHIgbGlzdA"), "{shown}");
     }
 
     // ── path_matches ────────────────────────────────────────────────────
@@ -1144,19 +1427,37 @@ mod tests {
             want: bool,
         }
         #[derive(serde::Deserialize)]
+        struct Settled {
+            path: String,
+            want: String,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
         struct Corpus {
             cases: Vec<Case>,
+            loose_cases: Vec<Case>,
+            settled_cases: Vec<Settled>,
         }
         let corpus: Corpus = serde_json::from_str(CORPUS).expect("parse path-match corpus");
         assert!(corpus.cases.len() > 20, "corpus unexpectedly small");
-        for case in corpus.cases {
-            assert_eq!(
-                path_matches(&case.path, &case.pattern),
-                case.want,
-                "{} vs {}",
-                case.path,
-                case.pattern
-            );
+        assert!(corpus.loose_cases.len() > 20, "corpus unexpectedly small");
+        assert!(corpus.settled_cases.len() > 10, "corpus unexpectedly small");
+        for case in corpus.settled_cases {
+            assert_eq!(settled_path::settled(&case.path), case.want);
+        }
+        for (cases, matches) in [
+            (corpus.cases, path_matches as fn(&str, &str) -> bool),
+            (corpus.loose_cases, path_matches_loosely),
+        ] {
+            for case in cases {
+                assert_eq!(
+                    matches(&case.path, &case.pattern),
+                    case.want,
+                    "{} vs {}",
+                    case.path,
+                    case.pattern
+                );
+            }
         }
     }
 
@@ -1423,6 +1724,7 @@ mod tests {
             path_pattern: path_pattern.to_string(),
             injections,
             secret: None,
+            llm: None,
             service: None,
             allow_plain_http: false,
         }
@@ -1461,20 +1763,6 @@ mod tests {
         // A skipped credential refuses even when the rest allow it.
         assert!(!cleartext_allowed(&[], &[], true));
         assert!(!cleartext_allowed(&[on], &[true], true));
-    }
-
-    #[test]
-    fn a_vault_rule_is_never_allowed_over_cleartext() {
-        let rules = external_source_credential_to_rules(
-            "api.example.com",
-            &ExternalSourceCredential {
-                username: None,
-                password: Some("p".to_string()),
-            },
-        );
-        assert!(!rules.is_empty());
-        assert!(rules.iter().all(|r| !r.allow_plain_http));
-        assert!(!cleartext_allowed(&rules, &[], false));
     }
 
     // ── the services a request carried ────────────────────────────────────
@@ -1552,16 +1840,10 @@ mod tests {
         let rules = vec![
             // Path does not match.
             from_service("/v2/*", "x-a", ServiceRef::secret("s1")),
-            // Matches, but a replace of an absent header does nothing.
+            // Matches, but removing an absent header does nothing.
             InjectionRule {
                 service: Some(ServiceRef::secret("s2")),
-                ..make_rule(
-                    "*",
-                    vec![Injection::ReplaceHeader {
-                        name: "authorization".into(),
-                        value: "v".into(),
-                    }],
-                )
+                ..make_rule("*", vec![remove_header("authorization")])
             },
             // Applies, but carries no service (an external vault's entry).
             make_rule("*", vec![set_header("x-b", "v")]),
@@ -1607,10 +1889,7 @@ mod tests {
             make_rule(
                 "*",
                 vec![
-                    Injection::ReplaceHeader {
-                        name: "authorization".into(),
-                        value: "Bearer t".into(),
-                    },
+                    set_header("authorization", "Bearer t"),
                     Injection::RemoveHeader {
                         name: "cookie".into(),
                     },
@@ -1785,45 +2064,114 @@ mod tests {
         assert_eq!(headers.get("authorization").unwrap(), "Bearer new-token");
     }
 
+    /// The rule an Anthropic OAuth token makes: the token, and its beta flag.
+    fn oauth_rule() -> InjectionRule {
+        oauth_rule_with("Bearer real-token")
+    }
+
+    fn oauth_rule_with(bearer: &str) -> InjectionRule {
+        make_rule(
+            "*",
+            vec![
+                set_header("authorization", bearer),
+                Injection::AddHeaderItem {
+                    name: "anthropic-beta".to_string(),
+                    item: "oauth-2025-04-20".to_string(),
+                },
+            ],
+        )
+    }
+
     #[test]
-    fn inject_replace_header_when_present() {
+    fn header_item_joins_the_clients_list_when_the_credential_goes_on() {
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer placeholder"),
+        );
+        headers.insert(
+            "anthropic-beta",
+            HeaderValue::from_static("claude-code-20250219, interleaved-thinking-2025-05-14"),
+        );
+
+        let count = apply_injections(&mut headers, &mut "/".to_string(), &[oauth_rule()]);
+        // The flag is not an injection of its own.
+        assert_eq!(count, 1);
+        assert_eq!(headers.get("authorization").unwrap(), "Bearer real-token");
+        assert_eq!(
+            headers.get("anthropic-beta").unwrap(),
+            "claude-code-20250219,interleaved-thinking-2025-05-14,oauth-2025-04-20"
+        );
+    }
+
+    #[test]
+    fn header_item_is_the_whole_list_when_the_client_sent_none() {
         let mut headers = hyper::HeaderMap::new();
         headers.insert(
             "authorization",
             HeaderValue::from_static("Bearer placeholder"),
         );
 
-        let rules = vec![make_rule(
-            "*",
-            vec![Injection::ReplaceHeader {
-                name: "authorization".to_string(),
-                value: "Bearer real-token".to_string().into(),
-            }],
-        )];
-
-        let count = apply_injections(&mut headers, &mut "/".to_string(), &rules);
-        assert_eq!(count, 1);
-        assert_eq!(headers.get("authorization").unwrap(), "Bearer real-token");
+        apply_injections(&mut headers, &mut "/".to_string(), &[oauth_rule()]);
+        assert_eq!(headers.get("anthropic-beta").unwrap(), "oauth-2025-04-20");
     }
 
     #[test]
-    fn inject_replace_header_skips_when_absent() {
+    fn header_item_listed_already_leaves_the_header_as_sent() {
         let mut headers = hyper::HeaderMap::new();
-        headers.insert("x-api-key", HeaderValue::from_static("temp-key"));
+        headers.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer placeholder"),
+        );
+        headers.insert(
+            "anthropic-beta",
+            HeaderValue::from_static("claude-code-20250219, OAuth-2025-04-20"),
+        );
 
-        let rules = vec![make_rule(
-            "*",
-            vec![Injection::ReplaceHeader {
-                name: "authorization".to_string(),
-                value: "Bearer real-token".to_string().into(),
-            }],
-        )];
+        apply_injections(&mut headers, &mut "/".to_string(), &[oauth_rule()]);
+        assert_eq!(
+            headers.get("anthropic-beta").unwrap(),
+            "claude-code-20250219, OAuth-2025-04-20"
+        );
+    }
 
-        let count = apply_injections(&mut headers, &mut "/".to_string(), &rules);
+    #[test]
+    fn header_item_folds_several_lines_into_one() {
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer placeholder"),
+        );
+        headers.append("anthropic-beta", HeaderValue::from_static("a-2025-01-01"));
+        headers.append("anthropic-beta", HeaderValue::from_static("b-2025-01-01"));
+
+        apply_injections(&mut headers, &mut "/".to_string(), &[oauth_rule()]);
+        let lines: Vec<_> = headers.get_all("anthropic-beta").iter().collect();
+        assert_eq!(lines, ["a-2025-01-01,b-2025-01-01,oauth-2025-04-20"]);
+    }
+
+    /// A token that cannot be a header value is skipped, and its flag with
+    /// it: the flag never goes on without its credential.
+    #[test]
+    fn header_item_never_goes_on_without_the_credential() {
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert(
+            "anthropic-beta",
+            HeaderValue::from_static("claude-code-20250219"),
+        );
+
+        let (count, services) = apply_injections_tracked(
+            &mut headers,
+            &mut "/".to_string(),
+            &[oauth_rule_with("Bearer bad\nvalue")],
+        );
         assert_eq!(count, 0);
+        assert!(services.is_empty());
         assert!(headers.get("authorization").is_none());
-        // x-api-key untouched
-        assert_eq!(headers.get("x-api-key").unwrap(), "temp-key");
+        assert_eq!(
+            headers.get("anthropic-beta").unwrap(),
+            "claude-code-20250219"
+        );
     }
 
     #[test]
@@ -1832,13 +2180,50 @@ mod tests {
         headers.insert("authorization", HeaderValue::from_static("Bearer token"));
         headers.insert("accept", HeaderValue::from_static("application/json"));
 
-        let rules = vec![make_rule("*", vec![remove_header("authorization")])];
+        let rules = vec![make_rule(
+            "*",
+            vec![set_header("x-api-key", "k"), remove_header("authorization")],
+        )];
 
         let count = apply_injections(&mut headers, &mut "/".to_string(), &rules);
-        assert_eq!(count, 1);
+        assert_eq!(count, 2);
         assert!(headers.get("authorization").is_none());
         // Other headers preserved
         assert_eq!(headers.get("accept").unwrap(), "application/json");
+    }
+
+    /// A credential that cannot be written takes what goes with it along:
+    /// the agent's header it stands in for stays, no flag is added, and the
+    /// rule counts as nothing and names no service. Built by the real rule
+    /// builder, so an OAuth token's whole rule is what is checked.
+    #[test]
+    fn a_credential_that_cannot_be_written_changes_nothing() {
+        let rule = InjectionRule {
+            service: Some(common::service_ref::ServiceRef::secret("sub")),
+            ..make_rule(
+                "*",
+                secret_inject::build_injections("anthropic", "sk-ant-oat01-bad\nvalue", None, None),
+            )
+        };
+        assert!(
+            rule.injections
+                .iter()
+                .any(|i| matches!(i, Injection::RemoveHeader { name } if name == "x-api-key")),
+            "{:?}",
+            rule.injections
+        );
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert("x-api-key", HeaderValue::from_static("agent-key"));
+        headers.insert("anthropic-beta", HeaderValue::from_static("tools-1"));
+
+        let (count, services) =
+            apply_injections_tracked(&mut headers, &mut "/v1/messages".to_string(), &[rule]);
+
+        assert_eq!(count, 0);
+        assert!(services.is_empty(), "{services:?}");
+        assert_eq!(headers.get("x-api-key").unwrap(), "agent-key");
+        assert_eq!(headers.get("anthropic-beta").unwrap(), "tools-1");
+        assert!(headers.get("authorization").is_none());
     }
 
     #[test]
@@ -1846,10 +2231,13 @@ mod tests {
         let mut headers = hyper::HeaderMap::new();
         headers.insert("accept", HeaderValue::from_static("application/json"));
 
-        let rules = vec![make_rule("*", vec![remove_header("x-not-present")])];
+        let rules = vec![make_rule(
+            "*",
+            vec![set_header("x-api-key", "k"), remove_header("x-not-present")],
+        )];
 
         let count = apply_injections(&mut headers, &mut "/".to_string(), &rules);
-        assert_eq!(count, 0);
+        assert_eq!(count, 1);
     }
 
     #[test]
@@ -1907,60 +2295,6 @@ mod tests {
 
         let count = apply_injections(&mut headers, &mut "/anything".to_string(), &[]);
         assert_eq!(count, 0);
-    }
-
-    // ── external_source_credential_to_rules ──────────────────────────────────────
-
-    fn cred(password: Option<&str>) -> ExternalSourceCredential {
-        ExternalSourceCredential {
-            username: None,
-            password: password.map(|s| s.to_string()),
-        }
-    }
-
-    #[test]
-    fn external_source_cred_anthropic_uses_x_api_key() {
-        let rules =
-            external_source_credential_to_rules("api.anthropic.com", &cred(Some("sk-ant-123")));
-        assert_eq!(rules.len(), 1);
-        assert_eq!(rules[0].injections.len(), 2);
-        assert_eq!(
-            rules[0].injections[0],
-            Injection::SetHeader {
-                name: "x-api-key".to_string(),
-                value: "sk-ant-123".to_string().into(),
-            }
-        );
-        assert_eq!(
-            rules[0].injections[1],
-            Injection::RemoveHeader {
-                name: "authorization".to_string(),
-            }
-        );
-    }
-
-    #[test]
-    fn external_source_cred_default_uses_bearer() {
-        let rules =
-            external_source_credential_to_rules("api.openai.com", &cred(Some("sk-proj-abc")));
-        assert_eq!(rules.len(), 1);
-        assert_eq!(
-            rules[0].injections[0],
-            Injection::SetHeader {
-                name: "authorization".to_string(),
-                value: "Bearer sk-proj-abc".to_string().into(),
-            }
-        );
-    }
-
-    #[test]
-    fn external_source_cred_no_password_returns_empty() {
-        assert!(external_source_credential_to_rules("api.openai.com", &cred(None)).is_empty());
-    }
-
-    #[test]
-    fn external_source_cred_empty_password_returns_empty() {
-        assert!(external_source_credential_to_rules("api.openai.com", &cred(Some(""))).is_empty());
     }
 
     // ── SetParam ───────────────────────────────────────────────────────

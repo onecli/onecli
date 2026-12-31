@@ -1,15 +1,17 @@
 import { V2ApiError } from "@/lib/api/v2-client";
+import { APPROVAL_REFUSED } from "@/lib/screens/approval-feature";
+import { isPlanRefusal } from "@/lib/screens/refusals";
 
 /** Every write a service screen makes. */
 export const SERVICE_WRITES = [
   "rename",
-  "move",
   "delete",
   "permissions",
   "restore",
   "destroy",
   "plainHttp",
   "replaceValue",
+  "wake",
 ] as const;
 
 export type ServiceWrite = (typeof SERVICE_WRITES)[number];
@@ -35,27 +37,22 @@ export interface ScreenWrite<TInput> {
 
 const FAILED: Record<ServiceWrite, string> = {
   rename: "Could not rename the service. Nothing changed. Try again.",
-  move: "Could not move the service. Nothing changed. Try again.",
   delete: "Could not delete the service. Nothing changed. Try again.",
   permissions: "Could not save. Your changes are still here. Try again.",
   restore: "Could not restore the service. Nothing changed. Try again.",
   destroy: "Could not delete the service forever. Nothing changed. Try again.",
   plainHttp: "Could not change plain HTTP. Nothing changed. Try again.",
   replaceValue: "Could not replace the value. Nothing changed. Try again.",
+  wake: "Could not wake the key. It still rests. Try again.",
 };
 
 /**
  * What to tell the person when a service write is refused. The sentences are
  * written here, by status, and not copied from the API's message.
- *
- * `asks` says the permissions being saved hold a "Needs approval": the API
- * answers 403 for that when the organization cannot use approvals, with
- * the same status as "not your vault", so the sentence names both.
  */
 export const serviceWriteProblem = (
   error: unknown,
   write: ServiceWrite,
-  { asks = false }: { asks?: boolean } = {},
 ): ServiceWriteProblem => {
   if (!(error instanceof V2ApiError))
     return { message: FAILED[write], requestId: null };
@@ -66,34 +63,20 @@ export const serviceWriteProblem = (
         return known(
           "Not restored. Either you may not change this vault, or this organization has reached its limit of services.",
         );
-      if (write === "move")
-        return known(
-          "You do not have permission to move this service to that vault.",
-        );
-      if (write === "permissions" && asks)
-        return known(
-          'Not saved. Either you may not change this vault, or "Needs approval" is not available to this organization.',
-        );
+      if (write === "permissions" && isPlanRefusal(error))
+        return known(APPROVAL_REFUSED);
       return known("You do not have permission to change this service.");
     case 404:
       if (write === "restore" || write === "destroy")
         return known(
           "This service is no longer in Recently deleted. It was restored or deleted forever.",
         );
-      return known(
-        write === "move"
-          ? "This service, or the vault you picked, no longer exists."
-          : "This service no longer exists.",
-      );
+      return known("This service no longer exists.");
     case 409:
-      // One status for two reasons, and the API's sentence is not shown.
+      // The API's sentence is not shown.
       if (write === "rename")
         return known(
           "This vault already has a service with this name. Pick another.",
-        );
-      if (write === "move")
-        return known(
-          "This service cannot be moved there. Either that vault already has a service with this name, or a rule names this key.",
         );
       if (write === "restore")
         return known(
@@ -109,17 +92,19 @@ export const serviceWriteProblem = (
         );
       break;
     case 422:
-      if (write === "move")
-        return known(
-          "A connected app cannot be moved. Connect it again in the other vault.",
-        );
       if (write === "permissions")
         return known(
           "These permissions no longer fit this service. Reload the page and try again.",
         );
       if (write === "replaceValue")
         return known(
-          "This value cannot be used for this key. A key read from 1Password is changed in 1Password, and a key sent in the URL path cannot hold / ? # % or spaces.",
+          "This value cannot be used for this key. A key sent in the URL path cannot hold / ? # % or spaces.",
+        );
+      break;
+    case 503:
+      if (write === "wake")
+        return known(
+          "Could not confirm the key woke. Check again in a moment.",
         );
       break;
   }

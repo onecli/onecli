@@ -1,3 +1,4 @@
+import { accessLimitSchema } from "../validations/policy";
 import { db } from "@onecli/db";
 import type { Prisma } from "@onecli/db";
 import {
@@ -6,21 +7,29 @@ import {
   isPathRegexInjection,
   isPathTemplateInjection,
 } from "../validations/secret";
+import {
+  extractConnectedWith,
+  extractKeyId,
+  extractKeyOwner,
+} from "../lib/connection-display";
+import type { FormConnectMethod } from "../lib/connection-display";
 import { getService } from "./service-service";
 import type { ServiceView } from "./service-service";
 import { activeMembershipWhere } from "./organization-service";
 import type { VaultCaller } from "./vault-service";
 
 /**
- * The service page's extra lines: how the gateway sends a key, and who added
- * it. Only the read of one service carries them, so the lists stay as narrow
- * as `service-service.ts` keeps them.
+ * The service page's extra lines: how the gateway sends a key, who added
+ * it, and which key an app holds. Only the read of one service carries
+ * them, so the lists stay as narrow as `service-service.ts` keeps them.
  *
- * Zero credentials: the one select below reads `injectionConfig` and the
- * `authMode` word of `metadata`. Never `encryptedValue`, `opRef` or
- * `credentials`. From the config only a header or parameter name and a
+ * Zero credentials: a key's select below reads `injectionConfig` and the
+ * `authMode` word of `metadata`. Never `encryptedValue`, the source columns
+ * or `credentials`. From the config only a header or parameter name and a
  * scheme word reach the answer, the value as dots, so neither a value nor
- * a key a person typed into a format can.
+ * a key a person typed into a format can. An app's select reads `metadata`
+ * alone, and only its masked key id and whose key it is (an account id, a
+ * user's name) reach the answer.
  */
 
 export const MASK = "••••";
@@ -30,7 +39,46 @@ export interface ServiceDetailsView extends ServiceView {
   sentAs: string | null;
   /** Who added it. null: not known, or that person is no longer in the organization. */
   addedBy: { name: string } | null;
+  /** Which key an app holds, masked as its connection records it
+   *  (`AKIA...MPLE`). null: a key, or an app that records none. */
+  keyId: string | null;
+  /** The provider account an app's key belongs to (AWS: the account id).
+   *  null: a key, or an app that records none. */
+  keyAccount: string | null;
+  /** The provider user an app's key belongs to (AWS: the IAM user's name).
+   *  null: a key, or an app that records none. */
+  keyUser: string | null;
+  /** The form an app was connected in: a pasted key or account details.
+   *  null: a key, an app that signed in, or one connected before this was
+   *  recorded. */
+  connectedWith: FormConnectMethod | null;
+  /** Which part of an app's account agents reach, whatever its permissions
+   *  say. null: all of it, or a key. */
+  accessLimit: ServiceAccessLimit | null;
 }
+
+/** The calendars agents reach. Empty: none of them. */
+export interface ServiceAccessLimit {
+  calendars: string[];
+}
+
+/**
+ * The stored limit as a person reads it. The gateway refuses every request
+ * under a value it cannot apply, so any such value reads as no calendar at
+ * all, never as no limit.
+ */
+export const accessLimitView = (
+  stored: Prisma.JsonValue | undefined,
+): ServiceAccessLimit | null => {
+  if (stored === null || stored === undefined) return null;
+  const read = accessLimitSchema.safeParse(stored);
+  return {
+    calendars:
+      read.success && "calendars" in read.data
+        ? (read.data.calendars ?? [])
+        : [],
+  };
+};
 
 /**
  * The scheme word in front of the value (`Bearer`, `Token`, `Basic`), and
@@ -93,14 +141,36 @@ const memberName = async (
   return { name: member.user.name?.trim() || "A member" };
 };
 
-/** One service for its own page: `getService` plus how it is sent and who added it. */
+/** One service for its own page: `getService` plus how it is sent, who
+ *  added it and which key an app holds. */
 export const getServiceDetails = async (
   caller: VaultCaller,
   serviceId: string,
 ): Promise<ServiceDetailsView> => {
   // Fences the organization and checks the vault, as every service read does.
   const view = await getService(caller, serviceId);
-  if (view.kind === "app") return { ...view, sentAs: null, addedBy: null };
+  if (view.kind === "app") {
+    const connection = await db.appConnection.findFirst({
+      where: {
+        id: view.id,
+        scope: "workspace",
+        deletedAt: null,
+        workspace: { organizationId: caller.organizationId },
+      },
+      select: { metadata: true, accessLimit: true },
+    });
+    const owner = extractKeyOwner(connection?.metadata);
+    return {
+      ...view,
+      sentAs: null,
+      addedBy: null,
+      keyId: extractKeyId(connection?.metadata),
+      keyAccount: owner.account,
+      keyUser: owner.user,
+      connectedWith: extractConnectedWith(connection?.metadata),
+      accessLimit: accessLimitView(connection?.accessLimit),
+    };
+  }
   const row = await db.secret.findFirst({
     where: {
       id: view.id,
@@ -121,7 +191,17 @@ export const getServiceDetails = async (
       },
     },
   });
-  if (!row) return { ...view, sentAs: null, addedBy: null };
+  if (!row)
+    return {
+      ...view,
+      sentAs: null,
+      addedBy: null,
+      keyId: null,
+      keyAccount: null,
+      keyUser: null,
+      connectedWith: null,
+      accessLimit: null,
+    };
   return {
     ...view,
     sentAs: sentAsOf(row.type, row.injectionConfig, row.metadata),
@@ -129,5 +209,10 @@ export const getServiceDetails = async (
       caller.organizationId,
       row.versions[0]?.createdByUserId ?? null,
     ),
+    keyId: null,
+    keyAccount: null,
+    keyUser: null,
+    connectedWith: null,
+    accessLimit: null,
   };
 };

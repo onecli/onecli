@@ -1,5 +1,40 @@
 # Changelog
 
+## [3.5.1](https://github.com/onecli/onecli/compare/v3.5.0...v3.5.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **api:** stamp the real ChatGPT account id into the Codex auth stub ([#578](https://github.com/onecli/onecli/issues/578)) ([b0c32db](https://github.com/onecli/onecli/commit/b0c32dbf2274a8e1d9f4a9bd4a27dac09e822824))
+
+## [3.5.0](https://github.com/onecli/onecli/compare/v3.4.0...v3.5.0) (2026-12-21)
+
+
+### Features
+
+* agent sign-up, secret manager keys, Claude key failover, and git and gh through the gateway ([#700](https://github.com/onecli/onecli/issues/700)) ([9b2d67e](https://github.com/onecli/onecli/commit/9b2d67e87265d26067d4a070ca0f18d7b78be122))
+
+
+### Bug Fixes
+
+* canonicalize configured origins in the API and the gateway ([#561](https://github.com/onecli/onecli/issues/561)) ([553f235](https://github.com/onecli/onecli/commit/553f235a1a645b67d21cd585be37fae360ef0040))
+* **gateway:** forward an unknown host's web page instead of the no_service nudge ([#545](https://github.com/onecli/onecli/issues/545)) ([45c3d31](https://github.com/onecli/onecli/commit/45c3d3149d82ae8551f3440326107b3517a8b55f))
+
+## [3.4.0](https://github.com/onecli/onecli/compare/v3.3.1...v3.4.0) (2026-12-13)
+
+
+### Features
+
+* drop the recent sign-in check, refuse BETTER_AUTH_SECRETS, upgrade old databases through 3.1.0 ([#685](https://github.com/onecli/onecli/issues/685)) ([2fc68d4](https://github.com/onecli/onecli/commit/2fc68d4e251a4d42d79e22a8d56b872755edfa58))
+
+
+### Bug Fixes
+
+* refresh GitHub user tokens that expire ([#683](https://github.com/onecli/onecli/issues/683)) ([08fbf4f](https://github.com/onecli/onecli/commit/08fbf4fb8982903ad84603f0b65b079762ac3923))
+* scope gateway cors to the dashboard origin ([#473](https://github.com/onecli/onecli/issues/473)) ([5b82afe](https://github.com/onecli/onecli/commit/5b82afe4e4d5331b291cecbd68b8846a50a669f5))
+* sign in with AUTH_SECRET alone, and upgrade 1.x databases from before the migration history ([#688](https://github.com/onecli/onecli/issues/688)) ([cec026e](https://github.com/onecli/onecli/commit/cec026ec9070a935eb6eb25fd79659b765003e51))
+* upgrade better-auth to 1.7.30, clearing its four advisories ([#681](https://github.com/onecli/onecli/issues/681)) ([f430bd5](https://github.com/onecli/onecli/commit/f430bd509601d822978d4dc92c6d9f9db0c5a136))
+
 ## [3.3.1](https://github.com/onecli/onecli/compare/v3.3.0...v3.3.1) (2026-12-12)
 
 

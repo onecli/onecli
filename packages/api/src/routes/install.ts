@@ -15,6 +15,7 @@ const VALID_TOOLS = [
   "cursor",
   "codex",
   "hermes",
+  "jcode",
   "opencode",
   "openclaw",
 ];
@@ -35,6 +36,7 @@ const TOOL_ALIASES: Record<
   cursor: { alias: "cursor", label: "Cursor" },
   codex: { alias: "codex", label: "Codex" },
   hermes: { alias: "hermes", label: "Hermes" },
+  jcode: { alias: "jcode", label: "jcode" },
   opencode: { alias: "opencode", label: "OpenCode" },
   openclaw: {
     alias: "openclaw",

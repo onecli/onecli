@@ -1,6 +1,8 @@
 import { db } from "@onecli/db";
 import type { Prisma } from "@onecli/db";
+import { liveAuthKeyWhere } from "../lib/auth-key-life";
 import { makeCredential } from "../lib/credentials";
+import { firstUntakenName } from "../lib/free-name";
 import { flushGatewayCache } from "../lib/gateway-invalidate";
 import { isNameTaken, keyEndsAt } from "../lib/key-rules";
 import type { KeyPermission } from "../providers/types";
@@ -12,10 +14,7 @@ import {
   AUDIT_STATUS,
   writeAuditRowOrThrow,
 } from "./audit-service";
-import {
-  liveAuthKeyWhere,
-  revokeAuthKeysOfIdentitiesInTx,
-} from "./auth-key-service";
+import { revokeAuthKeysOfIdentitiesInTx } from "./auth-key-service";
 import { lockDevicesOf } from "./devices-lock";
 import { ServiceError, nameTakenError } from "./errors";
 import {
@@ -52,7 +51,6 @@ export const DEVICE_KEY_NAME = "onecli login";
 /** A new device whose terminal gave no name it can be shown by. */
 const DEFAULT_DEVICE_NAME = "Device";
 /** How many numbered names a sign-in tries before it gives up. */
-const MAX_NAME_TRIES = 20;
 
 /** Where a device stands, as its person sees it. */
 export type DeviceStatus = "signed_in" | "signed_out" | "paused";
@@ -113,6 +111,10 @@ const ownDevicesWhere = (owner: DeviceOwner) =>
 
 const deviceNotFound = () =>
   new ServiceError("NOT_FOUND", "No such device of yours.");
+
+/** What a device is told when its key left it while it signed itself out. */
+export const KEY_LEFT_DEVICE =
+  "The key of this call moved to another device while it signed out, and still works. Call again to sign that device out.";
 
 const deviceNameTaken = () =>
   nameTakenError("You already have a device with this name.");
@@ -310,6 +312,13 @@ export interface SignOutActor {
  * told, after the commit, once for each organization: a device has no
  * vault, and an organization's flush covers every vault where one of its
  * sessions ended. Answers how many devices were signed out.
+ *
+ * A device that signs itself out (`via: "device"`) calls with its own key,
+ * so its sign-out revokes that key. One that revoked none is refused with
+ * `CONFLICT` and undone: a claim moved the key to its person's device
+ * after the call was let in as the old one, and the key works on. So the
+ * answer never says a key stopped that did not, whichever of the two came
+ * first. The call made again is let in as the person's device.
  */
 export const signOutDevices = async (
   owner: DeviceOwner,
@@ -319,6 +328,12 @@ export const signOutDevices = async (
 ): Promise<number> => {
   const signedOut = await db.$transaction(async (tx) => {
     const out = await signOutOwnDevicesInTx(tx, owner, which, now);
+    if (
+      actor.via === "device" &&
+      out.every(({ result }) => result.revokedAuthKeyCount === 0)
+    ) {
+      throw new ServiceError("CONFLICT", KEY_LEFT_DEVICE);
+    }
     for (const { organizationId, device, result } of out) {
       await writeAuditRowOrThrow(tx, {
         organizationId,
@@ -365,23 +380,6 @@ const deviceOrganizationOf = async (
 
 // ── Sign-in ──────────────────────────────────────────────────────────────
 
-/**
- * The first of `base`, `base (2)`, `base (3)`, ... that is not taken, cut
- * to fit a device's name. Null when every try is taken.
- */
-const firstFreeName = async (
-  base: string,
-  isTaken: (name: string) => Promise<boolean>,
-): Promise<string | null> => {
-  for (let n = 1; n <= MAX_NAME_TRIES; n++) {
-    const number = n === 1 ? "" : ` (${n})`;
-    const cut = base.slice(0, MAX_IDENTITY_NAME_LENGTH - number.length);
-    const name = `${cut.trimEnd()}${number}`;
-    if (!(await isTaken(name))) return name;
-  }
-  return null;
-};
-
 /** What a sign-in asked for, as the terminal said it. Hints only. */
 export interface DeviceSignIn {
   organizationId: string;
@@ -394,6 +392,11 @@ export interface DeviceSignIn {
   agentKind: string | null;
   /** `onecli login --use-only`: the key only starts agent sessions. */
   useOnly: boolean;
+  /**
+   * When the key ends, where it is not 90 days from now: an unclaimed
+   * account's key ends with the account.
+   */
+  keyExpiresAt?: Date;
 }
 
 /** What a sign-in made: what its hand-off and audit rows name. */
@@ -403,6 +406,8 @@ export interface SignedInDevice {
   key: { id: string; name: string; expiresAt: Date };
   /** The device key itself. Handed out once, never stored as it is. */
   token: string;
+  /** The id inside the token. Safe to log. */
+  tokenId: string;
   manages: boolean;
   /** The device's earlier keys, which this sign-in replaced. */
   replacedKeyCount: number;
@@ -424,7 +429,10 @@ export interface SignedInDevice {
  */
 const keepOrMakeDeviceInTx = async (
   tx: Prisma.TransactionClient,
-  signIn: DeviceSignIn,
+  signIn: Pick<
+    DeviceSignIn,
+    "organizationId" | "userId" | "deviceId" | "deviceName"
+  >,
 ): Promise<SignedInDevice["device"]> => {
   const { organizationId, userId } = signIn;
   if (signIn.deviceId) {
@@ -433,8 +441,9 @@ const keepOrMakeDeviceInTx = async (
     >`SELECT id, name FROM identities WHERE id = ${signIn.deviceId} AND organization_id = ${organizationId} AND user_id = ${userId} AND vault_id IS NULL AND deleted_at IS NULL AND disabled_at IS NULL FOR UPDATE`;
     if (kept) return { ...kept, made: false };
   }
-  const name = await firstFreeName(
+  const name = await firstUntakenName(
     signIn.deviceName ?? DEFAULT_DEVICE_NAME,
+    MAX_IDENTITY_NAME_LENGTH,
     async (name) =>
       (await tx.identity.count({
         where: { organizationId, userId, name, deletedAt: null },
@@ -464,9 +473,10 @@ const keepOrMakeDeviceInTx = async (
 
 /**
  * Signs a device in: keeps or makes the person's device, revokes its
- * earlier keys, and makes its one device key (90 days, `manage` unless the
- * terminal asked `--use-only`). The sessions the earlier keys started keep
- * running: they end when they run out or when the device is signed out.
+ * earlier keys, and makes its one device key (90 days unless the sign-in
+ * names an end, `manage` unless the terminal asked `--use-only`). The
+ * sessions the earlier keys started keep running: they end when they run
+ * out or when the device is signed out.
  * Takes the person's devices lock first, so two sign-ins of one person run
  * one after the other and each finds the names and keys the other left.
  */
@@ -488,6 +498,8 @@ export const signInDeviceInTx = async (
       );
   const permissions: KeyPermission[] = signIn.useOnly ? [] : ["manage"];
   const made = makeCredential("device");
+  // A device key always ends.
+  const expiresAt = signIn.keyExpiresAt ?? keyEndsAt(DEVICE_KEY_DAYS, now);
   const key = await tx.identityAuthKey.create({
     data: {
       organizationId,
@@ -495,19 +507,87 @@ export const signInDeviceInTx = async (
       tokenId: made.tokenId,
       secretHash: made.secretHash,
       name: DEVICE_KEY_NAME,
-      expiresAt: keyEndsAt(DEVICE_KEY_DAYS, now),
+      expiresAt,
       permissions,
       agentKind: signIn.agentKind,
       createdByUserId: userId,
       createdByKeyId: null,
     },
-    select: { id: true, name: true, expiresAt: true },
+    select: { id: true, name: true },
   });
   return {
     device,
-    key,
+    key: { ...key, expiresAt },
     token: made.token,
+    tokenId: made.tokenId,
     manages: !signIn.useOnly,
     replacedKeyCount,
   };
+};
+
+/** A person's claim of the device key an agent's sign-up made. */
+export interface DeviceKeyClaim {
+  /** The key, by its token's id, and the unclaimed organization it is in
+   *  until now. */
+  keyTokenId: string;
+  fromOrganizationId: string;
+  /** The person who claims, and the organization they claim into. */
+  organizationId: string;
+  userId: string;
+  /** What the agent calls its machine. A label for the new device. */
+  deviceName: string | null;
+  /** The key may manage as its person, as one from `onecli login` may. */
+  manage: boolean;
+}
+
+/** What a claim made and moved: what its answer and audit rows name. */
+export type ClaimedDeviceKey = Pick<
+  SignedInDevice,
+  "device" | "key" | "manages"
+>;
+
+/**
+ * Claims a sign-up's device key for a person: makes their device, as a
+ * sign-in does, and moves the key's row onto it, with 90 days from now and
+ * the right to manage or not. No key is made and none is replaced: the
+ * token the agent holds is the same, and from this write it is a key of
+ * this person's device in their organization. Takes the person's devices
+ * lock, as a sign-in does.
+ *
+ * `null` when the key is not a live key of the unclaimed organization any
+ * more (the agent signed it out). The caller then throws, so the device
+ * made above is rolled back with its transaction.
+ */
+export const claimDeviceKeyInTx = async (
+  tx: Prisma.TransactionClient,
+  claim: DeviceKeyClaim,
+  now: Date,
+): Promise<ClaimedDeviceKey | null> => {
+  const { organizationId, userId, manage } = claim;
+  await lockDevicesOf(tx, { organizationId, userId });
+  const device = await keepOrMakeDeviceInTx(tx, {
+    organizationId,
+    userId,
+    deviceId: null,
+    deviceName: claim.deviceName,
+  });
+  const permissions: KeyPermission[] = manage ? ["manage"] : [];
+  const expiresAt = keyEndsAt(DEVICE_KEY_DAYS, now);
+  const [key] = await tx.identityAuthKey.updateManyAndReturn({
+    where: {
+      tokenId: claim.keyTokenId,
+      organizationId: claim.fromOrganizationId,
+      revokedAt: null,
+      expiresAt: { gt: now },
+    },
+    data: {
+      organizationId,
+      identityId: device.id,
+      permissions,
+      expiresAt,
+      createdByUserId: userId,
+    },
+    select: { id: true, name: true },
+  });
+  return key ? { device, key: { ...key, expiresAt }, manages: manage } : null;
 };

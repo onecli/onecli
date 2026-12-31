@@ -29,7 +29,7 @@ use inject::secret_inject::find_secret_hosts;
 use policy::{check_rate_limit, ConditionBody, MatchedRule, PolicyDecision};
 
 use super::assemble::assemble_v2;
-use super::evaluate::{always_allow_tool_of, evaluate_outcome, Outcome};
+use super::evaluate::{always_allow_tool_of, carried_service_rule, evaluate_outcome, Outcome};
 use super::secret_reads::secret_read;
 use super::types::{Action, NewRule, PolicyRequest, RateWindow, Scope};
 
@@ -38,11 +38,12 @@ use super::types::{Action, NewRule, PolicyRequest, RateWindow, Scope};
 /// - a rule carries a `body contains` condition on a target that can match
 ///   this request's host (without the body a restrictive rule would decide on
 ///   nothing; with #999's fail-closed truncation it would over-block instead);
-/// - a rule's app/connection target names a `graphqlOps`-discriminated tool
-///   whose host surface covers this request (without the body the classifier
-///   fail-closes every request to "mutation", so an allow on the query tool
-///   would stop matching and break allowed queries - deny stays safe,
-///   usability does not).
+/// - a rule's app/connection target names a body-discriminated tool
+///   (`graphqlOps`, or `lfsOps` on a Git LFS batch request) whose host
+///   surface covers this request (without the body the classifiers
+///   fail-close every request to "mutation" or "upload", so an allow on the
+///   query or clone tool would stop matching and break allowed queries and
+///   downloads - deny stays safe, usability does not).
 ///
 /// HOST-NARROWED (#999): the pre-#999 form armed on ANY body-needing rule for
 /// EVERY request through the workspace, which dragged large-bodied
@@ -90,7 +91,7 @@ pub fn needs_body_buffer(v2: &PolicyV2Rules, policy_host: &str, path: &str) -> b
                             .map(String::as_str)
                     });
                     provider.is_some_and(|provider| {
-                        super::catalog::any_graphql_discriminated_for_host(
+                        super::catalog::any_body_discriminated_for_host(
                             provider,
                             &t.app_tools,
                             host,
@@ -403,12 +404,77 @@ pub fn would_allow(
         v2,
     );
     match evaluate_outcome(&rules, &request, ConditionBody::None) {
-        Outcome::Rule(rule) => {
-            rule.action == Action::Allow && !rule.require_approval && rule.rate_limit.is_none()
-        }
+        Outcome::Rule(rule) => plain_allow(rule),
         Outcome::DenyDefault(_) => false,
         Outcome::Allow => true,
     }
+}
+
+/// What the permission of the services a request carries says of sending it
+/// again with them ([`carried_services_permission`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CarriedPermission {
+    /// A plain allow, or no permission row: it goes, asking nobody.
+    Allow,
+    /// A person approves each call: it does not go now, and a new request
+    /// with these services is held for that approval.
+    Ask,
+    /// It does not go: never, or a count this send may not take.
+    Refuse,
+}
+
+/// May a request the rules already let out go out again with other
+/// credentials, asking nobody? For `llm_chain`'s move to the next key.
+///
+/// Every rule that does not turn on which credential a request carries
+/// decided this request already, and it went out: allowed, counted once,
+/// or approved by a person. A new credential changes only the permission of
+/// the services it carries, so only those are read, on the same body: their
+/// strictest decides. A service with no permission row was put in the
+/// session by the other rules, which let the request out. Side-effect free.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn carried_services_permission(
+    proxy_ctx: &ProxyContext,
+    host: &str,
+    method: &str,
+    path: &str,
+    is_llm_host: bool,
+    winning_connection_id: Option<&str>,
+    injected_secret_ids: &[String],
+    v2: &PolicyV2Rules,
+    body: ConditionBody<'_>,
+) -> CarriedPermission {
+    let Some(_) = full_identity(proxy_ctx) else {
+        return CarriedPermission::Refuse;
+    };
+    let (rules, request) = policy_input(
+        host,
+        method,
+        path,
+        !injected_secret_ids.is_empty(),
+        is_llm_host,
+        winning_connection_id,
+        injected_secret_ids,
+        v2,
+    );
+    match carried_service_rule(&rules, &request, body) {
+        None => CarriedPermission::Allow,
+        Some(rule) if plain_allow(rule) => CarriedPermission::Allow,
+        Some(rule)
+            if rule.action == Action::Allow
+                && rule.require_approval
+                && rule.rate_limit.is_none() =>
+        {
+            CarriedPermission::Ask
+        }
+        Some(_) => CarriedPermission::Refuse,
+    }
+}
+
+/// An allow with no question and no count.
+fn plain_allow(rule: &NewRule) -> bool {
+    rule.action == Action::Allow && !rule.require_approval && rule.rate_limit.is_none()
 }
 
 /// What the rules would decide for a request, when nothing is counted,
@@ -444,7 +510,8 @@ pub enum PreviewDecision {
 /// - whether a rate limit is used up, so a rate-limited allow is
 ///   [`PreviewDecision::AllowWithinLimit`], never a refusal;
 /// - the request's body, so a rule whose conditions need one resolves by
-///   its own polarity, as in [`would_allow`].
+///   its own polarity, as in [`would_allow`]. A caller that holds the body
+///   passes it to [`preview_with_body`].
 #[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn preview(
@@ -452,6 +519,40 @@ pub fn preview(
     host: &str,
     method: &str,
     path: &str,
+    has_injections: bool,
+    is_llm_host: bool,
+    winning_connection_id: Option<&str>,
+    injected_secret_ids: &[String],
+    v2: &PolicyV2Rules,
+) -> (PreviewDecision, Option<MatchedRule>) {
+    preview_with_body(
+        proxy_ctx,
+        host,
+        method,
+        path,
+        ConditionBody::None,
+        has_injections,
+        is_llm_host,
+        winning_connection_id,
+        injected_secret_ids,
+        v2,
+    )
+}
+
+/// [`preview`] of a request whose body the caller holds, as [`evaluate`]
+/// saw it. A rule that reads the body (its conditions, a GraphQL tool, a
+/// Git LFS tool) then decides as it did for the request itself. An
+/// approved request is decided again this way at its release, so an LFS
+/// download held by "Git clone" is still a download there, not the upload
+/// an unread body classifies as.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn preview_with_body(
+    proxy_ctx: &ProxyContext,
+    host: &str,
+    method: &str,
+    path: &str,
+    body: ConditionBody<'_>,
     has_injections: bool,
     is_llm_host: bool,
     winning_connection_id: Option<&str>,
@@ -478,7 +579,7 @@ pub fn preview(
             Scope::Organization => "organization".to_string(),
             Scope::Workspace => "workspace".to_string(),
         },
-        always_allow_tool: always_allow_tool_of(rule, &request, ConditionBody::None),
+        always_allow_tool: always_allow_tool_of(rule, &request, body),
     };
     let returns_secret = secret_read(host, path, has_injections).is_some();
     let held_for_secret = || {
@@ -489,7 +590,7 @@ pub fn preview(
             None,
         )
     };
-    match evaluate_outcome(&rules, &request, ConditionBody::None) {
+    match evaluate_outcome(&rules, &request, body) {
         Outcome::Rule(rule)
             if returns_secret && rule.action == Action::Allow && !rule.require_approval =>
         {
@@ -885,6 +986,7 @@ mod would_allow_tests {
             session_id: Some("s1".into()),
             session_name: None,
             session_token: "not-a-onecli-token".into(),
+            unclaimed_until_ms: None,
         }
     }
 
@@ -986,6 +1088,160 @@ mod would_allow_tests {
 }
 
 #[cfg(test)]
+mod carried_services_tests {
+    use super::*;
+    use db::{PolicyIdentityRow, PolicyRuleV2Row, PolicyTargetRow, SecretHosts};
+    use sqlx::types::Json;
+
+    const LLM: &str = "api.anthropic.com";
+    const MESSAGES: &str = "/v1/messages";
+
+    fn ctx() -> ProxyContext {
+        ProxyContext {
+            workspace_id: Some("w1".into()),
+            organization_id: Some("o1".into()),
+            session_id: Some("s1".into()),
+            session_name: None,
+            session_token: "not-a-onecli-token".into(),
+            unclaimed_until_ms: None,
+        }
+    }
+
+    fn row(id: &str, source: &str, action: &str, target: PolicyTargetRow) -> PolicyRuleV2Row {
+        PolicyRuleV2Row {
+            id: id.into(),
+            logical_id: id.into(),
+            name: id.into(),
+            source: source.into(),
+            priority: 1,
+            is_default: false,
+            action: action.into(),
+            rate_limit: None,
+            rate_limit_window: None,
+            require_approval: false,
+            conditions: None,
+            identities: Json(vec![PolicyIdentityRow {
+                user_id: None,
+                group_id: None,
+                profile_id: Some("p1".into()),
+            }]),
+            targets: Json(vec![target]),
+        }
+    }
+
+    fn target(kind: &str, secret_id: Option<&str>, host: Option<&str>) -> PolicyTargetRow {
+        PolicyTargetRow {
+            kind: kind.into(),
+            app_provider: None,
+            app_tools: Vec::new(),
+            app_connection_scope: None,
+            app_connection_id: None,
+            secret_id: secret_id.map(str::to_string),
+            secret_scope: None,
+            host_pattern: host.map(str::to_string),
+            path_pattern: None,
+            method: None,
+        }
+    }
+
+    /// A key's permission on the vault: allow, ask or never.
+    fn permission(secret: &str, level: &str) -> PolicyRuleV2Row {
+        let action = if level == "never" { "block" } else { "allow" };
+        let mut rule = row(
+            &format!("perm-{secret}"),
+            "permission",
+            action,
+            target("secret", Some(secret), None),
+        );
+        rule.require_approval = level == "ask";
+        rule
+    }
+
+    /// A custom rule over every request to the LLM host.
+    fn over_the_host(id: &str, action: &str) -> PolicyRuleV2Row {
+        row(id, "custom", action, target("network", None, Some(LLM)))
+    }
+
+    /// What the permission says of a request going out again carrying
+    /// `secret`.
+    fn moves_to(
+        proxy_ctx: &ProxyContext,
+        secret: &str,
+        workspace: Vec<PolicyRuleV2Row>,
+    ) -> CarriedPermission {
+        let mut secret_hosts = SecretHosts::default();
+        for id in ["sub-a", "api"] {
+            secret_hosts.by_id.insert(id.into(), vec![LLM.into()]);
+        }
+        let v2 = PolicyV2Rules {
+            workspace,
+            secret_hosts,
+            profile_id: Some("p1".into()),
+            ..Default::default()
+        };
+        carried_services_permission(
+            proxy_ctx,
+            LLM,
+            "POST",
+            MESSAGES,
+            true,
+            None,
+            &[secret.to_string()],
+            &v2,
+            ConditionBody::Full(b"{}"),
+        )
+    }
+
+    #[test]
+    fn a_key_at_allow_takes_the_request_and_one_at_ask_waits_for_a_person() {
+        for (level, said) in [
+            ("allow", CarriedPermission::Allow),
+            ("ask", CarriedPermission::Ask),
+            ("never", CarriedPermission::Refuse),
+        ] {
+            let rules = vec![permission("sub-a", "allow"), permission("api", level)];
+            assert_eq!(moves_to(&ctx(), "api", rules), said, "api at {level}");
+        }
+    }
+
+    /// A rule over every key let this request out already, counted once or
+    /// approved by a person. It does not stop the move, nor count it again.
+    #[test]
+    fn a_rule_over_every_key_does_not_stop_the_move() {
+        let mut rate = over_the_host("rate", "allow");
+        rate.rate_limit = Some(3);
+        rate.rate_limit_window = Some("hour".into());
+        let mut ask = over_the_host("ask", "allow");
+        ask.require_approval = true;
+        for custom in [rate, ask] {
+            let rules = vec![custom, permission("api", "allow")];
+            assert_eq!(moves_to(&ctx(), "api", rules), CarriedPermission::Allow);
+        }
+    }
+
+    /// A key the session holds through a rule of its own, not a permission
+    /// row: that rule let the request out already.
+    #[test]
+    fn a_key_with_no_permission_row_takes_it() {
+        let pick = over_the_host("pick", "allow");
+        assert_eq!(
+            moves_to(&ctx(), "api", vec![pick, permission("sub-a", "ask")]),
+            CarriedPermission::Allow
+        );
+    }
+
+    #[test]
+    fn a_context_without_identity_never_moves() {
+        let mut c = ctx();
+        c.session_id = None;
+        assert_eq!(
+            moves_to(&c, "api", vec![permission("api", "allow")]),
+            CarriedPermission::Refuse
+        );
+    }
+}
+
+#[cfg(test)]
 mod secret_read_floor_tests {
     use super::*;
     use db::{PolicyIdentityRow, PolicyRuleV2Row, PolicyTargetRow};
@@ -1001,6 +1257,7 @@ mod secret_read_floor_tests {
             session_id: Some("s1".into()),
             session_name: None,
             session_token: "not-a-onecli-token".into(),
+            unclaimed_until_ms: None,
         }
     }
 
@@ -1406,5 +1663,125 @@ mod secret_read_floor_tests {
             assert_eq!(seen, PreviewDecision::BlockedByDefault, "missing {part}");
             assert!(matched.is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod preview_with_body_tests {
+    use super::*;
+    use db::{PolicyIdentityRow, PolicyRuleV2Row, PolicyTargetRow};
+    use sqlx::types::Json;
+
+    const GIT: &str = "github.com";
+    const LFS_BATCH: &str = "/acme/app.git/info/lfs/objects/batch";
+    const DOWNLOAD: &[u8] = br#"{"operation":"download","objects":[{"oid":"a","size":1}]}"#;
+    const UPLOAD: &[u8] = br#"{"operation":"upload","objects":[{"oid":"a","size":1}]}"#;
+
+    fn ctx() -> ProxyContext {
+        ProxyContext {
+            workspace_id: Some("w1".into()),
+            organization_id: Some("o1".into()),
+            session_id: Some("s1".into()),
+            session_name: None,
+            session_token: "not-a-onecli-token".into(),
+            unclaimed_until_ms: None,
+        }
+    }
+
+    /// The vault's permission on one GitHub tool.
+    fn tool_rule(id: &str, tool: &str, action: &str, require_approval: bool) -> PolicyRuleV2Row {
+        PolicyRuleV2Row {
+            id: id.into(),
+            logical_id: format!("l{id}"),
+            name: tool.into(),
+            source: "permission".into(),
+            priority: 1,
+            is_default: false,
+            action: action.into(),
+            rate_limit: None,
+            rate_limit_window: None,
+            require_approval,
+            conditions: None,
+            identities: Json(vec![PolicyIdentityRow {
+                user_id: None,
+                group_id: None,
+                profile_id: Some("p1".into()),
+            }]),
+            targets: Json(vec![PolicyTargetRow {
+                kind: "app".into(),
+                app_provider: Some("github".into()),
+                app_tools: vec![tool.into()],
+                app_connection_scope: None,
+                app_connection_id: None,
+                secret_id: None,
+                secret_scope: None,
+                host_pattern: None,
+                path_pattern: None,
+                method: None,
+            }]),
+        }
+    }
+
+    /// Git clone asks, Git push is never.
+    fn clone_asks_push_never() -> PolicyV2Rules {
+        PolicyV2Rules {
+            workspace: vec![
+                tool_rule("clone", "git_clone", "allow", true),
+                tool_rule("push", "git_push", "block", false),
+            ],
+            profile_id: Some("p1".into()),
+            ..Default::default()
+        }
+    }
+
+    fn lfs_batch(body: ConditionBody<'_>) -> PreviewDecision {
+        preview_with_body(
+            &ctx(),
+            GIT,
+            "POST",
+            LFS_BATCH,
+            body,
+            true,
+            false,
+            None,
+            &[],
+            &clone_asks_push_never(),
+        )
+        .0
+    }
+
+    /// An LFS download is held by Git clone, and decided again on its body
+    /// it is still that: an approval of it lets it go at its release.
+    /// Decided on no body it reads as an upload, which Git push refuses:
+    /// that was the approved download refused at its release.
+    #[test]
+    fn an_lfs_download_decided_on_its_body_is_the_clone_it_was_held_as() {
+        assert!(matches!(
+            lfs_batch(ConditionBody::Full(DOWNLOAD)),
+            PreviewDecision::NeedsApproval { .. }
+        ));
+        assert!(matches!(
+            lfs_batch(ConditionBody::Full(UPLOAD)),
+            PreviewDecision::Blocked { .. }
+        ));
+        assert!(matches!(
+            lfs_batch(ConditionBody::None),
+            PreviewDecision::Blocked { .. }
+        ));
+        // A cut body is never read as a download.
+        assert!(matches!(
+            lfs_batch(ConditionBody::Truncated(DOWNLOAD)),
+            PreviewDecision::Blocked { .. }
+        ));
+    }
+
+    /// `preview` is `preview_with_body` with no body.
+    #[test]
+    fn a_preview_is_a_preview_with_no_body() {
+        let v2 = clone_asks_push_never();
+        assert_eq!(
+            preview(&ctx(), GIT, "POST", LFS_BATCH, true, false, None, &[], &v2).0,
+            lfs_batch(ConditionBody::None)
+        );
     }
 }

@@ -13,6 +13,9 @@ const state = vi.hoisted(() => ({
   updateCalls: [] as unknown[][],
   updateError: null as Error | null,
   canUse: true,
+  /** What `assertMaySetSource` was asked, and what it throws. */
+  sourceChecks: [] as unknown[][],
+  sourceError: null as Error | null,
 }));
 
 vi.mock("@onecli/db", () => ({
@@ -53,6 +56,14 @@ vi.mock("./secret-service", () => ({
   },
 }));
 
+vi.mock(import("./key-source-service"), async (actual) => ({
+  ...(await actual()),
+  assertMaySetSource: async (...args: unknown[]) => {
+    state.sourceChecks.push(args);
+    if (state.sourceError) throw state.sourceError;
+  },
+}));
+
 const { replaceServiceValue } = await import("./service-service");
 
 const caller = { userId: "u1", organizationId: "org-1" } as Parameters<
@@ -78,17 +89,26 @@ const refusal = async (p: Promise<unknown>) => {
   return error as ServiceError;
 };
 
+const SOURCE = {
+  provider: "onepassword" as const,
+  ref: "op://Eng/Stripe/credential",
+};
+
 describe("replaceServiceValue", () => {
   beforeEach(() => {
     state.secrets.clear();
     state.updateCalls = [];
     state.updateError = null;
     state.canUse = true;
+    state.sourceChecks = [];
+    state.sourceError = null;
   });
 
   it("hands updateSecret the key's own vault, the value, who and the version read", async () => {
     state.secrets.set("k1", key("k1"));
-    expect(await replaceServiceValue(caller, "k1", PLANTED, 4)).toEqual({
+    expect(
+      await replaceServiceValue(caller, "k1", { value: PLANTED }, 4),
+    ).toEqual({
       vaultId: "vault-a",
       fromVersion: 4,
       version: 5,
@@ -101,6 +121,38 @@ describe("replaceServiceValue", () => {
         { userId: "u1", ifVersion: 4 },
       ],
     ]);
+    // A pasted value is for whoever may use the vault.
+    expect(state.sourceChecks).toEqual([]);
+  });
+
+  it("a source is checked against the key's own vault before anything is written", async () => {
+    state.secrets.set("k1", key("k1"));
+    await replaceServiceValue(caller, "k1", { source: SOURCE }, 2);
+    expect(state.sourceChecks).toEqual([[caller, "vault-a", "onepassword"]]);
+    expect(state.updateCalls).toEqual([
+      [
+        { workspaceId: "vault-a" },
+        "k1",
+        { source: SOURCE },
+        { userId: "u1", ifVersion: 2 },
+      ],
+    ]);
+  });
+
+  it("a refused source writes nothing", async () => {
+    state.secrets.set("k1", key("k1"));
+    state.sourceError = new ServiceError("FORBIDDEN", "manage");
+    expect(
+      (await refusal(replaceServiceValue(caller, "k1", { source: SOURCE }, 2)))
+        .code,
+    ).toBe("FORBIDDEN");
+    expect(state.updateCalls).toEqual([]);
+  });
+
+  it("a key read from a source can be given a pasted value", async () => {
+    state.secrets.set("op", key("op", { valueSource: "onepassword" }));
+    await replaceServiceValue(caller, "op", { value: PLANTED }, 3);
+    expect(state.updateCalls).toHaveLength(1);
   });
 
   it("answers 404 for a foreign, org-level or unusable key", async () => {
@@ -115,30 +167,31 @@ describe("replaceServiceValue", () => {
     state.secrets.set("locked", key("locked"));
     for (const id of ["other", "orgkey", "missing"]) {
       expect(
-        (await refusal(replaceServiceValue(caller, id, PLANTED, 1))).code,
+        (await refusal(replaceServiceValue(caller, id, { value: PLANTED }, 1)))
+          .code,
       ).toBe("NOT_FOUND");
     }
     state.canUse = false;
     expect(
-      (await refusal(replaceServiceValue(caller, "locked", PLANTED, 1))).code,
+      (
+        await refusal(
+          replaceServiceValue(caller, "locked", { value: PLANTED }, 1),
+        )
+      ).code,
     ).toBe("NOT_FOUND");
     expect(state.updateCalls).toEqual([]);
   });
 
-  it("refuses a 1Password key and a path key's unsafe value, in words that never quote it", async () => {
-    state.secrets.set("op", key("op", { valueSource: "onepassword" }));
+  it("refuses a path key's unsafe value, in words that never quote it", async () => {
     state.secrets.set(
       "path",
       key("path", { injectionConfig: { pathTemplate: "/v1/{value}" } }),
     );
-    for (const [id, value] of [
-      ["op", PLANTED],
-      ["path", `${PLANTED}/x`],
-    ] as const) {
-      const error = await refusal(replaceServiceValue(caller, id, value, 1));
-      expect(error.code).toBe("UNPROCESSABLE");
-      expect(error.message).not.toContain(PLANTED);
-    }
+    const error = await refusal(
+      replaceServiceValue(caller, "path", { value: `${PLANTED}/x` }, 1),
+    );
+    expect(error.code).toBe("UNPROCESSABLE");
+    expect(error.message).not.toContain(PLANTED);
     expect(state.updateCalls).toEqual([]);
   });
 
@@ -148,14 +201,17 @@ describe("replaceServiceValue", () => {
       "BAD_REQUEST",
       "Secret value is required",
     );
-    const blank = await refusal(replaceServiceValue(caller, "k1", "  ", 1));
+    const blank = await refusal(
+      replaceServiceValue(caller, "k1", { value: "  " }, 1),
+    );
     expect([blank.code, blank.message]).toEqual([
       "UNPROCESSABLE",
       "Enter a value.",
     ]);
     state.updateError = new ServiceError("CONFLICT", "changed");
     expect(
-      (await refusal(replaceServiceValue(caller, "k1", PLANTED, 1))).code,
+      (await refusal(replaceServiceValue(caller, "k1", { value: PLANTED }, 1)))
+        .code,
     ).toBe("CONFLICT");
   });
 });

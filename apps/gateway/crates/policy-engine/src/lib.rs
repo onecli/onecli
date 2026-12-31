@@ -18,12 +18,14 @@
 //! Self-contained: callers (the proxy, the database proxy and the private
 //! crate) use its public functions and never its internals.
 
+mod acting_reads;
 mod assemble;
 mod catalog;
 mod enforce;
 mod evaluate;
 mod graphql;
 mod inject_select;
+mod lfs;
 mod loaders;
 mod secret_reads;
 
@@ -42,8 +44,11 @@ mod enforce_pg_test;
 #[cfg(test)]
 mod tie_order_pg_test;
 
+pub use acting_reads::read_that_acts;
 pub use enforce::{
-    evaluate, load_connect_v2, needs_body_buffer, preview, would_allow, PreviewDecision,
+    carried_services_permission, evaluate, load_connect_v2, needs_body_buffer, preview,
+    preview_with_body, would_allow, CarriedPermission, PreviewDecision,
 };
 pub use inject_select::derive_inject_selection;
+pub use lfs::{classify_lfs_batch_body, LfsOpKind};
 pub use secret_reads::secret_read;

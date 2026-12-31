@@ -1,3 +1,5 @@
+import { completeCodeExchange } from "./oauth/code-exchange";
+import { NO_PERMISSION } from "./tool-scopes";
 import type { AppDefinition } from "./types";
 
 export const github: AppDefinition = {
@@ -63,6 +65,29 @@ export const github: AppDefinition = {
         access: "write",
       },
     ],
+    // Of the scopes asked, only `repo` writes to a repository: the others
+    // are for gists, projects, codespaces, the profile and notifications.
+    // `public_repo` is not asked for, and writes to public repositories, so
+    // a grant cut down to it keeps the writes. A push is to a gist too,
+    // which `gist` writes. Reads need nothing, since any token reads what
+    // is public. A GraphQL mutation can be for any of them, so any keeps it.
+    toolScopes: {
+      read: NO_PERMISSION,
+      write: ["repo", "public_repo"],
+      tools: {
+        git_push: ["repo", "public_repo", "gist"],
+        graphql_mutation: [
+          "repo",
+          "public_repo",
+          "user",
+          "gist",
+          "notifications",
+          "project",
+          "codespace",
+          "workflow",
+        ],
+      },
+    },
     buildAuthUrl: ({ appCredentials, redirectUri, scopes, state }) => {
       const url = new URL("https://github.com/login/oauth/authorize");
       url.searchParams.set("client_id", appCredentials.clientId!);
@@ -96,45 +121,15 @@ export const github: AppDefinition = {
         );
       }
 
-      const tokenData = (await tokenRes.json()) as {
-        access_token?: string;
-        scope?: string;
-        token_type?: string;
-        error?: string;
-        error_description?: string;
-      };
-
-      if (tokenData.error || !tokenData.access_token) {
-        throw new Error(
-          tokenData.error_description ?? "Failed to exchange code for token",
-        );
-      }
-
-      const credentials: Record<string, unknown> = {
-        access_token: tokenData.access_token,
-        token_type: tokenData.token_type,
-      };
-      const scopes = tokenData.scope?.split(",").filter(Boolean) ?? [];
-
-      let metadata: Record<string, unknown> | undefined;
-      const userRes = await fetch("https://api.github.com/user", {
-        headers: { Authorization: `Bearer ${tokenData.access_token}` },
-      });
-
-      if (userRes.ok) {
-        const user = (await userRes.json()) as {
-          login?: string;
-          name?: string;
-          avatar_url?: string;
-        };
-        metadata = {
+      return completeCodeExchange(
+        tokenRes,
+        "https://api.github.com/user",
+        (user: { login?: string; name?: string; avatar_url?: string }) => ({
           username: user.login,
           name: user.name,
           avatarUrl: user.avatar_url,
-        };
-      }
-
-      return { credentials, scopes, metadata };
+        }),
+      );
     },
   },
   configurable: {

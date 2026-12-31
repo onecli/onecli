@@ -21,6 +21,7 @@ use common::util::host_matches;
 use policy::{matches_request, ConditionBody, PolicyAction, PolicyRule};
 
 use super::graphql::classify_graphql_body;
+use super::lfs::{classify_lfs_batch_body, is_lfs_batch_path};
 
 /// One tool's endpoint fan-out, mirroring `CatalogTool` in `catalog-json.ts`.
 /// `methods` empty = any method (the `[tool.method ?? null]` fallback in
@@ -40,6 +41,21 @@ struct CatalogTool {
     /// agrees - `"query"` requires a provably pure query document; every
     /// doubtful body classifies as `"mutation"`.
     graphql_ops: Option<String>,
+    /// Git LFS batch discrimination (`AppTool.lfsOps`): present only on the
+    /// git tools. On a Git LFS batch request the tool matches only when the
+    /// FAIL-CLOSED body classifier (`lfs.rs`) agrees - `"download"` requires
+    /// a body that provably asks to download; every doubtful body
+    /// classifies as `"upload"`. On the tool's other paths it does nothing.
+    lfs_ops: Option<String>,
+}
+
+impl CatalogTool {
+    /// Whether this request's body decides if the tool matches it: a
+    /// GraphQL-discriminated tool always, an LFS-discriminated one on a Git
+    /// LFS batch request.
+    fn reads_body(&self, request_path: &str) -> bool {
+        self.graphql_ops.is_some() || (self.lfs_ops.is_some() && is_lfs_batch_path(request_path))
+    }
 }
 
 type Catalog = HashMap<String, HashMap<String, CatalogTool>>;
@@ -83,6 +99,31 @@ fn single_host_family(provider_tools: &HashMap<String, CatalogTool>) -> bool {
     }
 }
 
+/// Whether the request reaches the app on an injection MIRROR: a host no tool
+/// of the app names, that serves the same API. Either a path-scoped mirror
+/// (Gmail's `www.googleapis.com/gmail/`) or, for a single-host-family app, any
+/// host the app injects on (datadog `.datadoghq.eu`, sentry apex). An app with
+/// a host per service (AWS) has no such twin, so a tool rule never reaches a
+/// sibling service.
+///
+/// A host some tool names is that tool's own, never a mirror, even when its
+/// host rule is path-scoped: Context.dev's `/*` tools on `r.context.dev` must
+/// not decide a call to the MCP server on `mcp.context.dev/mcp`.
+fn reached_via_mirror(
+    provider: &str,
+    provider_tools: &HashMap<String, CatalogTool>,
+    request_host: &str,
+    request_path: &str,
+) -> bool {
+    let named = provider_tools
+        .values()
+        .any(|tool| tool.hosts.iter().any(|h| host_matches(request_host, h)));
+    !named
+        && (apps::provider_matches_path_scoped(provider, request_host, request_path)
+            || (single_host_family(provider_tools)
+                && apps::provider_matches_host_and_path(provider, request_host, request_path)))
+}
+
 /// Build a throwaway `policy::PolicyRule` so an app tool's path×method variant
 /// routes through the gateway's exact `matches_request`. Conditions ride from
 /// the owning rule, and `action` carries the owning rule's POLARITY (#999):
@@ -123,9 +164,7 @@ pub(super) fn app_target_could_match_host(
     if tools.is_empty() {
         return false;
     }
-    let host_via_mirror = apps::provider_matches_path_scoped(provider, request_host, request_path)
-        || (single_host_family(provider_tools)
-            && apps::provider_matches_host_and_path(provider, request_host, request_path));
+    let host_via_mirror = reached_via_mirror(provider, provider_tools, request_host, request_path);
     host_via_mirror
         || tools.iter().any(|tool_id| {
             provider_tools
@@ -134,13 +173,15 @@ pub(super) fn app_target_could_match_host(
         })
 }
 
-/// Does an app target name a `graphqlOps`-discriminated tool that could match
-/// this request's host? Drives the body-buffer decision: without the buffered
-/// body the classifier fail-closes every request to "mutation", which would
-/// break allowed queries — but only requests the tool's host surface can
-/// reach need the body at all (#999). A whole-app target (empty tools)
-/// matches host-only and never consults the classifier, so it needs no body.
-pub(super) fn any_graphql_discriminated_for_host(
+/// Does an app target name a body-discriminated tool (`graphqlOps`, or
+/// `lfsOps` on a Git LFS batch request) that could match this request's
+/// host? Drives the body-buffer decision: without the buffered body the
+/// classifiers fail-close every request (to "mutation", to "upload"), which
+/// would break allowed queries and downloads — but only requests the tool's
+/// host surface can reach need the body at all (#999). A whole-app target
+/// (empty tools) matches host-only and never consults a classifier, so it
+/// needs no body.
+pub(super) fn any_body_discriminated_for_host(
     provider: &str,
     tools: &[String],
     request_host: &str,
@@ -149,12 +190,12 @@ pub(super) fn any_graphql_discriminated_for_host(
     let Some(provider_tools) = catalog().get(provider) else {
         return false;
     };
-    let any_graphql = tools.iter().any(|tool_id| {
+    let any_discriminated = tools.iter().any(|tool_id| {
         provider_tools
             .get(tool_id)
-            .is_some_and(|tool| tool.graphql_ops.is_some())
+            .is_some_and(|tool| tool.reads_body(request_path))
     });
-    any_graphql && app_target_could_match_host(provider, tools, request_host, request_path)
+    any_discriminated && app_target_could_match_host(provider, tools, request_host, request_path)
 }
 
 /// Does the request hit the app target? Mirrors `appTargetMatches` (byte-lockstep
@@ -218,8 +259,9 @@ pub(super) fn app_target_matches(
 /// tools sharing a GraphQL endpoint. An "Always allow" click flips one tool
 /// for every future request it covers, so the tool must be the request's
 /// alone: when two tools describe it, or the operation lives in a body the
-/// card does not show (every Linear mutation is `POST /graphql`), flipping
-/// the listed one could allow more than the reviewer saw.
+/// card does not show (every Linear mutation is `POST /graphql`, every Git
+/// LFS transfer `POST …/objects/batch`), flipping the listed one could allow
+/// more than the reviewer saw.
 pub(super) fn is_sole_tool(
     provider: &str,
     tool_id: &str,
@@ -232,7 +274,7 @@ pub(super) fn is_sole_tool(
     };
     if provider_tools
         .get(tool_id)
-        .is_none_or(|tool| tool.graphql_ops.is_some())
+        .is_none_or(|tool| tool.reads_body(request_path))
     {
         return false;
     }
@@ -274,17 +316,9 @@ pub(super) fn matched_tool<'t>(
     if tools.is_empty() {
         return None;
     }
-    // The host is the app's per-tool catalog host OR an injection MIRROR of the
-    // app (tool-independent → computed once): a path-scoped mirror (Gmail's
-    // `www.googleapis.com/gmail/`), or — for a single-host-family app (all its
-    // tools on one host, so its other injection hosts are regional/apex twins of
-    // the same API, e.g. datadog `.datadoghq.eu`, sentry apex) — any host the app
-    // injects on. A multi-host-family app (AWS's per-service `ec2.*`/`s3.*`/…) is
-    // excluded, so a tool rule can never bleed across sibling services on a
-    // shared credential zone.
-    let host_via_mirror = apps::provider_matches_path_scoped(provider, request_host, request_path)
-        || (single_host_family(provider_tools)
-            && apps::provider_matches_host_and_path(provider, request_host, request_path));
+    // The host is the tool's own catalog host, or an injection mirror of the
+    // app (tool-independent, so computed once).
+    let host_via_mirror = reached_via_mirror(provider, provider_tools, request_host, request_path);
     tools.iter().find(|tool_id| {
         let Some(tool) = provider_tools.get(tool_id.as_str()) else {
             return false;
@@ -309,6 +343,23 @@ pub(super) fn matched_tool<'t>(
                 super::graphql::GraphqlOpKind::Mutation
             } else {
                 classify_graphql_body(body.bytes())
+            };
+            if classified.as_catalog_str() != ops {
+                return false;
+            }
+        }
+        // LFS-discriminated tool on a Git LFS batch request: the same rule,
+        // failing closed to "upload" (a query string or a truncated body
+        // included).
+        if let Some(ops) = tool
+            .lfs_ops
+            .as_deref()
+            .filter(|_| is_lfs_batch_path(request_path))
+        {
+            let classified = if request_path.contains('?') || body.is_truncated() {
+                super::lfs::LfsOpKind::Upload
+            } else {
+                classify_lfs_batch_body(body.bytes())
             };
             if classified.as_catalog_str() != ops {
                 return false;
@@ -556,6 +607,7 @@ mod tests {
             paths: vec!["/*".to_string()],
             methods: vec![],
             graphql_ops: None,
+            lfs_ops: None,
         };
         let map = |pairs: &[(&str, CatalogTool)]| -> HashMap<String, CatalogTool> {
             pairs
@@ -568,6 +620,7 @@ mod tests {
                             paths: v.paths.clone(),
                             methods: v.methods.clone(),
                             graphql_ops: v.graphql_ops.clone(),
+                            lfs_ops: v.lfs_ops.clone(),
                         },
                     )
                 })
@@ -1324,6 +1377,93 @@ mod tests {
             "api.github.com",
             "GET",
             "/repos/o/r/issues/123"
+        ));
+    }
+
+    /// Over every tool of every app: a rule that restricts a tool covers each
+    /// other spelling of the tool's own paths, and never an ordinary path that
+    /// is another tool's alone.
+    #[test]
+    fn a_restricted_tool_covers_every_spelling_of_its_own_paths_only() {
+        let hit = |tool: &CatalogTool, path: &str, action: PolicyAction| {
+            tool.paths.iter().any(|pattern| {
+                let rule = variant_rule(pattern, None, &None, action.clone());
+                matches_request(&rule, "GET", path, ConditionBody::None)
+            })
+        };
+        let share = |a: &[String], b: &[String]| a.iter().any(|x| b.contains(x));
+        let mut checked = 0;
+        for (provider, tools) in catalog() {
+            for (id, tool) in tools {
+                for pattern in tool
+                    .paths
+                    .iter()
+                    .filter(|p| !matches!(p.as_str(), "*" | "/*" | "/"))
+                {
+                    let path = pattern.replace('*', "id1");
+                    let toggled = match path.strip_suffix('/') {
+                        None => format!("{path}/"),
+                        Some(path) => path.to_string(),
+                    };
+                    for spelling in [
+                        toggled,
+                        path.to_ascii_uppercase(),
+                        path.replace('/', "//"),
+                        format!("/{}", path[1..].replace('/', "%2F")),
+                        format!("{}/", path.replacen("id1", "acme%2Fweb", 1)),
+                        path.replacen('e', "%2565", 1),
+                        format!("{path}%20"),
+                        format!("{path};v=1"),
+                        format!("{}.json", path.trim_end_matches('/')),
+                    ] {
+                        checked += 1;
+                        assert!(
+                            hit(tool, &spelling, PolicyAction::Block),
+                            "{provider} {id} {spelling}"
+                        );
+                    }
+                    for (other_id, other) in tools {
+                        let same_request = share(&tool.hosts, &other.hosts)
+                            && (tool.methods.is_empty()
+                                || other.methods.is_empty()
+                                || share(&tool.methods, &other.methods));
+                        if same_request && !hit(other, &path, PolicyAction::Allow) {
+                            assert!(
+                                !hit(other, &path, PolicyAction::Block),
+                                "{provider} {other_id} claims {id}'s {path}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 5_000, "only {checked} spellings checked");
+    }
+
+    // Context.dev's reader and search tools match every path of their own hosts.
+    // They must never decide a call to its MCP server, whose host rule is
+    // path-scoped: allowing one would let a call past the MCP server's own never.
+    #[test]
+    fn a_tool_never_reaches_a_host_another_tool_names() {
+        let hit = |tool: &str, host: &str, path: &str| {
+            matches("context-dev", &[tool], host, "POST", path)
+        };
+        assert!(hit("mcp_access", "mcp.context.dev", "/mcp"));
+        for tool in ["read_url", "search_url"] {
+            for path in ["/mcp", "/mcp/", "/mcp/../token"] {
+                assert!(!hit(tool, "mcp.context.dev", path), "{tool} {path}");
+            }
+        }
+        assert!(hit("read_url", "r.context.dev", "/"));
+        assert!(!hit("read_url", "s.context.dev", "/"));
+        assert!(hit("search_url", "s.context.dev", "/"));
+        // A host no tool names stays a mirror of the app's one API.
+        assert!(matches(
+            "gmail",
+            &["create_draft"],
+            "www.googleapis.com",
+            "POST",
+            "/gmail/v1/users/me/drafts"
         ));
     }
 
@@ -2087,11 +2227,15 @@ mod tests {
                         let method = tool.methods.first().map(String::as_str).unwrap_or("POST");
                         // Skip graphql-discriminated tools' body coupling by
                         // matching with the kind their ops demand.
-                        let body: Vec<u8> = match tool.graphql_ops.as_deref() {
-                            Some("query") => br#"{"query": "query { x }"}"#.to_vec(),
-                            Some(_) => br#"{"query": "mutation { x }"}"#.to_vec(),
-                            None => Vec::new(),
-                        };
+                        let body: Vec<u8> =
+                            match (tool.graphql_ops.as_deref(), tool.lfs_ops.as_deref()) {
+                                (Some("query"), _) => br#"{"query": "query { x }"}"#.to_vec(),
+                                (Some(_), _) => br#"{"query": "mutation { x }"}"#.to_vec(),
+                                (None, Some(op)) => {
+                                    format!(r#"{{"operation":"{op}"}}"#).into_bytes()
+                                }
+                                (None, None) => Vec::new(),
+                            };
                         let matched = app_target_matches(
                             provider,
                             &tool_vec,

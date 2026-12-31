@@ -37,9 +37,8 @@ const NO_BOUNDARY = new Set([
   "org",
   "o/[orgId]/settings",
   "o/[orgId]/v/[vaultId]/activity",
+  "o/[orgId]/v/[vaultId]/services/[serviceId]",
   "o/[orgId]/v/[vaultId]/sessions/[sessionId]",
-  // The short link to a vault: it finds the organization and forwards.
-  "v/[vaultId]",
 ]);
 
 const pageFolders = (dir: string, out: string[] = []): string[] => {

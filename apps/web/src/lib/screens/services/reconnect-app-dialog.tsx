@@ -1,7 +1,6 @@
 "use client";
 
-import { useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Loader2 } from "lucide-react";
 import { toast } from "sonner";
 import {
@@ -15,8 +14,13 @@ import {
 } from "@onecli/ui/components/alert-dialog";
 import { Button } from "@onecli/ui/components/button";
 import { useConnectWindow } from "@/hooks/use-connect-window";
-import { useQueryKeys } from "@/hooks/use-query-keys";
 import type { Service } from "@/lib/api/v2-services";
+import { connectProblem } from "@/lib/screens/add-service/add-service-words";
+import { reconnectScope } from "./reconnect-scope";
+
+/** What was pressed. Add permissions is a sign-in too: the person ticks
+ *  what they left out the first time. */
+export type ReconnectVerb = "Reconnect" | "Configure" | "Add permissions";
 
 export interface ReconnectAppDialogProps {
   /** An app service: its id is its connection's id. */
@@ -32,6 +36,12 @@ export interface ReconnectAppDialogProps {
   /** A link asked for the reconnect: no window has opened yet, and the
    *  person's press on Reconnect opens the first one. */
   asked?: boolean;
+  /** What was pressed, for the words: Reconnect, Configure for an app given
+   *  its keys in a form, or Add permissions from the Permissions tab. */
+  verb?: ReconnectVerb;
+  /** The app connects with a sign-in. False for one given a key or account
+   *  details in a form: its window asks for those again. */
+  signsIn?: boolean;
   open: boolean;
   onClose: () => void;
   /** The dialog has closed: where the keyboard goes back to. */
@@ -39,48 +49,64 @@ export interface ReconnectAppDialogProps {
 }
 
 /**
- * Sign in to a connected app again, for the same connection in the same
- * vault: new credentials, same service, same permissions, same agents. The
- * connect window (`/app-connect/<app>?connectionId=`) does the work; this
- * dialog waits on it and says where things stand. A window that posts
- * `app-connected` for this app means the sign-in went through.
+ * Sign in to a connected app again, or give it its keys again, for the same
+ * connection in the same vault: new credentials, same service, same
+ * permissions, same agents. The connect window
+ * (`/app-connect/<app>?connectionId=`) does the work. This dialog only
+ * waits on it: a window that posts `app-connected` for this app means the
+ * new credentials are in, and a window that ends any other way closes the
+ * dialog with nothing changed (and a toast, when there is a reason to give).
+ * It is drawn by `useReconnect`, which reads the service again on each
+ * answer of the window.
  */
 export const ReconnectAppDialog = ({
   service,
   appName,
   window: given,
   asked = false,
+  verb = "Reconnect",
+  signsIn = true,
   open,
   onClose,
   onCloseAutoFocus,
 }: ReconnectAppDialogProps) => {
-  const queryKeys = useQueryKeys();
-  const queryClient = useQueryClient();
-  const { waiting, stop, reopen, focus } = useConnectWindow({
+  const adds = verb === "Add permissions";
+  // No stop of its own: only the window's (blocked, closed, needs setup).
+  const { waiting, stop, reopen, focus } = useConnectWindow<never>({
     appId: service.app ?? "",
-    scope: { connectionId: service.id, vaultId: service.vaultId },
+    scope: reconnectScope(service, signsIn),
     given,
     onConnected: () => {
-      toast.success(`${appName} reconnected`);
-      void queryClient.invalidateQueries({
-        queryKey: queryKeys.v2.services.detail(service.id),
-      });
+      toast.success(
+        adds
+          ? `${appName} permissions updated`
+          : signsIn
+            ? `${appName} reconnected`
+            : `${appName} credentials saved`,
+      );
+      // What the sign-in changed is read again by `useReconnect`, which
+      // hears this answer and every later one of the same window.
       onClose();
       return null;
     },
   });
 
-  // Nothing has been tried until the person presses: no problem to show.
+  // Nothing has been tried until the person presses: nothing has stopped.
   const [untried, setUntried] = useState(asked);
-  const problem = untried
-    ? null
-    : stop === "blocked"
-      ? "The browser blocked the connect window. Allow pop-ups for this site, then try again."
-      : stop === "closed"
-        ? `The window was closed before ${appName} was signed in again. Nothing changed.`
-        : stop === "needs_setup"
-          ? `${appName} needs to be set up for this organization before it can connect.`
-          : null;
+  // A window that ended without the sign-in has no screen of its own: the
+  // dialog closes, and the person is back where they pressed. A window they
+  // closed themselves needs no word. Once per stop.
+  const reported = useRef<typeof stop>(null);
+  useEffect(() => {
+    if (untried || !stop || reported.current === stop) return;
+    reported.current = stop;
+    // The words Add service says for the same stops. None for a window
+    // the person closed. Neither of the two that are said names where the
+    // app was going, so the service's name is never read.
+    const words = connectProblem(stop, appName, service.name);
+    if (words) toast.error(words);
+    onClose();
+  }, [untried, stop, appName, service.name, onClose]);
 
   return (
     <AlertDialog
@@ -93,24 +119,25 @@ export const ReconnectAppDialog = ({
       <AlertDialogContent onCloseAutoFocus={onCloseAutoFocus}>
         <AlertDialogHeader>
           <AlertDialogTitle>
-            Reconnect &ldquo;{service.name}&rdquo;
+            {adds ? "Add permissions to" : verb} &ldquo;{service.name}&rdquo;
           </AlertDialogTitle>
           <AlertDialogDescription>
-            Sign in to {appName} again. The service, its permissions and the
-            agent sessions using it stay as they are: only the credentials are
-            replaced.
+            {adds
+              ? `Sign in to ${appName} again and tick the permissions you want to add. Nothing else about the service changes.`
+              : `${
+                  signsIn
+                    ? `Sign in to ${appName} again.`
+                    : `Enter the ${appName} credentials again.`
+                } The service, its permissions and the agent sessions using it stay as they are: only the credentials are replaced.`}
           </AlertDialogDescription>
         </AlertDialogHeader>
         <p role="status" aria-live="polite" className="text-sm">
           {waiting
-            ? `Finish in the window that opened. This closes when ${appName} is signed in.`
+            ? signsIn
+              ? `Finish in the window that opened. This closes when ${appName} is signed in.`
+              : `Finish in the window that opened. This closes when the ${appName} credentials are saved.`
             : ""}
         </p>
-        {problem ? (
-          <p role="alert" className="text-destructive text-sm">
-            {problem}
-          </p>
-        ) : null}
         <AlertDialogFooter>
           <AlertDialogCancel disabled={waiting}>Cancel</AlertDialogCancel>
           {waiting ? (
@@ -131,10 +158,8 @@ export const ReconnectAppDialog = ({
                 <Loader2 className="animate-spin" aria-hidden="true" />
                 Waiting…
               </>
-            ) : untried ? (
-              "Reconnect"
             ) : (
-              "Try again"
+              verb
             )}
           </Button>
         </AlertDialogFooter>

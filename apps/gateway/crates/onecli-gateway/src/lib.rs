@@ -21,11 +21,12 @@ use clap::Parser;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
+use ca::rotation::{self, CaStore, DiskStore, Step};
 use ca::CertificateAuthority;
 use context::{PolicyEngine, RefreshGate};
 use external_source::bitwarden::{BitwardenConfig, BitwardenSourceProvider};
 use external_source::onepassword::OnePasswordSourceProvider;
-use external_source::{ExternalSourceProvider, ExternalSourceService};
+use external_source::{ExternalSourceService, SourceProvider};
 use server::{Entrypoint, GatewayServer};
 
 #[derive(Parser)]
@@ -55,6 +56,14 @@ struct Cli {
     /// back through `GATEWAY_CA_KEY` / `GATEWAY_CA_CERT`. Needs no database.
     #[arg(long)]
     generate_ca: bool,
+
+    /// Take one step of a CA change and exit without starting the proxy:
+    /// `publish`, then `switch`, then `drop-old`. Restart the gateway after
+    /// each. Agents keep working at every step (see `ca::rotation`). Works on
+    /// the CA in `<data-dir>/gateway/`, or where the build keeps its CA.
+    /// Needs no database.
+    #[arg(long, value_name = "STEP")]
+    rotate_ca: Option<Step>,
 }
 
 /// Cap on the final telemetry flush, inside the overall shutdown budget.
@@ -74,8 +83,9 @@ fn default_data_dir() -> &'static str {
 /// Run the gateway with the given [`Hooks`] until shutdown.
 ///
 /// The whole process lifecycle: the rustls provider, the CLI, the one-shot
-/// modes (`--healthcheck`, `--generate-ca`, which exit), the startup checks,
-/// the wiring, the listener and the drain. A binary's `main` is this call.
+/// modes (`--healthcheck`, `--generate-ca`, `--rotate-ca`, which exit), the
+/// startup checks, the wiring, the listener and the drain. A binary's `main`
+/// is this call.
 pub async fn run(mut hooks: Hooks) -> Result<()> {
     // First: every TLS config built below, and reqwest, read this provider.
     ca::install_crypto_provider();
@@ -92,6 +102,10 @@ pub async fn run(mut hooks: Hooks) -> Result<()> {
     // it needs nothing but a writable --data-dir. Exits.
     if cli.generate_ca {
         run_generate_ca(&expand_tilde(&cli.data_dir)).await;
+    }
+
+    if let Some(step) = cli.rotate_ca {
+        run_rotate_ca(hooks.ca_store().await, &expand_tilde(&cli.data_dir), step).await;
     }
 
     // Initialize logging: JSON for production (log aggregators), text for dev
@@ -173,7 +187,7 @@ pub async fn run(mut hooks: Hooks) -> Result<()> {
         let resolved = context::resolved_dashboard();
         match resolved.source {
             DashboardUrlSource::Fallback => warn!(
-                fallback = context::DASHBOARD_URL_FALLBACK,
+                fallback = resolved.url.as_str(),
                 "ONECLI_EXTERNAL_URL is not set: links in agent-facing \
                  responses will point at the fallback and will not open for \
                  anyone reaching OneCLI on a different address. Set \
@@ -181,12 +195,13 @@ pub async fn run(mut hooks: Hooks) -> Result<()> {
                  the URL users browse to."
             ),
             DashboardUrlSource::Canonical => {
-                if let Some(alias) = resolved.alias_conflict.as_deref() {
+                if let Some(conflict) = resolved.alias_conflict.as_ref() {
                     warn!(
                         canonical = resolved.url.as_str(),
-                        alias,
-                        "ONECLI_EXTERNAL_URL and APP_URL disagree; \
-                         ONECLI_EXTERNAL_URL wins. Remove the APP_URL line \
+                        alias = conflict.value.as_str(),
+                        alias_var = conflict.var,
+                        "ONECLI_EXTERNAL_URL and its alias disagree; \
+                         ONECLI_EXTERNAL_URL wins. Remove the alias line \
                          unless the difference is intentional."
                     );
                 }
@@ -199,8 +214,25 @@ pub async fn run(mut hooks: Hooks) -> Result<()> {
     hooks.install_auth();
     hooks.install_request_hooks();
 
+    // The browser origins the gateway's own routes answer CORS for, read once
+    // here so the log shows the set actually in use.
+    {
+        let origins = context::origins::resolved();
+        info!(origins = ?origins.allowed, "browser origins answered on the gateway's own routes");
+        for entry in &origins.ignored {
+            warn!(
+                entry = entry.as_str(),
+                "ONECLI_TRUSTED_ORIGINS entry is not a valid scheme://host[:port] origin; ignoring it"
+            );
+        }
+    }
+
     let ca = CertificateAuthority::load_or_generate(&data_dir).await?;
-    info!("CA certificate loaded");
+    info!(
+        sha256 = %ca.fingerprint(),
+        ends = %ca.not_after()?.date(),
+        "CA certificate loaded"
+    );
 
     // Support both DATABASE_URL and individual DB_* vars (injected separately by some deployments)
     let database_url = match std::env::var("DATABASE_URL") {
@@ -244,13 +276,34 @@ pub async fn run(mut hooks: Hooks) -> Result<()> {
     );
     info!("crypto service initialized");
 
-    // Build the 1Password provider once and share the Arc: the PolicyEngine
-    // resolves `op://` secret values through it, and the ExternalSourceService registers
-    // it as a provider (connection holder for pair/status/picker).
-    let onepassword = Arc::new(OnePasswordSourceProvider::new(
-        pool.clone(),
-        Arc::clone(&crypto),
-    ));
+    // The build's shared stores when a shared store is configured, else
+    // in-memory.
+    let (cache, approval_store, flush_signal) =
+        hooks.create_stores(shared_store.as_deref()).await?;
+    // Received flush signals drop this process's opened rules.
+    flush_signal.subscribe(proxy::connect::flush_signal::handler());
+    info!("cache and approval stores created");
+
+    // The vaults' sources, one provider each. Adding a provider is one line
+    // here and its module in `external_source`.
+    let bitwarden = BitwardenConfig::from_env()?;
+    let providers: Vec<Arc<dyn SourceProvider>> = vec![
+        Arc::new(OnePasswordSourceProvider::new(
+            pool.clone(),
+            Arc::clone(&crypto),
+        )),
+        Arc::new(BitwardenSourceProvider::new(
+            bitwarden,
+            pool.clone(),
+            Arc::clone(&crypto),
+        )),
+    ];
+    // A value a destination refused is dropped on every process, through
+    // the flush signal.
+    let sources = Arc::new(
+        ExternalSourceService::new(providers, pool.clone()).with_signal(Arc::clone(&flush_signal)),
+    );
+    flush_signal.subscribe(sources.flush_handler());
 
     // OAuth refreshes run on their own small, lazily-opened pool so one slow
     // provider can never park the shared pool's connections (see RefreshGate).
@@ -260,35 +313,13 @@ pub async fn run(mut hooks: Hooks) -> Result<()> {
     let policy_engine = Arc::new(PolicyEngine {
         pool,
         crypto: Arc::clone(&crypto),
-        onepassword: Arc::clone(&onepassword),
+        sources,
         refresh_gate,
         credentials: Arc::new(credential_hasher()),
     });
     // The door for the api stays shut on a secret that is too short. Say so
     // once, here, so the operator can see why.
     context::auth::warn_if_internal_secret_too_short();
-
-    let proxy_url = std::env::var("BITWARDEN_PROXY_URL")
-        .unwrap_or_else(|_| "wss://ap.lesspassword.dev".to_string());
-    let bitwarden = BitwardenSourceProvider::new(
-        BitwardenConfig { proxy_url },
-        policy_engine.pool.clone(),
-        Arc::clone(&crypto),
-    );
-    let providers: Vec<Arc<dyn ExternalSourceProvider>> = vec![Arc::new(bitwarden), onepassword];
-    let external_source_service = Arc::new(ExternalSourceService::new(
-        providers,
-        policy_engine.pool.clone(),
-    ));
-    info!("vault service initialized");
-
-    // The build's shared stores when a shared store is configured, else
-    // in-memory.
-    let (cache, approval_store, flush_signal) =
-        hooks.create_stores(shared_store.as_deref()).await?;
-    // Received flush signals drop this process's opened rules.
-    flush_signal.subscribe(proxy::connect::flush_signal::handler());
-    info!("cache and approval stores created");
 
     context::hooks::usage_meter().attach_pool(telemetry_pool.clone());
     telemetry::init(
@@ -369,7 +400,6 @@ pub async fn run(mut hooks: Hooks) -> Result<()> {
         ca,
         cli.port,
         policy_engine,
-        external_source_service,
         server::Stores {
             cache,
             approvals: approval_store,
@@ -411,7 +441,11 @@ pub async fn run(mut hooks: Hooks) -> Result<()> {
         warn!("drain deadline reached, remaining connections will be cut");
     }
     telemetry::core::shutdown(budget.allow(TELEMETRY_FLUSH_TIMEOUT)).await;
+    // After the ledger, which must not lose its time to the observer.
     context::hooks::usage_meter()
+        .shutdown(budget.allow(TELEMETRY_FLUSH_TIMEOUT))
+        .await;
+    telemetry::observer::observer()
         .shutdown(budget.allow(TELEMETRY_FLUSH_TIMEOUT))
         .await;
     // Bounded: a detached approval-cleanup task can briefly hold a connection,
@@ -464,6 +498,27 @@ async fn run_generate_ca(data_dir: &Path) -> ! {
             std::process::exit(1);
         }
     }
+}
+
+/// `onecli-gateway --rotate-ca STEP`: take one step of a CA change and exit.
+/// Says what was done, never the key.
+async fn run_rotate_ca(store: Result<Option<Box<dyn CaStore>>>, data_dir: &Path, step: Step) -> ! {
+    let done = async {
+        let store: Box<dyn CaStore> = match store? {
+            Some(store) => store,
+            None => Box::new(DiskStore::lock(data_dir).await?),
+        };
+        rotation::rotate(store.as_ref(), step).await
+    };
+    match done.await {
+        Ok(true) => println!("done"),
+        Ok(false) => println!("already done"),
+        Err(error) => {
+            eprintln!("rotate-ca: {error:#}");
+            std::process::exit(1);
+        }
+    }
+    std::process::exit(0);
 }
 
 /// Self-probe for container healthchecks (`onecli-gateway --healthcheck`):

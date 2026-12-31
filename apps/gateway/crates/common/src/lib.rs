@@ -4,6 +4,9 @@
 
 pub mod always_allow_tool;
 pub mod compat;
+pub mod exec_run;
+pub mod git;
+pub mod json;
 pub mod method_override;
 pub mod proxy_target;
 pub mod service_ref;

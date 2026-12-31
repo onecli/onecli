@@ -10,12 +10,13 @@ import {
 } from "@onecli/ui/components/table";
 import { cn } from "@onecli/ui/lib/utils";
 import type { AuthKey } from "@/lib/api/v2-machines";
-import { dayOrWords, isExpired } from "@/lib/screens/keys/key-words";
+import { dayOrWords } from "@/lib/screens/keys/key-words";
 import {
   AUTH_KEYS_SHOWN as SHOWN,
   AuthKeysTableHead,
 } from "./auth-keys-table-head";
 import { AuthKeysTableSkeleton } from "./auth-keys-table-skeleton";
+import { IDLE_END_CELL, authKeyStopped } from "./machine-words";
 
 export interface AuthKeysTableProps {
   /** The rows. `undefined` while the first answer is on its way. */
@@ -53,7 +54,7 @@ export const AuthKeysTable = ({
         <AuthKeysTableHead canRevoke={canRevoke} />
         <TableBody>
           {authKeys.map((authKey) => {
-            const expired = isExpired(authKey, now);
+            const expired = authKeyStopped(authKey, now);
             return (
               <TableRow key={authKey.id}>
                 <TableCell className="max-w-0 whitespace-normal">
@@ -88,7 +89,7 @@ export const AuthKeysTable = ({
                   {expired ? (
                     <Badge variant="outline">Expired</Badge>
                   ) : (
-                    dayOrWords(authKey.expiresAt, "")
+                    dayOrWords(authKey.expiresAt, IDLE_END_CELL)
                   )}
                 </TableCell>
                 {canRevoke ? (

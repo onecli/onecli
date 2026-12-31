@@ -94,7 +94,7 @@ describe("/v2 machines client", () => {
   // (which holds the key) is stored for a replay.
   it("never sends an Idempotency-Key when making an auth key", async () => {
     apiFetch.mockResolvedValue(json({ id: "ak1", key: PLANTED }, 201));
-    const made = await createAuthKey("i1", { name: "n", expiresInDays: 30 });
+    const made = await createAuthKey("i1", { name: "n" });
     expect(made.key).toBe(PLANTED);
     expect(call().path).toBe("/v2/machines/i1/auth-keys");
     expect(call().init?.method).toBe("POST");

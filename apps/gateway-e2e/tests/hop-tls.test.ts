@@ -224,7 +224,7 @@ describe("the plain port with a public certificate set", () => {
   );
 
   scenario(
-    "a bad token over plain gets the plain 407, with no hint",
+    "a bad token over plain gets the usual 407, with no use_tls hint",
     async (cx) => {
       const upstream = await cx.upstream();
       await cx.seed();
@@ -235,7 +235,9 @@ describe("the plain port with a public certificate set", () => {
         token: "tok_not_a_real_token",
       });
       expect(res.status).toBe(407);
-      expect(res.body).toBe("");
+      // The answer every refused token gets, never the one that would
+      // tell this token apart.
+      expect(res.json()).toMatchObject({ error: "unauthenticated" });
     },
   );
 });

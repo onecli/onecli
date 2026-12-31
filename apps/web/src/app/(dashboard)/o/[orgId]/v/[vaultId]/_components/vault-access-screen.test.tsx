@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { render, screen, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -30,6 +30,7 @@ vi.mock("@private/vault-share", () => ({
   VaultGroups: ({ vaultId }: { vaultId: string }) => (
     <p>the groups of {vaultId}</p>
   ),
+  VaultUsersActionSkeleton: () => null,
   vaultGroupsPresent: true,
 }));
 
@@ -52,6 +53,8 @@ vi.mock("@/lib/api/v2-machines", async (original) => ({
 const { VaultAccessScreen } = await import("./vault-access-screen");
 const { aMachine } = await import("@/lib/screens/machines/machine-fixtures");
 const { aVault } = await import("@/lib/screens/vaults/vault-fixtures");
+const { QUERY_STALE_MS } = await import("@/providers/query-provider");
+const { V2ApiError } = await import("@/lib/api/v2-client");
 
 const page = <T,>(data: T[], nextCursor: string | null = null) => ({
   data,
@@ -64,7 +67,14 @@ const show = (search = "") => {
     <QueryClientProvider
       client={
         new QueryClient({
-          defaultOptions: { queries: { retry: false, retryDelay: 0 } },
+          defaultOptions: {
+            queries: {
+              retry: false,
+              retryDelay: 0,
+              // As the app's client: a page under its screen reads fresh.
+              staleTime: QUERY_STALE_MS,
+            },
+          },
         })
       }
     >
@@ -120,11 +130,19 @@ describe("a vault's Access", () => {
     expect(api.listOfVault.mock.calls).toEqual([["v1", null]]);
   });
 
-  it("offers New machine to whoever manages the vault, in the tab and in the empty list", async () => {
+  it("offers New machine to whoever manages the vault, on the tabs' line and in the empty list", async () => {
     show("?tab=machines");
     expect(await screen.findByText("No machines yet")).toBeVisible();
     const buttons = screen.getAllByRole("button", { name: "New machine" });
     expect(buttons).toHaveLength(2);
+    // The tab's own is beside the tabs, not in the tab's panel.
+    const panel = screen.getByRole("tabpanel");
+    expect(panel).not.toContainElement(buttons[0] ?? null);
+    expect(panel).toContainElement(buttons[1] ?? null);
+    expect(
+      screen.getByRole("tablist").compareDocumentPosition(buttons[0]!) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
     await userEvent.click(buttons[1] ?? document.body);
     expect(
       within(await screen.findByRole("dialog")).getByRole("heading", {
@@ -157,5 +175,50 @@ describe("a vault's Access", () => {
     expect(await screen.findByText("Loading access")).toBeInTheDocument();
     expect(container).toHaveTextContent("UsersMachinesGroups");
     expect(screen.queryByRole("tab")).toBeNull();
+  });
+});
+
+const refusal = (status: number) =>
+  new V2ApiError({
+    status,
+    code: null,
+    message: "Vault not found.",
+    details: [],
+    requestId: "req-7",
+  });
+
+describe("a vault's Access: first reads", () => {
+  it("on Machines, asks for the machines' page beside the vault, once, before the vault answers", async () => {
+    let answer: (vault: Vault) => void = () => {};
+    vaultsApi.get.mockReturnValue(
+      new Promise<Vault>((resolve) => {
+        answer = resolve;
+      }),
+    );
+    show("?tab=machines&cursor=c2");
+    await waitFor(() => expect(api.listOfVault).toHaveBeenCalledTimes(1));
+    answer(aVault({ canManage: true }));
+    await screen.findByRole("heading", { level: 1, name: "Access" });
+    expect(api.listOfVault).toHaveBeenCalledTimes(1);
+  });
+
+  it("is still Not found for a refused vault, and tries its early read once", async () => {
+    vaultsApi.get.mockRejectedValue(refusal(404));
+    api.listOfVault.mockRejectedValue(refusal(404));
+    show("?tab=machines&cursor=c2");
+    expect(
+      await screen.findByRole("heading", { name: "Not found" }),
+    ).toBeInTheDocument();
+    await waitFor(() => expect(api.listOfVault).toHaveBeenCalledTimes(1));
+    // A refusal is not asked again.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(api.listOfVault).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks for no machines beside the vault on the Users tab", async () => {
+    vaultsApi.get.mockReturnValue(new Promise<Vault>(() => {}));
+    show();
+    expect(await screen.findByText("Loading access")).toBeInTheDocument();
+    expect(api.listOfVault).not.toHaveBeenCalled();
   });
 });

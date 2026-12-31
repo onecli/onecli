@@ -74,6 +74,7 @@ const SCREEN_PAGES = [
   "settings/api-keys",
   "settings/apps",
   "settings/rules",
+  "settings/mcp",
   "settings/plan",
   "settings/members",
   "settings/groups",
@@ -118,6 +119,8 @@ describe("route builder unions", () => {
   // `/v/<vaultId>` is the one address that names a vault alone.
   it("no page is left under /w, and the short link has its page", () => {
     expect(existsSync(join(APP, "w"))).toBe(false);
-    expect(existsSync(join(APP, "v", "[vaultId]", "page.tsx"))).toBe(true);
+    expect(
+      existsSync(join(APP, "..", "(connect)", "v", "[vaultId]", "page.tsx")),
+    ).toBe(true);
   });
 });

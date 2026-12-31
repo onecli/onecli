@@ -4,7 +4,7 @@ import type { AgentProxyScheme } from "./public-origins";
 /**
  * Where an agent reaches the gateway, as the api tells it. The one place
  * that says so: every answer that gives an agent session (`oc_agent_`) its
- * proxy (POST /v2/agent-sessions, the poll of an agent session request, GET /v2/agent-sessions/me and its example
+ * proxy (POST /v2/agent-sessions, GET /v2/agent-sessions/me and its example
  * calls, the connect script) reads it here and decides nothing itself.
  *
  * Both halves come from the deployment's settings: ONECLI_AGENT_PROXY_SCHEME

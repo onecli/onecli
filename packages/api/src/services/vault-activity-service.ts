@@ -2,7 +2,14 @@ import { db, Prisma } from "@onecli/db";
 import { getApp } from "../apps/registry";
 import { getUsageExtraCounts } from "../providers/hooks/usage-extra-counts";
 import { serviceNamesIn, sharedServiceIdsOfVaults } from "./service-service";
+import { escapeLike } from "../lib/like-escape";
+import { shownPerson } from "../lib/person-name";
 import { sessionNamesIn } from "./agent-session-live";
+import {
+  sessionLabelsIn,
+  type SessionStarterView,
+} from "./agent-session-service";
+import { activeMembershipWhere } from "./organization-service";
 import {
   assertVaultAccess,
   usableVaultsWhere,
@@ -20,8 +27,11 @@ import {
  * No row is read and then dropped.
  *
  * A row holds what the request was (method, host, path without its query
- * string, status) and ids. It never held a header, a body or a credential,
- * and `extra_data` (rule names, who approved) is not read here.
+ * string, status) and ids. It never held a header, a body or a credential.
+ * Of `extra_data`, exactly three keys are read: `decision` and
+ * `approval_reason`, to say how a held call ended (`approvalOf`), and
+ * `approved_by`, to name the person who answered it (`answererIdOf`). The
+ * rule names, the approval's id and every other key are not read here.
  */
 
 /** What the policy did with a request, as the log's column states it. */
@@ -40,6 +50,114 @@ const isResult = (value: string | null): value is ActivityResult =>
 export const resultOf = (decision: string | null): ActivityResult | null =>
   isResult(decision) ? decision : null;
 
+/** How a call held for a person ended. */
+export const APPROVAL_OUTCOMES = [
+  "approved",
+  "denied",
+  "expired",
+  "cancelled",
+] as const;
+export type ApprovalOutcome = (typeof APPROVAL_OUTCOMES)[number];
+
+/**
+ * How a held call ended, from the row's result and two keys of its
+ * `extra_data`, as the gateway's telemetry writes them: `decision` is
+ * `approval_approved`, or `approval_denied` with an `approval_reason` of
+ * `denied` (a person said no) or `timed out` (nobody answered), or
+ * `approval_cancelled` (the call's agent cancelled it, replaced it, or
+ * closed the connection of a held call while it waited). `null` for a row
+ * that was not held, one still waiting (`approval_pending`), an older row
+ * with no `extra_data`, and any other word: nothing is guessed.
+ */
+const approvalOf = (
+  result: ActivityResult | null,
+  extraData: Prisma.JsonValue,
+): ApprovalOutcome | null => {
+  if (
+    result !== "approval" ||
+    typeof extraData !== "object" ||
+    extraData === null ||
+    Array.isArray(extraData)
+  )
+    return null;
+  const { decision, approval_reason: reason } = extraData;
+  if (decision === "approval_approved") return "approved";
+  if (decision === "approval_cancelled") return "cancelled";
+  if (decision !== "approval_denied") return null;
+  if (reason === "denied") return "denied";
+  if (reason === "timed out") return "expired";
+  return null;
+};
+
+/**
+ * The user id of who approved or denied a held call. The gateway writes it
+ * as `approved_by` on both. A decision made with an API key holds the key's
+ * owner. `null` when no person's answer ended the call, and on a row that
+ * does not hold one.
+ */
+const answererIdOf = (
+  approval: ApprovalOutcome | null,
+  extraData: Prisma.JsonValue,
+): string | null => {
+  if (
+    (approval !== "approved" && approval !== "denied") ||
+    typeof extraData !== "object" ||
+    extraData === null ||
+    Array.isArray(extraData)
+  )
+    return null;
+  const { approved_by: userId } = extraData;
+  return typeof userId === "string" && userId !== "" ? userId : null;
+};
+
+/** Who answered a held call. */
+export interface AnswererView {
+  /** Their name, else their email. `null`: they were removed from the
+   *  organization, or their account is gone. */
+  person: string | null;
+  /** They are not an active member of the organization now. */
+  left: boolean;
+}
+
+const GONE: AnswererView = { person: null, left: true };
+
+/**
+ * The people with these ids who have a membership in this organization, by
+ * user id: one read for the whole page. An id with none has no entry, so a
+ * person of another organization is never named.
+ */
+const answerersIn = async (
+  organizationId: string,
+  userIds: readonly (string | null)[],
+): Promise<Map<string, AnswererView>> => {
+  const ids = [...new Set(userIds.filter((id) => id !== null))];
+  if (ids.length === 0) return new Map();
+  const users = await db.user.findMany({
+    where: {
+      id: { in: ids },
+      organizationMemberships: { some: { organizationId } },
+    },
+    select: {
+      id: true,
+      name: true,
+      email: true,
+      organizationMemberships: {
+        where: { organizationId, ...activeMembershipWhere },
+        select: { userId: true },
+      },
+    },
+  });
+  return new Map(
+    users.map((user) => [
+      user.id,
+      {
+        person: shownPerson(user),
+        left: user.organizationMemberships.length === 0,
+      },
+    ]),
+  );
+};
+
 export interface ActivityFilters {
   vaultId?: string;
   sessionId?: string;
@@ -47,7 +165,20 @@ export interface ActivityFilters {
   /** Both ends inclusive. */
   from?: Date;
   to?: Date;
+  /** Words to find, any case: in a request's host or path, or in the name
+   *  of the session that made it. */
+  q?: string;
 }
+
+/** The longest search the log takes. */
+export const ACTIVITY_SEARCH_MAX = 100;
+
+/**
+ * The most sessions a search matches by name. A search that names more
+ * than these still finds every request by its host and path: only the
+ * requests of the sessions past this many, oldest first, are missed.
+ */
+const ACTIVITY_SEARCH_SESSIONS = 200;
 
 export interface ActivityView {
   id: string;
@@ -56,6 +187,8 @@ export interface ActivityView {
   sessionId: string;
   /** `null` when the session is gone. */
   sessionName: string | null;
+  /** Who started the session. `null` when the session is gone. */
+  sessionStartedBy: SessionStarterView | null;
   method: string;
   host: string;
   path: string;
@@ -63,6 +196,10 @@ export interface ActivityView {
   status: number;
   latencyMs: number;
   result: ActivityResult | null;
+  /** How a held call ended. `null`: not held, still waiting, or not known. */
+  approval: ApprovalOutcome | null;
+  /** Who approved or denied it. `null`: nobody did, or it is not known. */
+  answeredBy: AnswererView | null;
   serviceIds: string[];
   /** The names of the row's services the caller can use now, in `serviceIds`
    *  order. A service they cannot use, or a deleted one, is left out. */
@@ -91,17 +228,63 @@ export const readableVaultIds = async (
 };
 
 /**
+ * The sessions on these vaults whose name holds `q`, any case, newest
+ * first: a search finds their requests. `q` is escaped (`escapeLike`), so
+ * it is read as text, never as a pattern.
+ */
+const sessionsNamed = async (
+  organizationId: string,
+  vaultIds: readonly string[],
+  q: string,
+): Promise<string[]> => {
+  const rows = await db.agentSession.findMany({
+    where: {
+      organizationId,
+      vaultId: { in: [...vaultIds] },
+      name: { contains: escapeLike(q), mode: "insensitive" },
+    },
+    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+    take: ACTIVITY_SEARCH_SESSIONS,
+    select: { id: true },
+  });
+  return rows.map((row) => row.id);
+};
+
+/**
  * The log `where` for these vaults and filters. The vault ids come first
  * and every other filter narrows inside them: another vault's agent id
- * matches nothing.
+ * matches nothing. `namedSessions` are the sessions a search matched by
+ * name (`sessionsNamed`): they widen the search, inside the same vaults.
  */
 export const activityWhere = (
   vaultIds: readonly string[],
   filters: Omit<ActivityFilters, "vaultId">,
+  namedSessions: readonly string[] = [],
 ): Prisma.RequestLogWhereInput => ({
   workspaceId: { in: [...vaultIds] },
   ...(filters.sessionId ? { agentSessionId: filters.sessionId } : {}),
   ...(filters.result ? { decision: filters.result } : {}),
+  ...(filters.q
+    ? {
+        OR: [
+          {
+            host: {
+              contains: escapeLike(filters.q),
+              mode: "insensitive" as const,
+            },
+          },
+          {
+            path: {
+              contains: escapeLike(filters.q),
+              mode: "insensitive" as const,
+            },
+          },
+          ...(namedSessions.length > 0
+            ? [{ agentSessionId: { in: [...namedSessions] } }]
+            : []),
+        ],
+      }
+    : {}),
   ...(filters.from || filters.to
     ? {
         createdAt: {
@@ -125,6 +308,9 @@ const activitySelect = {
   latencyMs: true,
   decision: true,
   serviceIds: true,
+  // Read only by `approvalOf` and `answererIdOf`, for three of its keys.
+  // Never copied to a view.
+  extraData: true,
 } satisfies Prisma.RequestLogSelect;
 
 /**
@@ -138,35 +324,56 @@ export const listActivity = async (
 ): Promise<ActivityView[]> => {
   const vaultIds = await readableVaultIds(caller, filters.vaultId);
   if (vaultIds.length === 0) return [];
+  const namedSessions = filters.q
+    ? await sessionsNamed(caller.organizationId, vaultIds, filters.q)
+    : [];
   const rows = await db.requestLog.findMany({
-    where: { AND: [page.where, activityWhere(vaultIds, filters)] },
+    where: {
+      AND: [page.where, activityWhere(vaultIds, filters, namedSessions)],
+    },
     orderBy: page.orderBy,
     take: page.take,
     select: activitySelect,
   });
-  const nameOf = await sessionNamesIn(
-    caller.organizationId,
-    vaultIds,
-    rows.map((row) => row.agentSessionId),
-  );
-  const serviceNames = await serviceNamesIn(
-    caller.organizationId,
-    vaultIds,
-    rows.flatMap((row) => row.serviceIds),
-  );
-  return rows.map((row) => ({
+  const ended = rows.map((row) => {
+    const result = resultOf(row.decision);
+    const approval = approvalOf(result, row.extraData);
+    const answererId = answererIdOf(approval, row.extraData);
+    return { row, result, approval, answererId };
+  });
+  const [sessions, serviceNames, answerers] = await Promise.all([
+    sessionLabelsIn(
+      caller.organizationId,
+      vaultIds,
+      rows.map((row) => row.agentSessionId),
+    ),
+    serviceNamesIn(
+      caller.organizationId,
+      vaultIds,
+      rows.flatMap((row) => row.serviceIds),
+    ),
+    answerersIn(
+      caller.organizationId,
+      ended.map(({ answererId }) => answererId),
+    ),
+  ]);
+  return ended.map(({ row, result, approval, answererId }) => ({
     id: row.id,
     createdAt: row.createdAt,
     vaultId: row.workspaceId,
     sessionId: row.agentSessionId,
-    sessionName: nameOf.get(row.agentSessionId) ?? null,
+    sessionName: sessions.get(row.agentSessionId)?.name ?? null,
+    sessionStartedBy: sessions.get(row.agentSessionId)?.startedBy ?? null,
     method: row.method,
     host: row.host,
     path: row.path,
     provider: row.provider,
     status: row.status,
     latencyMs: row.latencyMs,
-    result: resultOf(row.decision),
+    result,
+    approval,
+    answeredBy:
+      answererId === null ? null : (answerers.get(answererId) ?? GONE),
     serviceIds: row.serviceIds,
     services: row.serviceIds.flatMap((id) => {
       const name = serviceNames.get(id);

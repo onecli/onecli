@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect } from "react";
+import { useEffect, useId } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Button } from "@onecli/ui/components/button";
@@ -12,6 +12,7 @@ import { useAuth } from "@/providers/auth-provider";
 import { isNotYours, requestIdOf } from "@/lib/screens/refusals";
 import { ScreenNotFound } from "@/lib/screens/screen-not-found";
 import { ScreenError } from "@/lib/screens/screen-error";
+import { CliSetupStep } from "./cli-setup-step";
 import { ConnectStep } from "./connect-step";
 import { OnboardingFrame } from "./onboarding-frame";
 import { SignInStatus } from "./sign-in-status";
@@ -27,11 +28,12 @@ export interface OnboardingFlowProps {
 }
 
 /**
- * The first-run page: a prompt with no secret to paste into an agent, and
- * a line that follows the agent's sign-in. Once it is there, the page
- * opens the vault, whose Get started card takes over (a service, an agent
- * session). A page left alone stops asking after 10 minutes, and asks
- * again when the person comes back to it.
+ * The first-run page: the two lines that install and sign in the CLI, the
+ * same with a prompt for a coding agent to do it, and a line that follows
+ * the sign-in. Once it is there, the page opens the vault, whose Get
+ * started card takes over (a service, an agent session). A page left alone
+ * stops asking after 10 minutes, and asks again when the person comes
+ * back to it.
  */
 export const OnboardingFlow = ({
   orgId,
@@ -39,6 +41,7 @@ export const OnboardingFlow = ({
   fromTerminal = false,
 }: OnboardingFlowProps) => {
   const router = useRouter();
+  const agentWay = useId();
   const { isAuthenticated, isLoading } = useAuth();
   const signedIn = !isLoading && isAuthenticated;
   useEffect(() => {
@@ -69,19 +72,27 @@ export const OnboardingFlow = ({
     login.data !== undefined ? login.data !== null : fromTerminal || null;
   return (
     <OnboardingFrame
-      title={
-        signedInAlready ? "You are signed in" : "Connect your manager agent"
-      }
+      title={signedInAlready ? "You are signed in" : "Set up the CLI"}
       subtitle={
         signedInAlready
           ? "Opening your vault."
-          : "Paste this into your agent, then approve its sign-in."
+          : "Run these in your terminal, then approve the sign-in."
       }
       brand="bar"
       wide
     >
       <div className="flex flex-col gap-5">
-        {signedInAlready ? null : <ConnectStep />}
+        {signedInAlready ? null : (
+          <>
+            <CliSetupStep />
+            <section aria-labelledby={agentWay} className="flex flex-col gap-2">
+              <h2 id={agentWay} className="font-medium">
+                Or let your coding agent do it
+              </h2>
+              <ConnectStep />
+            </section>
+          </>
+        )}
         {vault.isError ? (
           <ScreenError
             title="Could not load your vault"

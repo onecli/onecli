@@ -2,16 +2,15 @@ import { randomBytes } from "node:crypto";
 import { db } from "@onecli/db";
 import type { Prisma } from "@onecli/db";
 import { makeCredential } from "../lib/credentials";
+import { authKeyStands } from "../lib/auth-key-life";
 import { escapeLike } from "../lib/like-escape";
 import { getResourceHooks } from "../providers";
 import type { AuthContext } from "../providers/types";
 import {
   addSessionAccessInTx,
   removeSessionAccessInTx,
-  resolveSessionAddition,
+  refuseSessionSources,
   resolveSessionServices,
-  resolveSessionSources,
-  sessionServiceCountsOf,
   sessionServicesOf,
   vaultsWhereServiceCounts,
 } from "./agent-session-access";
@@ -26,8 +25,9 @@ import {
   viaKeyOf,
   withAuditTx,
 } from "./audit-service";
-import { NAME_TAKEN_ISSUE, ServiceError, nameTakenError } from "./errors";
+import { ServiceError } from "./errors";
 import { shownPerson } from "../lib/person-name";
+import { mcpAppLabelOf, type McpAppLabel } from "../mcp/apps";
 import { vaultColorOf, type VaultColor } from "../lib/vault-colors";
 import { vaultLogoUrlOrNull } from "./vault-logo-service";
 import { endSessionInTx } from "./agent-session-end";
@@ -107,6 +107,7 @@ export const SESSION_VIAS = [
   "key",
   "request",
   "identity",
+  "mcp",
 ] as const;
 export type SessionVia = (typeof SESSION_VIAS)[number];
 
@@ -182,10 +183,16 @@ export interface SessionStartedBy {
   yourKey: { id: string; live: boolean } | null;
   /** Set when an identity started it. null otherwise. */
   identity: SessionStartingIdentity | null;
+  /** Set when a person connected a chat app over MCP. null otherwise. */
+  mcpApp: McpAppLabel | null;
 }
 
-/** A session as a list shows it: how many services, not which. */
-export type AgentSessionSummaryView = Omit<AgentSessionView, "services">;
+/** Who started a session, by name: the part of `SessionStartedBy` a row of
+ *  the request log shows. Never which key it was started with. */
+export type SessionStarterView = Pick<
+  SessionStartedBy,
+  "person" | "identity" | "mcpApp"
+>;
 
 export interface AgentSessionView {
   id: string;
@@ -204,6 +211,10 @@ export interface AgentSessionView {
   startedBy: SessionStartedBy;
   services: SessionServiceView[];
   serviceCount: number;
+  /** Up to `REQUEST_COUNT_MAX`. */
+  requestCount: number;
+  /** The session sent more than `requestCount`. */
+  requestCountCapped: boolean;
   createdAt: Date;
   expiresAt: Date | null;
   endedAt: Date | null;
@@ -240,6 +251,7 @@ const sessionSelect = {
   startedByUserId: true,
   startedByKeyId: true,
   startedByIdentityId: true,
+  startedByMcpClient: true,
   createdAt: true,
   expiresAt: true,
   endedAt: true,
@@ -299,6 +311,74 @@ const toStartingIdentity = (
   };
 };
 
+/** Who started this session. `identity` is the one its row names, read
+ *  inside the organization. */
+const toStarter = (
+  row: {
+    startedBy: { name: string | null; email: string } | null;
+    startedByMcpClient: string | null;
+  },
+  identity: StartingIdentityRow | undefined,
+): SessionStarterView => {
+  // A device's person is read from its row now, never copied.
+  const person = row.startedBy ?? identity?.user;
+  return {
+    person: person ? shownPerson(person) : null,
+    identity: toStartingIdentity(identity),
+    mcpApp: row.startedByMcpClient
+      ? mcpAppLabelOf(row.startedByMcpClient)
+      : null,
+  };
+};
+
+const readStartingIdentities = (
+  organizationId: string,
+  rows: readonly { startedByIdentityId: string | null }[],
+) =>
+  startingIdentitiesOf(organizationId, rows, (where) =>
+    db.identity.findMany({ where, select: startingIdentitySelect }),
+  );
+
+/**
+ * The names and starters of the sessions with these ids that are on these
+ * vaults: what a row of the request log shows of its session. One read of
+ * the sessions and one of the identities that started them, however many
+ * ids. A session deleted since, or one on another vault, is absent.
+ */
+export const sessionLabelsIn = async (
+  organizationId: string,
+  vaultIds: readonly string[],
+  sessionIds: readonly string[],
+): Promise<Map<string, { name: string; startedBy: SessionStarterView }>> => {
+  const ids = [...new Set(sessionIds)];
+  if (ids.length === 0) return new Map();
+  const rows = await db.agentSession.findMany({
+    where: { id: { in: ids }, organizationId, vaultId: { in: [...vaultIds] } },
+    select: {
+      id: true,
+      name: true,
+      startedByIdentityId: true,
+      startedByMcpClient: true,
+      startedBy: { select: { name: true, email: true } },
+    },
+  });
+  const identities = await readStartingIdentities(organizationId, rows);
+  return new Map(
+    rows.map((row) => [
+      row.id,
+      {
+        name: row.name,
+        startedBy: toStarter(
+          row,
+          row.startedByIdentityId
+            ? identities.get(row.startedByIdentityId)
+            : undefined,
+        ),
+      },
+    ]),
+  );
+};
+
 /** The keys that started these sessions, read inside the organization. */
 const keysOf = async (organizationId: string, rows: readonly SessionRow[]) => {
   const ids = [
@@ -322,6 +402,41 @@ const keysOf = async (organizationId: string, rows: readonly SessionRow[]) => {
   return new Map(keys.map((key) => [key.id, key]));
 };
 
+/** The most requests a session's count reads. A list is read again every
+ *  few seconds (a wait for a new session), so a busy session's history is
+ *  never counted in full: past this the answer says "at least". */
+export const REQUEST_COUNT_MAX = 1000;
+
+/**
+ * How many requests each of these sessions sent through the gateway,
+ * whatever was decided: its rows in the request log on its own vault, the
+ * rows its Activity tab lists. Each session reads at most one past
+ * `REQUEST_COUNT_MAX` rows through the log's session index, so the read is
+ * bounded however long the session has run. The sessions are read again
+ * in the organization, so the count never leaves it. A session with none
+ * is not in the answer.
+ */
+export const requestCountsOf = async (
+  organizationId: string,
+  ids: readonly string[],
+): Promise<Map<string, number>> => {
+  if (ids.length === 0) return new Map();
+  const counted = await db.$queryRaw<{ id: string; n: number }[]>`
+    SELECT a.id, (
+      SELECT count(*)::int FROM (
+        SELECT 1 FROM request_logs r
+         WHERE r.agent_session_id = a.id AND r.vault_id = a.vault_id
+         LIMIT ${REQUEST_COUNT_MAX + 1}
+      ) AS capped
+    ) AS n
+      FROM agent_sessions a
+     WHERE a.organization_id = ${organizationId}
+       AND a.id = ANY(${[...ids]}::text[])`;
+  return new Map(
+    counted.filter((row) => row.n > 0).map((row) => [row.id, row.n]),
+  );
+};
+
 /**
  * The sessions of these rows that are not over and do not work now: the
  * token's own rule, asked for the whole page at once. `identities` are the
@@ -338,23 +453,23 @@ const pausedAmong = async (
 };
 
 /**
- * The views of these rows, with how many services each may use. The list
- * uses this: it counts in the database and loads no service.
+ * The views of these rows, each with the services it may use, by name: a
+ * list draws them, so it is told them. One read for the whole page.
  */
 const toSummaryViews = async (
   caller: SessionCaller,
   rows: readonly SessionRow[],
   now: Date,
-): Promise<AgentSessionSummaryView[]> => {
+): Promise<AgentSessionView[]> => {
   const { organizationId } = caller;
   // Read once: the answer names them, and the standing asks what they reach.
-  const startingIdentities = startingIdentitiesOf(
-    organizationId,
-    rows,
-    (where) => db.identity.findMany({ where, select: startingIdentitySelect }),
-  );
-  const [counts, keys, identities, paused] = await Promise.all([
-    sessionServiceCountsOf(organizationId, rows),
+  const startingIdentities = readStartingIdentities(organizationId, rows);
+  const [services, requests, keys, identities, paused] = await Promise.all([
+    sessionServicesOf(organizationId, rows),
+    requestCountsOf(
+      organizationId,
+      rows.map((row) => row.id),
+    ),
     keysOf(organizationId, rows),
     startingIdentities,
     startingIdentities.then((identities) =>
@@ -363,12 +478,11 @@ const toSummaryViews = async (
   ]);
   const viewer = personOf(caller);
   return rows.map((row) => {
+    const list = services.get(row.id) ?? [];
     const key = row.startedByKeyId ? keys.get(row.startedByKeyId) : undefined;
     const identity = row.startedByIdentityId
       ? identities.get(row.startedByIdentityId)
       : undefined;
-    // A device's person is read from its row now, never copied.
-    const personOfRow = row.startedBy ?? identity?.user;
     return {
       id: row.id,
       name: row.name,
@@ -384,8 +498,8 @@ const toSummaryViews = async (
       runtime: row.runtime,
       status: paused.has(row.id) ? "paused" : sessionStatus(row, now),
       startedBy: {
+        ...toStarter(row, identity),
         via: isVia(row.startedVia) ? row.startedVia : "dashboard",
-        person: personOfRow ? shownPerson(personOfRow) : null,
         keyName: key?.name ?? null,
         // Another person's key id is never told, and an identity has none.
         yourKey:
@@ -398,9 +512,11 @@ const toSummaryViews = async (
                     key.expiresAt.getTime() > now.getTime()),
               }
             : null,
-        identity: toStartingIdentity(identity),
       },
-      serviceCount: counts.get(row.id) ?? 0,
+      services: list,
+      serviceCount: list.length,
+      requestCount: Math.min(requests.get(row.id) ?? 0, REQUEST_COUNT_MAX),
+      requestCountCapped: (requests.get(row.id) ?? 0) > REQUEST_COUNT_MAX,
       createdAt: row.createdAt,
       expiresAt: row.expiresAt,
       endedAt: row.endedAt,
@@ -415,13 +531,9 @@ const toView = async (
   row: SessionRow,
   now: Date,
 ): Promise<AgentSessionView> => {
-  const [[summary], services] = await Promise.all([
-    toSummaryViews(caller, [row], now),
-    sessionServicesOf(caller.organizationId, [row]),
-  ]);
-  if (!summary) throw sessionNotFound();
-  const list = services.get(row.id) ?? [];
-  return { ...summary, services: list, serviceCount: list.length };
+  const [view] = await toSummaryViews(caller, [row], now);
+  if (!view) throw sessionNotFound();
+  return view;
 };
 
 /**
@@ -450,14 +562,14 @@ export const listAgentSessions = async (
     vaultId?: string;
     q?: string;
     status?: "live" | "ended";
-    /** A service or a source: only the sessions that were given it. */
+    /** A service: only the sessions that were given it. */
     serviceId?: string;
     /** Only the sessions this identity started. */
     identityId?: string;
   },
   page: PageSlice<Prisma.AgentSessionWhereInput>,
   now: Date = new Date(),
-): Promise<AgentSessionSummaryView[]> => {
+): Promise<AgentSessionView[]> => {
   // As every list with ?vault= answers: a vault of another organization is
   // not found, and one of yours that you cannot use is refused.
   if (filters.vaultId) await assertVaultAccess(caller, filters.vaultId);
@@ -504,7 +616,6 @@ export const listAgentSessions = async (
                   OR: [
                     { secretId: filters.serviceId },
                     { appConnectionId: filters.serviceId },
-                    { externalSourceId: filters.serviceId },
                   ],
                 },
               },
@@ -562,6 +673,30 @@ export const sessionEndOf = (end: SessionEnd, now: Date): Date | null => {
   return at;
 };
 
+/** `wanted`, moved in to `bound` when it ends later, or never. */
+const noLaterThan = (wanted: Date | null, bound: Date): Date =>
+  wanted === null || wanted.getTime() > bound.getTime() ? bound : wanted;
+
+/**
+ * A session of an unclaimed account never runs past the account: its end
+ * is moved in to the account's own, whoever starts or moves it. So once
+ * the account's week is over its sessions are over with it, everywhere a
+ * session's end is read, whether or not the clean-up has deleted the
+ * account yet. Any other organization: the end as wanted.
+ */
+const capAtUnclaimedEnd = async (
+  tx: Prisma.TransactionClient,
+  organizationId: string,
+  wanted: Date | null,
+): Promise<Date | null> => {
+  const organization = await tx.organization.findUnique({
+    where: { id: organizationId },
+    select: { unclaimedUntil: true },
+  });
+  const until = organization?.unclaimedUntil;
+  return until ? noLaterThan(wanted, until) : wanted;
+};
+
 /**
  * A session a key starts never runs past the key: its end is moved in to
  * the key's. The key's row is locked first and read after, and the lock is
@@ -590,19 +725,8 @@ const capAtKey = async (
   if (!key || (key.expiresAt && key.expiresAt.getTime() <= now.getTime())) {
     throw new ServiceError("FORBIDDEN", "This key no longer works.");
   }
-  if (key.expiresAt === null) return wanted;
-  if (wanted === null || wanted.getTime() > key.expiresAt.getTime()) {
-    return key.expiresAt;
-  }
-  return wanted;
+  return key.expiresAt === null ? wanted : noLaterThan(wanted, key.expiresAt);
 };
-
-/**
- * One name writer per vault at a time, so two starts with one name cannot
- * both pass the check. Held until the transaction ends.
- */
-const lockVaultNames = (tx: Prisma.TransactionClient, vaultId: string) =>
-  tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`agent-session-name:${vaultId}`}))`;
 
 /**
  * One start per organization at a time, so two starts cannot both pass the
@@ -614,33 +738,11 @@ const lockSessionLimit = (
 ) =>
   tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`agent-session-limit:${organizationId}`}))`;
 
-const nameTaken = async (
-  tx: Prisma.TransactionClient,
-  organizationId: string,
-  vaultId: string,
-  name: string,
-  now: Date,
-  exceptId?: string,
-): Promise<boolean> =>
-  (await tx.agentSession.count({
-    where: {
-      organizationId,
-      vaultId,
-      name,
-      ...(exceptId ? { id: { not: exceptId } } : {}),
-      ...liveSessionWhere(now),
-    },
-  })) > 0;
-
-const NAME_TAKEN =
-  "An agent session on this vault that is not over (live or paused) already has this name.";
-
 /**
  * Each cause of a 409 carries its own detail, so a client tells them apart
  * without reading the sentence.
  */
 export const SESSION_ISSUES = {
-  nameTaken: NAME_TAKEN_ISSUE,
   vaultNameAmbiguous: "ambiguous",
   noAccessRecord: "no_access_record",
 } as const;
@@ -648,36 +750,19 @@ export const SESSION_ISSUES = {
 const conflict = (field: string, issue: string, message: string) =>
   new ServiceError("CONFLICT", message, [{ field, issue, message }]);
 
-const pickName = async (
-  tx: Prisma.TransactionClient,
-  input: {
-    organizationId: string;
-    vaultId: string;
-    name?: string;
-    kind?: string | null;
-    runtime?: string | null;
-  },
-  now: Date,
-): Promise<string> => {
-  const { organizationId, vaultId } = input;
-  if (input.name !== undefined) {
-    if (await nameTaken(tx, organizationId, vaultId, input.name, now)) {
-      throw nameTakenError(NAME_TAKEN);
-    }
-    return input.name;
-  }
-  const stem = input.kind ?? input.runtime ?? "agent";
-  for (let attempt = 0; attempt < 8; attempt += 1) {
-    const name = `${stem}-${randomBytes(2).toString("hex")}`;
-    if (!(await nameTaken(tx, organizationId, vaultId, name, now))) {
-      return name;
-    }
-  }
-  throw new ServiceError(
-    "CONFLICT",
-    "Could not pick a free name. Send a name.",
-  );
-};
+/**
+ * A session's name is a label: what a person reads in a list. It names
+ * nothing, since a session is found by its id, so two sessions may have
+ * the same one. A start that sends none gets one made from what the
+ * agent says it is.
+ */
+const nameOf = (input: {
+  name?: string;
+  kind?: string | null;
+  runtime?: string | null;
+}): string =>
+  input.name ??
+  `${input.kind ?? input.runtime ?? "agent"}-${randomBytes(2).toString("hex")}`;
 
 /** The vault is in the organization and has its access record. */
 const assertVaultTakesSessions = async (
@@ -701,30 +786,6 @@ const assertVaultTakesSessions = async (
   );
 };
 
-/**
- * Every refusal `startAgentSessionInTx` can give, and nothing made: for a
- * person who approves a start that happens later. The vault is in the
- * organization (`NOT_FOUND`) and has its access record (`CONFLICT`), the
- * plan's limit has room, and no live session on the vault has `name` when
- * one is sent (`CONFLICT`). It takes no lock: the start asks again under
- * its own, so a pass here is no promise.
- */
-export const assertCanStartAgentSessionInTx = async (
-  tx: Prisma.TransactionClient,
-  input: { organizationId: string; vaultId: string; name?: string },
-  now: Date,
-): Promise<void> => {
-  const { organizationId, vaultId, name } = input;
-  await assertVaultTakesSessions(tx, organizationId, vaultId);
-  await getResourceHooks().beforeStartAgentSession(tx, organizationId, now);
-  if (
-    name !== undefined &&
-    (await nameTaken(tx, organizationId, vaultId, name, now))
-  ) {
-    throw nameTakenError(NAME_TAKEN);
-  }
-};
-
 export interface NewSessionInput {
   organizationId: string;
   vaultId: string;
@@ -745,21 +806,25 @@ export interface NewSessionInput {
  * written:
  * - a person, in the dashboard or by approving a request;
  * - a person through the API key the call was made with;
+ * - a person who connected a chat app over MCP, with the client id the
+ *   app proved;
  * - an identity through the auth key that called. Its person, if it has
  *   one, is read from the identity's row and never copied to the session.
  */
 export type NewSessionStarter =
   | { via: "dashboard" | "request"; userId: string }
   | { via: "key"; userId: string; keyId: string }
+  | { via: "mcp"; userId: string; mcpClient: string }
   | { via: "identity"; identityId: string; authKeyId: string };
 
-/** The starter's five columns of a session's row. */
+/** The starter's six columns of a session's row. */
 const starterColumns = (starter: NewSessionStarter) => {
   const none = {
     startedByUserId: null,
     startedByKeyId: null,
     startedByIdentityId: null,
     startedByAuthKeyId: null,
+    startedByMcpClient: null,
   };
   switch (starter.via) {
     case "identity":
@@ -775,6 +840,13 @@ const starterColumns = (starter: NewSessionStarter) => {
         startedVia: starter.via,
         startedByUserId: starter.userId,
         startedByKeyId: starter.keyId,
+      };
+    case "mcp":
+      return {
+        ...none,
+        startedVia: starter.via,
+        startedByUserId: starter.userId,
+        startedByMcpClient: starter.mcpClient,
       };
     default:
       return {
@@ -805,7 +877,8 @@ export interface NewSession {
  * Refuses a vault that is not in the organization (`NOT_FOUND`) or has no
  * access record (`CONFLICT`: a session there would reach nothing). The
  * plan's limit on live sessions is asked here, under the organization's
- * lock, so two starts cannot both pass it.
+ * lock, so two starts cannot both pass it. An unclaimed account's session
+ * ends with the account at the latest (`capAtUnclaimedEnd`).
  */
 export const startAgentSessionInTx = async (
   tx: Prisma.TransactionClient,
@@ -816,8 +889,7 @@ export const startAgentSessionInTx = async (
   await assertVaultTakesSessions(tx, organizationId, vaultId);
   await lockSessionLimit(tx, organizationId);
   await getResourceHooks().beforeStartAgentSession(tx, organizationId, now);
-  await lockVaultNames(tx, vaultId);
-  const name = await pickName(tx, input, now);
+  const name = nameOf(input);
   const made = makeCredential("agentSession");
   const starter = starterColumns(input.starter);
   const row = await tx.agentSession.create({
@@ -831,7 +903,7 @@ export const startAgentSessionInTx = async (
       provider: input.provider ?? null,
       runtime: input.runtime ?? null,
       ...starter,
-      expiresAt: input.expiresAt,
+      expiresAt: await capAtUnclaimedEnd(tx, organizationId, input.expiresAt),
     },
     select: { id: true, name: true, vaultId: true, expiresAt: true },
   });
@@ -855,6 +927,7 @@ export interface StartSessionInput {
   vaultId?: string;
   vaultName?: string;
   services: "all" | readonly string[];
+  /** Deprecated: none or an empty list, anything else is refused. */
   sourceIds?: readonly string[];
   name?: string;
   kind?: string;
@@ -959,6 +1032,8 @@ const holdStartingIdentity = async (
     select: {
       revokedAt: true,
       expiresAt: true,
+      lastUsedAt: true,
+      createdAt: true,
       identity: { select: { deletedAt: true, disabledAt: true } },
     },
   });
@@ -968,7 +1043,7 @@ const holdStartingIdentity = async (
   if (
     !key ||
     key.revokedAt ||
-    key.expiresAt.getTime() <= now.getTime() ||
+    !authKeyStands(key, now) ||
     key.identity.deletedAt
   ) {
     throw deadAuthKeyError();
@@ -1032,19 +1107,17 @@ export const startAgentSession = async (
   now: Date = new Date(),
 ): Promise<{ session: AgentSessionView; token: string }> => {
   const { organizationId } = caller;
+  refuseSessionSources("sourceIds", input.sourceIds);
   const wanted = sessionEndOf(input.end, now);
   const vaultId = await startVault(caller, input);
   const made = await withAuditTx(
     async (tx) => {
-      const [services, sourceIds] = await Promise.all([
-        resolveSessionServices(tx, organizationId, vaultId, input.services),
-        resolveSessionSources(
-          tx,
-          organizationId,
-          vaultId,
-          input.sourceIds ?? [],
-        ),
-      ]);
+      const services = await resolveSessionServices(
+        tx,
+        organizationId,
+        vaultId,
+        input.services,
+      );
       const started = await starterOf(tx, caller, wanted, now);
       const session = await startAgentSessionInTx(
         tx,
@@ -1056,7 +1129,7 @@ export const startAgentSession = async (
           provider: input.provider,
           runtime: input.runtime,
           ...started,
-          services: { ...services, sourceIds },
+          services,
         },
         now,
       );
@@ -1112,9 +1185,8 @@ const holdLive = async (
 };
 
 /**
- * Renames a live session, moves its end, or both. A name another live
- * session on the vault holds is refused. A key's session never runs past
- * the key.
+ * Renames a live session, moves its end, or both. A key's session never
+ * runs past the key.
  */
 export const changeAgentSession = async (
   caller: SessionCaller,
@@ -1132,19 +1204,18 @@ export const changeAgentSession = async (
       const row = await holdLive(tx, caller, id, now);
       const data: Prisma.AgentSessionUpdateManyMutationInput = {};
       if (change.name !== undefined && change.name !== row.name) {
-        await lockVaultNames(tx, row.vaultId);
-        if (
-          await nameTaken(tx, organizationId, row.vaultId, change.name, now, id)
-        ) {
-          throw nameTakenError(NAME_TAKEN);
-        }
         data.name = change.name;
       }
       if (wanted !== undefined) {
-        // The key that started it bounds it, whoever moves the end.
-        data.expiresAt = row.startedByKeyId
-          ? await capAtStartingKey(tx, organizationId, row, wanted)
-          : wanted;
+        // The key that started it bounds it, whoever moves the end, and an
+        // unclaimed account bounds every session of its own.
+        data.expiresAt = await capAtUnclaimedEnd(
+          tx,
+          organizationId,
+          row.startedByKeyId
+            ? await capAtStartingKey(tx, organizationId, row, wanted)
+            : wanted,
+        );
       }
       await tx.agentSession.updateMany({
         where: { id, organizationId },
@@ -1197,10 +1268,7 @@ const capAtStartingKey = async (
     select: { expiresAt: true },
   });
   if (!key || key.expiresAt === null) return wanted;
-  if (wanted === null || wanted.getTime() > key.expiresAt.getTime()) {
-    return key.expiresAt;
-  }
-  return wanted;
+  return noLaterThan(wanted, key.expiresAt);
 };
 
 /**
@@ -1249,8 +1317,8 @@ export const endAgentSession = async (
 };
 
 /**
- * Adds one service of the session's vault, or one of its sources, to a
- * live session. An id that is not in that vault is `NOT_FOUND`. One the
+ * Adds one service of the session's vault to a live session. An id that
+ * is not a service of that vault (a secret manager too) is `NOT_FOUND`. One the
  * session has already is left as it is.
  */
 export const addAgentSessionService = async (
@@ -1264,11 +1332,11 @@ export const addAgentSessionService = async (
   await withAuditTx(
     async (tx) => {
       const row = await holdLive(tx, caller, id, now);
-      const added = await resolveSessionAddition(
+      const added = await resolveSessionServices(
         tx,
         organizationId,
         row.vaultId,
-        serviceId,
+        [serviceId],
       );
       const written = await addSessionAccessInTx(
         tx,
@@ -1301,7 +1369,7 @@ export const addAgentSessionService = async (
 };
 
 /**
- * Takes one service or source out of a live session. One the session does
+ * Takes one service out of a live session. One the session does
  * not have changes nothing, and writes nothing.
  */
 export const removeAgentSessionService = async (
@@ -1317,11 +1385,7 @@ export const removeAgentSessionService = async (
     where: {
       sessionId: id,
       organizationId,
-      OR: [
-        { secretId: serviceId },
-        { appConnectionId: serviceId },
-        { externalSourceId: serviceId },
-      ],
+      OR: [{ secretId: serviceId }, { appConnectionId: serviceId }],
     },
   });
   if (has === 0) return;

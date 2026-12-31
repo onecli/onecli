@@ -15,7 +15,7 @@ import type { App } from "@/lib/api/v2-apps";
 import type { Service, ServiceDetails } from "@/lib/api/v2-services";
 import type { PickedVault } from "@/lib/screens/services/vault-picker";
 import { AppIcon } from "./app-icon";
-import { connectProblem, type ConnectStop } from "./add-service-words";
+import type { ConnectStop } from "./add-service-words";
 import { OwnAppLine } from "./own-app-line";
 import type { OwnAppLink } from "./own-app-links";
 
@@ -26,8 +26,9 @@ export type ConnectedApp = Pick<Service, "kind" | "app">;
 export interface ConnectDestination<T extends ConnectedApp> {
   /** Where the app goes, in the step's words: "Connect Slack to <name>". */
   name: string;
-  /** What the connect window is told: a vault, or the organization. */
-  scope: Pick<ConnectPopupOptions, "vaultId" | "orgId">;
+  /** What the connect window is told: a vault or the organization, and that
+   *  Add service always adds, never replaces a key that is there. */
+  scope: Pick<ConnectPopupOptions, "vaultId" | "orgId"> & { another: true };
   /** The read of the service the window names, under the page's keys. */
   read: (queryKeys: QueryKeys, id: string) => UseQueryOptions<T>;
   /** Whether the service read is one of this destination's. */
@@ -39,7 +40,7 @@ export const vaultDestination = (
   vault: PickedVault,
 ): ConnectDestination<ServiceDetails> => ({
   name: vault.name,
-  scope: { vaultId: vault.id },
+  scope: { vaultId: vault.id, another: true },
   read: connectedServiceQuery,
   holds: (service) => service.vaultId === vault.id,
 });
@@ -47,19 +48,24 @@ export const vaultDestination = (
 export interface ConnectAppStepProps<T extends ConnectedApp> {
   app: App;
   destination: ConnectDestination<T>;
-  onBack: () => void;
   /** The app is where it was going: go on to the next step. */
   onConnected: (service: T) => void;
+  /**
+   * The window ended and the app was not added: the dialog has nothing
+   * more to show, so the caller takes the person back to their services
+   * (and says why, when there is something to say).
+   */
+  onStopped: (stop: ConnectStop) => void;
   /** True while the connect window is open, so the dialog stays open. */
   onBusy: (busy: boolean) => void;
   /** The settings page of this app's OAuth app, for a person who may see it. */
   ownApp?: OwnAppLink | null;
   /**
-   * The connect window, opened in the press on Connect in the grid (so the
-   * browser lets it through); null when the browser held it back. This
-   * step starts waiting on it at once: there is no second screen to read.
+   * The connect window, opened in the press on Connect in the grid. This
+   * step starts waiting on it at once, and is on screen only while it
+   * waits.
    */
-  window: Window | null;
+  window: Window;
 }
 
 const HOW: Record<App["connection"], string> = {
@@ -78,8 +84,8 @@ const HOW: Record<App["connection"], string> = {
 export const ConnectAppStep = <T extends ConnectedApp>({
   app,
   destination,
-  onBack,
   onConnected,
+  onStopped,
   onBusy,
   ownApp = null,
   window: given,
@@ -146,9 +152,13 @@ export const ConnectAppStep = <T extends ConnectedApp>({
     onConnected(service);
   }, [connectedId, service, readFailed, ours, onConnected, end]);
 
-  const problem = stop
-    ? connectProblem(stop, app.name, destination.name)
-    : null;
+  // Not added: there is no screen for that. Said once per stop.
+  const reported = useRef<ConnectStop | null>(null);
+  useEffect(() => {
+    if (!stop || reported.current === stop) return;
+    reported.current = stop;
+    onStopped(stop);
+  }, [stop, onStopped]);
 
   return (
     <div className="flex flex-col gap-4">
@@ -174,36 +184,19 @@ export const ConnectAppStep = <T extends ConnectedApp>({
           ? `Finish in the window that opened. This dialog closes when ${app.name} is connected.`
           : ""}
       </p>
-      {problem ? (
-        <p role="alert" className="text-destructive text-sm">
-          {problem}
-        </p>
-      ) : null}
       {ownApp ? <OwnAppLine link={ownApp} /> : null}
       <DialogFooter>
-        <Button variant="outline" onClick={onBack} disabled={waiting}>
-          Back to the apps
+        <Button
+          variant="outline"
+          onClick={connectWindow.focus}
+          disabled={!waiting || connectedId !== null}
+        >
+          Show the window
         </Button>
-        {waiting ? (
-          <Button
-            variant="outline"
-            onClick={connectWindow.focus}
-            disabled={connectedId !== null}
-          >
-            Show the window
-          </Button>
-        ) : null}
-        {/* The window was opened by the press on Connect in the grid: this
-            button is only for opening it again after a stop. */}
-        <Button onClick={connectWindow.reopen} disabled={waiting}>
-          {waiting ? (
-            <>
-              <Loader2 className="animate-spin" aria-hidden="true" />
-              Connecting…
-            </>
-          ) : (
-            "Try again"
-          )}
+        {/* Not pressed: it says the dialog is waiting on the window. */}
+        <Button disabled>
+          <Loader2 className="animate-spin" aria-hidden="true" />
+          Connecting…
         </Button>
       </DialogFooter>
     </div>

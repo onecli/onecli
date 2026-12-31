@@ -2,14 +2,11 @@ import { z } from "@hono/zod-openapi";
 import type { OpenAPIHono } from "@hono/zod-openapi";
 import type { ApiEnv } from "../../types";
 import { isKeyPermission, KEY_PERMISSIONS } from "../../providers/types";
-import { getSessionFreshness } from "../../providers/session-freshness";
-import { requireRecentSignIn } from "../recent-sign-in";
 import { flushGatewayCache } from "../gateway-invalidate";
 import {
   AUDIT_ACTIONS,
   AUDIT_RESOURCES,
   AUDIT_SOURCE,
-  recordAuditEvent,
   viaKeyOf,
   withAuditTx,
 } from "../../services/audit-service";
@@ -98,10 +95,6 @@ export const createKeyBodySchema = z
   })
   .openapi("CreateKey");
 
-export const confirmBodySchema = z
-  .object({ password: z.string().min(1).max(1024) })
-  .openapi("ConfirmIdentity");
-
 const keyIdParams = z.object({
   id: z
     .string()
@@ -151,7 +144,7 @@ export const createKeyRoute = v2Route({
   idempotency: "refuse",
   summary: "Make a key",
   description:
-    "Makes a managing key and returns it once. Needs a signed-in session that confirmed it's you in the last 10 minutes (403 with reauthentication_required otherwise). A key can never make a key.",
+    "Makes a managing key and returns it once. Needs a signed-in session: a key can never make a key (403 session_required).",
   request: {
     body: {
       required: true,
@@ -210,40 +203,6 @@ export const deleteKeyRoute = v2Route({
   },
 });
 
-export const confirmIdentityRoute = v2Route({
-  method: "post",
-  path: "/session/confirmation",
-  auth: "user",
-  authOptions: { ...KEY_AUTH, keys: false },
-  idempotency: "refuse-not-stored",
-  summary: "Confirm it's you",
-  description:
-    "Checks your password again. For 10 minutes after, this session may make a key. Where the sign-in has no password here, sign in again instead.",
-  request: {
-    body: {
-      required: true,
-      content: { "application/json": { schema: confirmBodySchema } },
-    },
-  },
-  responses: {
-    204: { description: "Confirmed." },
-    429: errorJson("Too many wrong passwords. Wait and try again."),
-  },
-});
-
-const SESSION_ONLY_DETAIL = {
-  field: "",
-  issue: "session_required",
-  message: "Only a signed-in session can make a key.",
-};
-
-const REAUTH_DETAIL = {
-  field: "",
-  issue: "reauthentication_required",
-  message: "Confirm it's you, then try again.",
-};
-
-/** Mounts the key routes on the `/v2` app. */
 /**
  * Tells the gateway the sessions on these vaults ended with their key, so
  * their tokens stop at once. Never rejects.
@@ -254,6 +213,7 @@ const flushEndedSessions = async (vaultIds: readonly string[]) => {
   );
 };
 
+/** Mounts the key routes on the `/v2` app. */
 export const registerKeyRoutes = (app: OpenAPIHono<ApiEnv>) => {
   app.openapi(listKeysRoute, async (c) => {
     const auth = c.get("auth");
@@ -270,17 +230,7 @@ export const registerKeyRoutes = (app: OpenAPIHono<ApiEnv>) => {
   });
 
   app.openapi(createKeyRoute, async (c) => {
-    const fresh = await requireRecentSignIn(c.get("auth"), c.req.raw);
-    if (!fresh.ok) {
-      return errorResponse(
-        c,
-        "forbidden",
-        fresh.reason === "key"
-          ? SESSION_ONLY_DETAIL.message
-          : "Confirm it's you to make a key.",
-        [fresh.reason === "key" ? SESSION_ONLY_DETAIL : REAUTH_DETAIL],
-      );
-    }
+    // A key never gets here: `keys: false` refuses it in the auth step.
     const auth = c.get("auth");
     const body = c.req.valid("json");
     if (!canHashCredentials()) {
@@ -357,38 +307,5 @@ export const registerKeyRoutes = (app: OpenAPIHono<ApiEnv>) => {
     );
     await flushEndedSessions(revoked.endedSessionVaultIds);
     return c.body(null, 204);
-  });
-
-  app.openapi(confirmIdentityRoute, async (c) => {
-    const auth = c.get("auth");
-    const { password } = c.req.valid("json");
-    const result = await getSessionFreshness().confirm(c.req.raw, password);
-    if (result === "confirmed") {
-      await recordAuditEvent({
-        organizationId: auth.organizationId,
-        userId: auth.userId,
-        userEmail: auth.userEmail,
-        action: AUDIT_ACTIONS.VERIFY,
-        resource: AUDIT_RESOURCES.AUTH,
-        source: AUDIT_SOURCE.API,
-        metadata: { check: "confirm_identity" },
-      });
-      return c.body(null, 204);
-    }
-    if (result === "too_many_attempts") {
-      return errorResponse(
-        c,
-        "rate_limited",
-        "Too many wrong passwords. Wait and try again.",
-      );
-    }
-    if (result === "wrong_password") {
-      return errorResponse(c, "forbidden", "That password is not right.", [
-        { field: "password", issue: "wrong_password", message: "Try again." },
-      ]);
-    }
-    return errorResponse(c, "forbidden", "Sign in again to confirm it's you.", [
-      REAUTH_DETAIL,
-    ]);
   });
 };

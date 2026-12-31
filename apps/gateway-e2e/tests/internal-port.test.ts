@@ -129,14 +129,17 @@ describe("the internal port", () => {
       });
       const spoofed = "198.51.100.77";
       const path = `/r/${upstream.authority}/v1/models`;
-      // Twenty address-form requests with no credential, each naming the
-      // spoofed address. The internal port does not serve the address form
-      // (400), and the throttle is one for the process: had the internal
-      // port counted them against that address, the forwarded port would
-      // now block it.
+      // Twenty address-form requests with a token that is not a session's,
+      // each naming the spoofed address. The internal port does not serve
+      // the address form (400), and the throttle is one for the process:
+      // had the internal port counted them against that address, the
+      // forwarded port would now block it.
       for (let i = 0; i < 20; i++) {
         const res = await request(`http://127.0.0.1:${String(port)}${path}`, {
-          headers: { "x-forwarded-for": spoofed },
+          headers: {
+            authorization: "Bearer not-a-session-token",
+            "x-forwarded-for": spoofed,
+          },
         });
         await res.body.text();
         expect(res.statusCode).toBe(400);

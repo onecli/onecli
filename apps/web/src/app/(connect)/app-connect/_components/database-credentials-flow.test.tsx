@@ -33,7 +33,6 @@ beforeEach(() => {
 });
 const setup = (connectionId?: string, orgId?: string, stalled = false) => {
   const onSuccess = vi.fn();
-  const onError = vi.fn();
   const client = new QueryClient();
   if (stalled)
     vi.spyOn(client, "invalidateQueries").mockImplementation(
@@ -74,7 +73,6 @@ const setup = (connectionId?: string, orgId?: string, stalled = false) => {
         vaultId="w"
         orgId={orgId}
         onSuccess={onSuccess}
-        onError={onError}
       />
     </QueryClientProvider>,
   );
@@ -90,7 +88,6 @@ const setup = (connectionId?: string, orgId?: string, stalled = false) => {
   });
   return {
     onSuccess,
-    onError,
     client,
     submit: () =>
       fireEvent.click(
@@ -123,7 +120,6 @@ describe("verified database credentials", () => {
             ]}
             vaultId={vaultId}
             onSuccess={vi.fn()}
-            onError={vi.fn()}
           />
         </QueryClientProvider>,
       );
@@ -156,7 +152,6 @@ describe("verified database credentials", () => {
           fields={postgres.connectionMethod.fields}
           vaultId="w"
           onSuccess={() => {}}
-          onError={() => {}}
         />
       </QueryClientProvider>,
     );
@@ -199,7 +194,10 @@ describe("verified database credentials", () => {
         vaultId: "w",
       });
       fireEvent.click(screen.getByRole("button", { name: "Continue" }));
-      expect(onSuccess).toHaveBeenCalledWith(undefined);
+      expect(onSuccess).toHaveBeenCalledWith({
+        connectionId: "stored",
+        connection: undefined,
+      });
     },
   );
   it("rejects malformed verification and focuses inline feedback without disrupting later edits", async () => {
@@ -245,7 +243,10 @@ describe("verified database credentials", () => {
       "saved",
     ]);
     fireEvent.click(screen.getByRole("button", { name: "Continue" }));
-    expect(onSuccess).toHaveBeenCalledWith({ id: "saved", label: "DB" });
+    expect(onSuccess).toHaveBeenCalledWith({
+      connectionId: "saved",
+      connection: { id: "saved", label: "DB" },
+    });
   });
   it.each([
     [undefined, { id: "org-created", label: "DB" }],
@@ -268,7 +269,10 @@ describe("verified database credentials", () => {
         screen.getByRole("note", { name: "Elevated database access" }),
       ).toBeInTheDocument();
       fireEvent.click(screen.getByRole("button", { name: "Continue" }));
-      expect(onSuccess).toHaveBeenCalledWith(created);
+      expect(onSuccess).toHaveBeenCalledWith({
+        connectionId: id ?? "org-created",
+        connection: created,
+      });
     },
   );
   it("guards rapid clicks and Enter, disables editing and shows specific save/check progress", async () => {
@@ -317,13 +321,12 @@ describe("verified database credentials", () => {
       // lib/api/connect-credentials.test.ts.
       if (failure === "failed")
         save.mockRejectedValue(new Error("Saving timed out. Try again."));
-      const { submit, onSuccess, onError } = setup();
+      const { submit, onSuccess } = setup();
       submit();
       await screen.findByRole("alert");
       expect(screen.getByLabelText(/Password/)).toHaveValue("secret");
       expect(test).not.toHaveBeenCalled();
       expect(onSuccess).not.toHaveBeenCalled();
-      expect(onError).not.toHaveBeenCalled();
       expect(screen.queryByRole("button", { name: "Continue" })).toBeNull();
     },
   );
@@ -410,7 +413,6 @@ describe("SSL-off message", () => {
           ]}
           vaultId="w"
           onSuccess={vi.fn()}
-          onError={vi.fn()}
         />
       </QueryClientProvider>,
     );

@@ -4,6 +4,8 @@ import { useRef, useState } from "react";
 import { Plus } from "lucide-react";
 import { Button } from "@onecli/ui/components/button";
 import type { Vault } from "@/lib/api/v2-vaults";
+import { TabsAction } from "@/lib/components/tabs-action";
+import { giveFocusBack } from "@/lib/focus-back";
 import { accessPath } from "@/lib/navigation";
 import { MACHINES_INTRO } from "@/lib/screens/machines/machine-words";
 import { NewMachineDialog } from "@/lib/screens/machines/new-machine-dialog";
@@ -18,7 +20,8 @@ export interface VaultMachinesProps {
 
 /**
  * The Machines tab of a vault's Access page: the machine identities made
- * for the vault, with New machine for whoever manages it.
+ * for the vault, with New machine, at the end of the tabs' line, for
+ * whoever manages it.
  */
 export const VaultMachines = ({ orgId, vault, cursor }: VaultMachinesProps) => {
   const hrefOf = (next: string | null): string => {
@@ -33,11 +36,11 @@ export const VaultMachines = ({ orgId, vault, cursor }: VaultMachinesProps) => {
 
   return (
     <div className="flex flex-col gap-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <p className="text-muted-foreground max-w-prose text-sm">
-          {MACHINES_INTRO}
-        </p>
-        {vault.canManage ? (
+      <p className="text-muted-foreground max-w-prose text-sm">
+        {MACHINES_INTRO}
+      </p>
+      {vault.canManage ? (
+        <TabsAction alone="flex justify-end">
           <Button
             ref={(node) => {
               if (node) button.current = node;
@@ -48,8 +51,8 @@ export const VaultMachines = ({ orgId, vault, cursor }: VaultMachinesProps) => {
             <Plus aria-hidden="true" />
             New machine
           </Button>
-        ) : null}
-      </div>
+        </TabsAction>
+      ) : null}
       <VaultMachineList
         orgId={orgId}
         vaultId={vault.id}
@@ -64,11 +67,7 @@ export const VaultMachines = ({ orgId, vault, cursor }: VaultMachinesProps) => {
           vaultId={vault.id}
           open={open}
           onOpenChange={setOpen}
-          onCloseAutoFocus={(event) => {
-            if (!button.current?.isConnected) return;
-            event.preventDefault();
-            button.current.focus();
-          }}
+          onCloseAutoFocus={(event) => giveFocusBack(event, button.current)}
         />
       ) : null}
     </div>

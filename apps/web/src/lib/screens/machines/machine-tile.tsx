@@ -1,5 +1,6 @@
 import { cn } from "@onecli/ui/lib/utils";
 import { pictureProps } from "@/lib/components/picture-props";
+import { PictureTip } from "@/lib/components/picture-tip";
 import { MACHINE_IMAGE_SIZE, machineImage } from "./machine-image";
 
 export interface MachineTileProps {
@@ -20,27 +21,33 @@ export interface MachineTileProps {
 export const MachineTile = ({ id, label, className }: MachineTileProps) => {
   const image = machineImage(id);
   return (
-    <span
-      {...pictureProps(label)}
-      className={cn(
-        "flex size-8 shrink-0 items-center justify-center overflow-hidden rounded-none",
-        className,
-      )}
-    >
-      <svg
-        viewBox={`0 0 ${MACHINE_IMAGE_SIZE} ${MACHINE_IMAGE_SIZE}`}
-        shapeRendering="crispEdges"
-        className="size-full"
+    <PictureTip label={label}>
+      <span
+        {...pictureProps(label)}
+        className={cn(
+          "flex size-8 shrink-0 items-center justify-center overflow-hidden rounded-none",
+          className,
+        )}
       >
-        <rect
-          width={MACHINE_IMAGE_SIZE}
-          height={MACHINE_IMAGE_SIZE}
-          fill={image.background}
-        />
-        {image.rects.map((rect) => (
-          <rect key={`${rect.x}-${rect.y}`} {...rect} fill={image.foreground} />
-        ))}
-      </svg>
-    </span>
+        <svg
+          viewBox={`0 0 ${MACHINE_IMAGE_SIZE} ${MACHINE_IMAGE_SIZE}`}
+          shapeRendering="crispEdges"
+          className="size-full"
+        >
+          <rect
+            width={MACHINE_IMAGE_SIZE}
+            height={MACHINE_IMAGE_SIZE}
+            fill={image.background}
+          />
+          {image.rects.map((rect) => (
+            <rect
+              key={`${rect.x}-${rect.y}`}
+              {...rect}
+              fill={image.foreground}
+            />
+          ))}
+        </svg>
+      </span>
+    </PictureTip>
   );
 };

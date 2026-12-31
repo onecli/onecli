@@ -9,7 +9,7 @@ import type {
   SessionEnforcer,
   SessionThrottle,
   SessionUser,
-  AgentSessionRequestThrottle,
+  SignupThrottle,
   AuthKeyFailureLimit,
 } from "./providers/types";
 import type { ConnectionHooks } from "./providers/hooks/connection-hooks";
@@ -24,6 +24,7 @@ import type { RewrapHooks } from "./providers/hooks/rewrap-hooks";
 import type { AccessLimits } from "./providers/hooks/access-limits";
 import type { UsageExtraCounts } from "./providers/hooks/usage-extra-counts";
 import type { AuditRetentionHooks } from "./providers/hooks/audit-retention";
+import type { ProductEvents } from "./providers/hooks/product-events";
 import type { BuildV2Routes } from "./lib/openapi/build-routes";
 import type { BuildCapabilities } from "./lib/build-capabilities";
 import type { AuditNames } from "./services/audit-service";
@@ -73,10 +74,10 @@ export interface ApiHooks {
   /** A throttle on `/auth/session`. No hook: no throttle. */
   sessionThrottle?: SessionThrottle;
   /**
-   * A throttle on the `/v2/agent-session-requests` calls that need no sign-in. No
-   * hook: none (the request's own limit per address still counts).
+   * A throttle on the `/v2/signups` calls that need no sign-in. No hook:
+   * none (the sign-up's own limit per address still counts).
    */
-  agentSessionRequestThrottle?: AgentSessionRequestThrottle;
+  signupThrottle?: SignupThrottle;
   /**
    * A limit on failed auth key tries, per address. No hook: none.
    */
@@ -139,4 +140,9 @@ export interface ApiHooks {
    * shared ones. No hook: only the shared names.
    */
   auditNames?: AuditNames;
+  /**
+   * Told when a vault is made, and when a service is connected or could not
+   * be. No hook: nothing is recorded.
+   */
+  productEvents?: ProductEvents;
 }

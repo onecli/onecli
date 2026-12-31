@@ -1,7 +1,6 @@
 "use client";
 
 import { useState } from "react";
-import { KeyRound, Plug, Sparkles } from "lucide-react";
 import { Button } from "@onecli/ui/components/button";
 import { Tabs, TabsContent, TabsTrigger } from "@onecli/ui/components/tabs";
 import { cn } from "@onecli/ui/lib/utils";
@@ -10,15 +9,21 @@ import { appById, useApps } from "@/hooks/use-apps";
 import type { App } from "@/lib/api/v2-apps";
 import type { NewKey } from "@/lib/api/v2-services";
 import { AddServiceFooter } from "./add-service-footer";
-import type { AddServiceProblem, AddServiceStart } from "./add-service-words";
+import {
+  LLM_PROVIDER_TILES,
+  isLlmProvider,
+  type AddServiceProblem,
+  type AddServiceStart,
+} from "./add-service-words";
 import { ApiKeyForm } from "./api-key-form";
-import { AppGrid } from "./app-grid";
+import { AppGrid, inAppGridView, type AppGridView } from "./app-grid";
 import { LlmKeyForm, type LlmSignIn } from "./llm-key-form";
 import type { OwnAppLink } from "./own-app-links";
 
 export interface AddServiceChoicesProps {
-  /** The vault the service goes into, for the apps it may connect. Left out
-   *  for a service that goes to no vault. */
+  /** The vault the service goes into, for the apps it may connect and the
+   *  secret managers a key may read from. Left out for a service that
+   *  goes to no vault. */
   vaultId?: string;
   /** A key is on its way: nothing else can be sent. */
   pending: boolean;
@@ -41,9 +46,10 @@ export interface AddServiceChoicesProps {
 }
 
 const KINDS = [
-  { value: "app", label: "Connected app", icon: Plug },
-  { value: "api_key", label: "API key", icon: KeyRound },
-  { value: "llm_key", label: "LLM key", icon: Sparkles },
+  { value: "all", label: "All services" },
+  { value: "api_key", label: "API key" },
+  { value: "llm_key", label: "LLM key" },
+  { value: "database", label: "Database" },
 ] as const;
 
 type Kind = (typeof KINDS)[number]["value"];
@@ -54,15 +60,20 @@ const isKind = (value: string): value is Kind =>
 /**
  * One tab's panel: a column whose form fills it, its last row, the footer,
  * at its foot. From `sm` up every panel is as tall as the tallest one (a
- * full page of apps, four rows of four), so the dialog does not jump
+ * full page of tiles, four rows of four), so the dialog does not jump
  * between tabs. A phone scrolls anyway.
  */
 const PANEL =
-  "flex flex-col pt-2 sm:min-h-[552px] [&>form]:flex [&>form]:flex-1 [&>form]:flex-col [&>div:first-child]:flex [&>div:first-child]:flex-1 [&>div:first-child]:flex-col";
+  "flex flex-col pt-2 sm:min-h-[512px] [&>form]:flex [&>form]:flex-1 [&>form]:flex-col [&>div:first-child]:flex [&>div:first-child]:flex-1 [&>div:first-child]:flex-col";
 
 /**
- * What can be added: an app from the catalogue, an API key or an LLM key,
- * one tab each. Where it goes and what happens next are the screen's.
+ * What can be added, in four tabs. All services opens first and lists
+ * every tile at once: the LLM providers, the apps and the databases. An
+ * app has no tab but that one. Then an API key, an LLM key, and the
+ * databases alone: a database is an app of the catalogue that an agent
+ * reaches with a database client. An LLM provider's tile connects nothing:
+ * a press on it opens the LLM key tab. Where a service goes and what
+ * happens next are the screen's.
  */
 export const AddServiceChoices = ({
   vaultId,
@@ -78,13 +89,9 @@ export const AddServiceChoices = ({
 }: AddServiceChoicesProps) => {
   const startHost = start && "host" in start ? start.host : null;
   const startApp = start && "app" in start ? start.app : null;
-  const [kind, setKind] = useState<Kind>(
-    startHost || (start && "kind" in start && start.kind === "api_key")
-      ? "api_key"
-      : start && "llm" in start
-        ? "llm_key"
-        : "app",
-  );
+  /** The tab the person opened. Null until they open one: the tab is
+   *  then the one the link asked for. */
+  const [opened, setOpened] = useState<Kind | null>(null);
   /** The tile the person has pressed; Connect takes it to its sign-in. */
   const [pressed, setPressed] = useState<App | null>(null);
   // The grid's own list (one cached read). The link's app is looked for
@@ -95,49 +102,48 @@ export const AddServiceChoices = ({
   const listed = appById(apps.data, startApp);
   const asked = listed?.available ? listed : null;
   const picked = pressed ?? (asked?.setup === "ready" ? asked : null);
+  // All services, unless a link asked for a key's tab or named a
+  // database: an app is on All services.
+  const kind: Kind =
+    opened ??
+    (startHost || (start && "kind" in start && start.kind === "api_key")
+      ? "api_key"
+      : start && "llm" in start
+        ? "llm_key"
+        : asked?.database
+          ? "database"
+          : "all");
+  const openTab = (next: Kind) => {
+    setOpened(next);
+    onEdit();
+  };
 
-  return (
-    <Tabs
-      value={kind}
-      onValueChange={(next) => {
-        if (!isKind(next) || pending) return;
-        setKind(next);
-        onEdit();
-      }}
-      className="gap-4"
-    >
-      <SlidingTabsList
-        aria-label="What to add"
-        active={kind}
-        // Three tabs, each as wide as the others; the marker runs under
-        // the one that is open.
-        className="gap-0 [&_[data-slot=tabs-trigger]]:h-11 [&_[data-slot=tabs-trigger]]:flex-1 [&_[data-slot=tabs-trigger]]:justify-center [&_[data-slot=tabs-trigger]]:text-sm"
-      >
-        {KINDS.map(({ value, label, icon: Icon }) => (
-          <TabsTrigger
-            key={value}
-            value={value}
-            disabled={pending}
-            className="gap-2"
-          >
-            {/* A phone has no room for the marks beside the words. */}
-            <Icon className="hidden size-4 sm:block" aria-hidden="true" />
-            {label}
-          </TabsTrigger>
-        ))}
-      </SlidingTabsList>
-      {/* Every panel is the same height (the tallest one's), so the dialog
-          does not jump between tabs; each footer sits at the foot of its
-          panel. */}
-      <TabsContent value="app" className={PANEL}>
+  /** One view of the catalogue: all of it, or the databases. */
+  const catalogue = (view: AppGridView) => {
+    // A pick belongs to the tabs its tile is on.
+    const pickedHere = picked && inAppGridView(picked, view) ? picked : null;
+    // The link's app is searched for on the tab the link opens.
+    const askedHere =
+      asked && asked.database === (view === "database") ? asked : null;
+    return (
+      <>
         <AppGrid
           // Drawn again once the link's app is known, with its name in the
           // search: its tile is then on the first page.
-          key={asked?.id ?? "all"}
-          initialQuery={asked?.name ?? ""}
+          key={askedHere?.id ?? "all"}
+          initialQuery={askedHere?.name ?? ""}
+          view={view}
+          extra={view === "all" ? LLM_PROVIDER_TILES : undefined}
           vaultId={vaultId}
-          picked={picked}
-          onPick={setPressed}
+          picked={pickedHere}
+          // A provider's tile is the way to its tab.
+          onPick={(app) =>
+            isLlmProvider(app.id) ? openTab("llm_key") : setPressed(app)
+          }
+          // A double click is the pick and Connect in one.
+          onConfirm={(app) =>
+            isLlmProvider(app.id) ? openTab("llm_key") : onConnectApp(app)
+          }
           ownAppLink={ownAppLink}
         />
         <AddServiceFooter
@@ -148,15 +154,46 @@ export const AddServiceChoices = ({
             <Button
               type="button"
               variant="brand"
-              disabled={picked === null}
+              disabled={pickedHere === null}
               onClick={() => {
-                if (picked) onConnectApp(picked);
+                if (pickedHere) onConnectApp(pickedHere);
               }}
             >
               Connect
             </Button>
           }
         />
+      </>
+    );
+  };
+
+  return (
+    <Tabs
+      value={kind}
+      onValueChange={(next) => {
+        if (!isKind(next) || pending) return;
+        openTab(next);
+      }}
+      className="gap-4"
+    >
+      <SlidingTabsList
+        aria-label="What to add"
+        active={kind}
+        // Every tab is as wide as the others, in words alone; the marker
+        // runs under the one that is open.
+        className="gap-0 [&_[data-slot=tabs-trigger]]:h-11 [&_[data-slot=tabs-trigger]]:flex-1 [&_[data-slot=tabs-trigger]]:justify-center [&_[data-slot=tabs-trigger]]:text-sm"
+      >
+        {KINDS.map(({ value, label }) => (
+          <TabsTrigger key={value} value={value} disabled={pending}>
+            {label}
+          </TabsTrigger>
+        ))}
+      </SlidingTabsList>
+      {/* Every panel is the same height (the tallest one's), so the dialog
+          does not jump between tabs; each footer sits at the foot of its
+          panel. */}
+      <TabsContent value="all" className={PANEL}>
+        {catalogue("all")}
       </TabsContent>
       {/* Both forms stay mounted, so a look at another tab does not throw
           away what was typed. */}
@@ -166,6 +203,7 @@ export const AddServiceChoices = ({
         className={cn(PANEL, "data-[state=inactive]:hidden")}
       >
         <ApiKeyForm
+          vaultId={vaultId}
           pending={pending}
           problem={kind === "api_key" ? problem : null}
           onSubmit={onAddKey}
@@ -180,6 +218,7 @@ export const AddServiceChoices = ({
         className={cn(PANEL, "data-[state=inactive]:hidden")}
       >
         <LlmKeyForm
+          vaultId={vaultId}
           pending={pending}
           problem={kind === "llm_key" ? problem : null}
           onSubmit={onAddKey}
@@ -187,6 +226,9 @@ export const AddServiceChoices = ({
           onEdit={onEdit}
           onCancel={onCancel}
         />
+      </TabsContent>
+      <TabsContent value="database" className={PANEL}>
+        {catalogue("database")}
       </TabsContent>
     </Tabs>
   );

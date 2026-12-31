@@ -1,9 +1,10 @@
 "use client";
 
-import { useId, useState } from "react";
+import { useCallback, useId, useRef, useState } from "react";
 import { Check, Pencil, X } from "lucide-react";
 import { Button } from "@onecli/ui/components/button";
 import { Input } from "@onecli/ui/components/input";
+import { cn } from "@onecli/ui/lib/utils";
 import { RequestIdLine } from "@/lib/components/request-id-line";
 
 /** Why a save was refused, shown under the field. */
@@ -47,10 +48,16 @@ export interface InlineTextEditorProps {
 /** 28px on a pointer, 44px on a phone: a finger needs the room. */
 const PHONE_TAP = "max-sm:size-11";
 
+/** The pencil shows under the pointer on its line or on keyboard focus,
+ *  and keeps its place while it waits, so nothing moves as it shows. A
+ *  screen with no hover (a phone) shows it always. */
+const PENCIL_ON_INTENT =
+  "transition-opacity duration-150 motion-reduce:transition-none [@media(hover:hover)]:opacity-0 group-hover/edit:opacity-100 focus-visible:opacity-100";
+
 /**
- * A text edited where it is drawn: a pencil beside it turns it into a
- * field, with Save and Cancel. Enter saves and Escape cancels. Saving it
- * unchanged sends nothing.
+ * A text edited where it is drawn: a pencil beside it, shown on hover and
+ * keyboard focus, turns it into a field, with Save and Cancel. Enter saves
+ * and Escape cancels. Saving it unchanged sends nothing.
  */
 export const InlineTextEditor = ({
   value,
@@ -72,8 +79,22 @@ export const InlineTextEditor = ({
   const [draft, setDraft] = useState<string | null>(null);
   const [invalid, setInvalid] = useState<string | null>(null);
   const error = invalid ?? problem?.message ?? null;
+  const form = useRef<HTMLFormElement>(null);
+  // The field closed with the keyboard in it (or nowhere): the pencil
+  // takes it back as it shows again, rather than the page's start.
+  const giveBack = useRef(false);
+  const pencil = useCallback((node: HTMLButtonElement | null) => {
+    if (node === null || !giveBack.current) return;
+    giveBack.current = false;
+    node.focus();
+  }, []);
 
   const stop = () => {
+    const held = document.activeElement;
+    giveBack.current =
+      held === null ||
+      held === document.body ||
+      (form.current?.contains(held) ?? false);
     setDraft(null);
     setInvalid(null);
     onReset();
@@ -94,13 +115,14 @@ export const InlineTextEditor = ({
 
   if (draft === null)
     return (
-      <div className="flex min-w-0 items-center gap-1.5">
+      <div className="group/edit flex w-fit max-w-full min-w-0 items-center gap-1.5">
         {children}
         {canEdit ? (
           <Button
+            ref={pencil}
             variant="ghost"
             size="icon-sm"
-            className={PHONE_TAP}
+            className={cn(PHONE_TAP, PENCIL_ON_INTENT)}
             aria-label={editLabel}
             onClick={() => setDraft(value)}
           >
@@ -112,6 +134,7 @@ export const InlineTextEditor = ({
 
   return (
     <form
+      ref={form}
       noValidate
       className="flex min-w-0 flex-1 flex-col gap-1.5"
       onSubmit={(event) => {

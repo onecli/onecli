@@ -148,12 +148,12 @@ describe("a session's services", () => {
       expect(res.header("x-should-retry")).toBe("false");
       expect(res.header("x-onecli-decision")).toBe("no_credential");
       const page = `${GATEWAY_APP_URL}/v/${cx.ids.vault}?service=${secretId}`;
-      expect(res.json()).toEqual({
+      expect(res.gatewayAnswer()).toEqual({
         error: "permission_not_set",
         message: `A service for 127.0.0.1 is in this agent session, but what agents may do with it is not set. Ask your person to set it: ${page}`,
         provider: "127.0.0.1",
         service_id: secretId,
-        manage_url: page,
+        url: page,
       });
       // One request reached the stub, with no credential.
       const seen = await upstream.waitForRequests(1);
@@ -169,6 +169,7 @@ describe("a session's services", () => {
         reason:
           "This agent session includes a service for this host, but what agents may do with it is not set. Ask your person to set it. The request would be sent with no credential.",
         service: { id: secretId, kind: "secret" },
+        url: page,
       });
       expect(upstream.requests()).toHaveLength(1);
     },
@@ -211,12 +212,12 @@ describe("a session's services", () => {
       expect(res.header("x-should-retry")).toBe("false");
       expect(res.header("x-onecli-decision")).toBe("no_credential");
       const page = `${GATEWAY_APP_URL}/v/${cx.ids.vault}?service=${secretId}`;
-      expect(res.json()).toEqual({
+      expect(res.gatewayAnswer()).toEqual({
         error: "permission_never",
         message: `A service for 127.0.0.1 is in this agent session, but this vault is set to never give it to agents, so the call went out without it. Only your person can change that: ${page}`,
         provider: "127.0.0.1",
         service_id: secretId,
-        manage_url: page,
+        url: page,
       });
       // It left the gateway, with no credential.
       const seen = await upstream.waitForRequests(1);
@@ -233,6 +234,7 @@ describe("a session's services", () => {
         reason:
           "This agent session includes a service for this host, but this vault is set to never give it to agents. Only your person can change that. The request would be sent with no credential.",
         service: { id: secretId, kind: "secret" },
+        url: page,
       });
       expect(upstream.requests()).toHaveLength(1);
     },
@@ -273,7 +275,7 @@ describe("a session's services", () => {
       expect(res.status).toBe(401);
       expect(res.header("x-should-retry")).toBe("false");
       expect(res.header("x-onecli-decision")).toBe("no_credential");
-      const body = stringFields(res.json());
+      const body = stringFields(res.gatewayAnswer());
       expect(body.error).toBe("not_in_session");
       // 127.0.0.1 maps to no known app: the hostname is the fallback.
       expect(body.provider).toBe("127.0.0.1");
@@ -283,7 +285,7 @@ describe("a session's services", () => {
         "A person can add it on the session's page",
       );
       // The link is the session's page on its vault.
-      expect(link(body.manage_url ?? "")).toEqual({
+      expect(link(body.url ?? "")).toEqual({
         page: `${GATEWAY_APP_URL}/v/${cx.ids.vault}`,
         query: { session: cx.ids.session },
       });
@@ -412,10 +414,10 @@ describe("a session's services", () => {
       });
 
       expect(res.status).toBe(401);
-      const body = stringFields(res.json());
+      const body = stringFields(res.gatewayAnswer());
       expect(body.error).toBe("credential_unavailable");
       expect(body.service_id).toBe(secretId);
-      expect(link(body.manage_url ?? "")).toEqual({
+      expect(link(body.url ?? "")).toEqual({
         page: `${GATEWAY_APP_URL}/v/${cx.ids.vault}`,
         query: { service: secretId },
       });
@@ -452,7 +454,7 @@ describe("a session's services", () => {
       // lists both, is a 409 naming both accounts. Listing neither, there is
       // nothing to choose between, and the rule answers instead.
       expect(res.status).toBe(403);
-      expect(res.json()).toMatchObject({
+      expect(res.gatewayAnswer()).toMatchObject({
         error: "blocked_by_policy",
         rule_name: "block-gmail",
       });
@@ -486,7 +488,7 @@ describe("a session's services", () => {
       });
 
       expect(res.status).toBe(403);
-      expect(res.json()).toMatchObject({ error: "blocked_by_policy" });
+      expect(res.gatewayAnswer()).toMatchObject({ error: "blocked_by_policy" });
       // The header that names the accounts in play names the listed one
       // alone: the other account of the vault is not this session's to see.
       const named: unknown = JSON.parse(

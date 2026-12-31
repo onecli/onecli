@@ -6,9 +6,6 @@ import { useRouter } from "next/navigation";
 import { Check } from "lucide-react";
 import { Button } from "@onecli/ui/components/button";
 import { cn } from "@onecli/ui/lib/utils";
-import { ConfirmIdentityForm } from "./confirm-identity-form";
-import { SignInAgain } from "./sign-in-again";
-import { ReauthenticationRequiredError } from "./api";
 import {
   Select,
   SelectContent,
@@ -18,7 +15,6 @@ import {
 } from "@onecli/ui/components/select";
 import { BrandLogo } from "@/lib/components/brand-logo";
 import { useMe } from "@/hooks/use-me";
-import { useAuth } from "@/providers/auth-provider";
 import { parkReturn } from "@/lib/auth/post-auth-return";
 import { onboardingPath, orgHomePath } from "@/lib/navigation";
 import { useCliConnectOptions, useConfirmCliSession } from "./hooks";
@@ -36,11 +32,6 @@ export const CliAuthConfirm = ({ code }: CliAuthConfirmProps) => {
   const email = useMe().data?.user.email ?? null;
   const confirm = useConfirmCliSession();
   const [selectedOrgId, setSelectedOrgId] = useState<string | null>(null);
-  // Only a sign-in with a password here can type it again. Any other
-  // (the hosted sign-in) confirms by signing in again.
-  const canCheckPassword = useAuth().signInWithPassword !== undefined;
-  // The server could check a password, and this person has none.
-  const [noPassword, setNoPassword] = useState(false);
   const router = useRouter();
 
   if (!code) {
@@ -134,9 +125,6 @@ export const CliAuthConfirm = ({ code }: CliAuthConfirmProps) => {
 
   const activeOrgId =
     orgs.find((o) => o.id === selectedOrgId)?.id ?? firstOrg.id;
-  const needsIdentity = confirm.error instanceof ReauthenticationRequiredError;
-  // The server decides when a sign-in is too old: its refusal is the cue.
-  const signInAgain = noPassword || (needsIdentity && !canCheckPassword);
   const submit = () =>
     confirm.mutate(
       { code, organizationId: activeOrgId },
@@ -231,36 +219,24 @@ export const CliAuthConfirm = ({ code }: CliAuthConfirmProps) => {
             </Field>
           )}
 
-          {signInAgain ? (
-            <SignInAgain code={code} />
-          ) : needsIdentity ? (
-            <ConfirmIdentityForm
-              organizationId={activeOrgId}
-              onConfirmed={submit}
-              onNoPassword={() => setNoPassword(true)}
-            />
-          ) : (
-            <>
-              {confirm.isError && (
-                <p className="text-destructive text-sm">
-                  {confirm.error instanceof Error
-                    ? confirm.error.message
-                    : "Something went wrong. Please try again."}
-                </p>
-              )}
-
-              <Button
-                variant="brand"
-                size="lg"
-                className="w-full text-base"
-                loading={confirm.isPending}
-                disabled={confirm.isPending}
-                onClick={submit}
-              >
-                {confirm.isPending ? "Signing in…" : "Sign in this device"}
-              </Button>
-            </>
+          {confirm.isError && (
+            <p className="text-destructive text-sm">
+              {confirm.error instanceof Error
+                ? confirm.error.message
+                : "Something went wrong. Please try again."}
+            </p>
           )}
+
+          <Button
+            variant="brand"
+            size="lg"
+            className="w-full text-base"
+            loading={confirm.isPending}
+            disabled={confirm.isPending}
+            onClick={submit}
+          >
+            {confirm.isPending ? "Signing in…" : "Sign in this device"}
+          </Button>
         </div>
       </div>
 

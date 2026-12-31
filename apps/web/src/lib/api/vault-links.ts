@@ -5,6 +5,7 @@ import type { vaultSchema } from "@onecli/api/lib/openapi/vaults";
 import type { OwnedAnswer, VaultLinkReads } from "@/lib/dashboard/vault-link";
 import { inOrganization } from "./in-organization";
 import { get as getMe } from "./me";
+import { readInOrganization } from "./read-in-organization";
 import { V2ApiError, v2Get } from "./v2-client";
 
 /**
@@ -13,13 +14,9 @@ import { V2ApiError, v2Get } from "./v2-client";
  * to be on: a short link's address names none.
  */
 
-type VaultId = Pick<z.infer<typeof vaultSchema>, "id">;
-type Owned = Pick<z.infer<typeof agentSessionSchema>, "id" | "vaultId"> &
-  Pick<z.infer<typeof serviceSchema>, "id" | "vaultId">;
-
-// `inOrganization` is called before each `try`: an empty id throws out of
-// the read, and the lookup ends as not found, where a caught throw would
-// read as "the API did not answer".
+type VaultNamed = Pick<z.infer<typeof vaultSchema>, "id" | "name">;
+type Session = Pick<z.infer<typeof agentSessionSchema>, "id" | "vaultId">;
+type Service = Pick<z.infer<typeof serviceSchema>, "id" | "vaultId" | "app">;
 
 const me: VaultLinkReads["me"] = async () => {
   try {
@@ -34,37 +31,35 @@ const me: VaultLinkReads["me"] = async () => {
 };
 
 const vault: VaultLinkReads["vault"] = async (vaultId, orgId) => {
+  // Before the `try`, for the reason `readInOrganization` gives.
   const scope = inOrganization(orgId);
   try {
-    const body = await v2Get<VaultId>(
+    const body = await v2Get<VaultNamed>(
       `/vaults/${encodeURIComponent(vaultId)}`,
       scope,
     );
-    return { status: 200, id: body.id };
+    return { status: 200, id: body.id, name: body.name };
   } catch (error) {
     // 0: no HTTP answer at all.
     return { status: error instanceof V2ApiError ? error.status : 0 };
   }
 };
 
-/** One session or service, or null when the API will not answer for it. */
-const owned = async (
-  path: string,
-  orgId: string,
-): Promise<OwnedAnswer | null> => {
-  const scope = inOrganization(orgId);
-  try {
-    const body = await v2Get<Owned>(path, scope);
-    return { id: body.id, vaultId: body.vaultId };
-  } catch {
-    return null;
-  }
-};
-
 export const vaultLinkReads: VaultLinkReads = {
   me,
   vault,
-  session: (id, orgId) =>
-    owned(`/agent-sessions/${encodeURIComponent(id)}`, orgId),
-  service: (id, orgId) => owned(`/services/${encodeURIComponent(id)}`, orgId),
+  session: async (id, orgId): Promise<OwnedAnswer | null> => {
+    const body = await readInOrganization<Session>(
+      `/agent-sessions/${encodeURIComponent(id)}`,
+      orgId,
+    );
+    return body && { id: body.id, vaultId: body.vaultId };
+  },
+  service: async (id, orgId): Promise<OwnedAnswer | null> => {
+    const body = await readInOrganization<Service>(
+      `/services/${encodeURIComponent(id)}`,
+      orgId,
+    );
+    return body && { id: body.id, vaultId: body.vaultId, app: body.app };
+  },
 };

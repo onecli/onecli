@@ -4,6 +4,7 @@ import { markOnboardingCompleteForUser } from "./onboarding-service";
 import { deleteWorkspace } from "./workspace-service";
 import { ServiceError } from "./errors";
 import { logger } from "../lib/logger";
+import { getProductEvents } from "../providers/hooks/product-events";
 import { getOrganizationHooks } from "../providers/hooks/organization-hooks";
 import { deleteOrganizationPeopleRows } from "./organization-people-rows";
 
@@ -60,7 +61,13 @@ export const createOrganization = async (
 ) => {
   await assertCanCreateOrganization(userId);
   try {
-    return await bootstrapOrganization(userId, userEmail, displayName);
+    const made = await bootstrapOrganization(userId, userEmail, displayName);
+    getProductEvents().vaultCreated({
+      userId,
+      vaultId: made.workspace.id,
+      origin: "organization",
+    });
+    return made;
   } catch (err) {
     // The org slug is `slugify(name)-<userId prefix>`, so a unique-constraint
     // violation on a freshly-created org can only be the `slug` — i.e. this user

@@ -10,14 +10,25 @@ export const KIND_WORDS: Record<Service["kind"], string> = {
   llm_key: "LLM key",
 };
 
+/**
+ * A service's name with whose it is, for a tooltip or a screen reader:
+ * "Gmail: ada@example.com". An account's name alone does not say which
+ * app it is, and one person's Gmail and Calendar share it. A name that is
+ * the provider's own is said once.
+ */
+export const withProvider = (provider: string, name: string): string =>
+  provider.toLowerCase() === name.trim().toLowerCase()
+    ? name
+    : `${provider}: ${name}`;
+
 const KIND_ORDER: Record<Service["kind"], number> = {
-  app: 0,
-  llm_key: 1,
+  llm_key: 0,
+  app: 1,
   api_key: 2,
 };
 
 /**
- * A list's order: connected apps, then LLM keys, then API keys. Within a
+ * A list's order: LLM keys, then connected apps, then API keys. Within a
  * kind, by app (an app's id, an LLM key's provider; case-insensitive,
  * none last), then by name (case-insensitive), then by id so two of one
  * name keep their places across refetches. A new array: the page is not
@@ -35,6 +46,30 @@ export const sortedServices = <
       a.name.localeCompare(b.name, undefined, { sensitivity: "base" }) ||
       a.id.localeCompare(b.id),
   );
+
+/** One part of a list, and what its rows are. */
+export interface ServiceSection<T> {
+  label: string;
+  services: T[];
+}
+
+/**
+ * A sorted list in its parts: the LLM keys, then the other services. A
+ * part with no rows is left out.
+ */
+export const serviceSections = <T extends Pick<Service, "kind">>(
+  services: readonly T[],
+): ServiceSection<T>[] =>
+  [
+    {
+      label: "LLM keys",
+      services: services.filter(({ kind }) => kind === "llm_key"),
+    },
+    {
+      label: "Other services",
+      services: services.filter(({ kind }) => kind !== "llm_key"),
+    },
+  ].filter((section) => section.services.length > 0);
 
 const byApp = (a: string | null, b: string | null): number =>
   a === b
@@ -103,12 +138,80 @@ export interface SummaryWords {
 
 const OFF: SummaryWords = { tone: "off", text: "Never" };
 
+/** A connection that was given none of the permissions its app asks for. */
+const MISSING_PERMISSIONS: SummaryWords = {
+  tone: "unset",
+  text: "Missing permissions",
+};
+
+/** A row of the permissions editor for requests outside an app's tools. */
+export interface OtherRow {
+  /** The level of the draft the row shows and sets. */
+  level: "service" | "otherReads" | "otherWrites";
+  name: string;
+  description: string;
+}
+
+/**
+ * The rows for a request that is none of an app's tools: one for reads and
+ * one for writes where the app takes two levels, else one for both. An app
+ * that lists no tools has one row for every request.
+ */
+export const otherRowsOf = ({
+  split,
+  listsTools,
+}: {
+  split: boolean;
+  listsTools: boolean;
+}): OtherRow[] => {
+  if (!listsTools)
+    return [
+      {
+        level: "service",
+        name: "Every request",
+        description: "This app lists no tools: one level for every request.",
+      },
+    ];
+  return split
+    ? [
+        {
+          level: "otherReads",
+          name: "Other reads",
+          description: "A GET or HEAD request that is none of the tools above.",
+        },
+        {
+          level: "otherWrites",
+          name: "Other writes",
+          description:
+            "Any other request that is none of the tools above: create, update, delete.",
+        },
+      ]
+    : [
+        {
+          level: "service",
+          name: "Other requests",
+          description: "A request that is none of the tools above.",
+        },
+      ];
+};
+
+/**
+ * Whether every request outside the tools is refused, reads and writes
+ * alike. `service` alone is the stricter of the two, so it reads Never when
+ * only one of them is.
+ */
+export const otherAllNever = ({
+  otherReads,
+  otherWrites,
+}: Service["permissionSummary"]): boolean =>
+  otherReads === "never" && otherWrites === "never";
+
 /** Under "Agent sessions that list it", when listing the service gives a
  *  session nothing: the level is Never, or nobody set one. Else null. */
 export const listedButNotGiven = (
   summary: Service["permissionSummary"],
 ): string | null =>
-  summary.service === "never"
+  otherAllNever(summary)
     ? "This service is set to Never, so these sessions do not get its credential."
     : summary.service === null
       ? "Nobody set what agents may do with it yet, so these sessions do not get its credential."
@@ -123,6 +226,93 @@ export const listedButNotGiven = (
 export const SERVICE_NEVER_NOTE =
   "Never: no agent session gets this service's credential. A call to its host goes out without it.";
 
+/** The connection was given nothing for this side (`ungranted`). An API from
+ *  before that field says nothing of it, and neither does this. */
+export const sideNotGranted = (
+  { ungranted }: Partial<Pick<Service["permissionSummary"], "ungranted">>,
+  side: "read" | "write",
+): boolean => ungranted?.includes(side) === true;
+
+/** Given nothing for either: no level says what agents may do. */
+export const nothingGranted = (
+  summary: Service["permissionSummary"],
+): boolean =>
+  sideNotGranted(summary, "read") && sideNotGranted(summary, "write");
+
+/** How many tools are at each level. */
+export type LevelCounts = Pick<Service["permissionSummary"], PermissionLevel>;
+
+/** How many tools those are: the ones with a level. */
+export const toolsSet = ({ allow, ask, never }: LevelCounts): number =>
+  allow + ask + never;
+
+/** How many missing permissions the note names before it is opened. */
+export const NAMES_SHOWN = 3;
+
+interface WhereToAdd {
+  /**
+   * The app's name, when its permissions are set at the app itself and
+   * not ticked when connecting, so the words say where: an app given keys,
+   * and one whose sign-in asks for nothing. Null for an app whose sign-in
+   * is where they are given.
+   */
+  setAt?: string | null;
+  /** With `setAt`: the app is signed in to, so they are read by signing
+   *  in again and not by a refresh. */
+  signsIn?: boolean;
+  /** What to change at the app instead, for a key that is not given a
+   *  permission itself (PagerDuty: the role of its user). */
+  change?: string | null;
+}
+
+/** What to do about what is missing (`them`: "it", or "them"). */
+const howToAdd = (
+  them: string,
+  { setAt = null, signsIn = false, change = null }: WhereToAdd,
+): string => {
+  if (setAt === null) return `Agents can't use ${them} until you add ${them}.`;
+  // Set on the app at its provider, which most people cannot change
+  // themselves: an admin adds or approves it there. Our "GitHub App" is an
+  // app at GitHub.
+  if (signsIn)
+    return `Ask an admin to add ${them} to the app at ${setAt.replace(/ App$/, "")}, then reconnect.`;
+  return `${change ?? `Add ${them}`} in ${setAt}, then refresh.`;
+};
+
+/**
+ * The note for an app that was allowed less than it asked for at sign-in:
+ * which permissions are missing, in the app's own names for them, and what
+ * that means. No count of tools: the person thinks in permissions.
+ */
+export const notGrantedWords = ({
+  names,
+  ...where
+}: WhereToAdd & { names: string[] }): { title: string; detail: string } => {
+  const one = names.length === 1;
+  // A few say what kind of thing is missing. The rest are in the note when
+  // it is opened. The mark for "more" is on the last name, with no comma
+  // or space before it, so it never starts a line of its own.
+  const shown =
+    names.length > NAMES_SHOWN
+      ? `${names.slice(0, NAMES_SHOWN).join(", ")}…`
+      : names.join(", ");
+  return {
+    title: `Missing ${one ? "permission" : "permissions"}: ${shown}`,
+    detail: howToAdd(one ? "it" : "them", where),
+  };
+};
+
+/** Tools by level, for those not all at one: "3 allowed, 4 need approval,
+ *  2 blocked". A level no tool is at is left out. */
+export const countsWords = ({ allow, ask, never }: LevelCounts): string =>
+  [
+    allow > 0 ? `${allow} allowed` : null,
+    ask > 0 ? `${ask} ${ask === 1 ? "needs" : "need"} approval` : null,
+    never > 0 ? `${never} blocked` : null,
+  ]
+    .filter((part) => part !== null)
+    .join(", ");
+
 /**
  * What agents may do with a service, in one short line, from the counts the
  * list carries: the service's own level, and how many of its tools are at
@@ -132,18 +322,23 @@ export const summaryWords = (
   summary: Service["permissionSummary"],
 ): SummaryWords => {
   const { service, allow, ask, never } = summary;
-  const tools = allow + ask + never;
+  if (nothingGranted(summary)) return MISSING_PERMISSIONS;
+  const tools = toolsSet(summary);
   if (tools === 0) {
     if (service === null) return { tone: "unset", text: "Not set" };
-    if (service === "never") return OFF;
+    if (otherAllNever(summary)) return OFF;
+    // Rows from before vaults can refuse reads or writes alone.
+    if (service === "never")
+      return { tone: "mixed", text: "Some requests refused" };
     return service === "allow"
       ? { tone: "allow", text: "Always allowed" }
       : { tone: "ask", text: "Needs approval" };
   }
-  // Every tool refused. With the service's own level refused too, that is
-  // the switch off. Otherwise other requests still get through.
+  // Every tool refused. With every other request refused too, reads and
+  // writes alike, that is the switch off. Otherwise other requests still
+  // get through.
   if (never === tools)
-    return service === "never"
+    return otherAllNever(summary)
       ? OFF
       : { tone: "never", text: "No tool allowed" };
   // The count is in the words, so no tooltip is needed to read it.
@@ -151,12 +346,37 @@ export const summaryWords = (
   const need = tools === 1 ? "needs" : "need";
   if (allow === tools) return { tone: "allow", text: `${all} allowed` };
   if (ask === tools) return { tone: "ask", text: `${all} ${need} approval` };
-  const parts = [
-    allow > 0 ? `${allow} allowed` : null,
-    ask > 0 ? `${ask} need approval` : null,
-    never > 0 ? `${never} never` : null,
-  ].filter((part) => part !== null);
-  return { tone: "mixed", text: parts.join(", ") };
+  return { tone: "mixed", text: countsWords(summary) };
+};
+
+/**
+ * What a session picker says of a service's permission: nothing when
+ * agents may use all of it, which is what a person ticking it expects, and
+ * a short word for anything else. No counts: which tool is at which level
+ * is the service panel's business, not the picker's.
+ */
+export const briefSummaryWords = (
+  summary: Service["permissionSummary"],
+): SummaryWords | null => {
+  if (nothingGranted(summary)) return MISSING_PERMISSIONS;
+  const { tone } = summaryWords(summary);
+  switch (tone) {
+    case "allow":
+      return null;
+    case "ask":
+      return { tone, text: "Needs approval" };
+    case "mixed":
+      return {
+        tone,
+        text: summary.ask > 0 ? "Some need approval" : "Partly allowed",
+      };
+    case "never":
+      return { tone, text: "No tool allowed" };
+    case "off":
+      return OFF;
+    case "unset":
+      return { tone, text: "Not set" };
+  }
 };
 
 /** What deleting a service takes away, naming its vault. */

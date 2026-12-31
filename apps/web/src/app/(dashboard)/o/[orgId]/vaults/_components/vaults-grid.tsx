@@ -1,6 +1,5 @@
 "use client";
 
-import { Skeleton } from "@onecli/ui/components/skeleton";
 import type { Vault } from "@/lib/api/v2-vaults";
 import {
   sharedNameIds,
@@ -8,6 +7,8 @@ import {
 } from "@/lib/screens/vaults/shared-names";
 import { NewVaultCard } from "./new-vault-card";
 import { VaultCard } from "./vault-card";
+import { VAULTS_GRID_CLASS } from "./vault-grid-classes";
+import { VaultsGridSkeleton } from "./vaults-grid-skeleton";
 
 export interface VaultsGridProps {
   orgId: string;
@@ -22,11 +23,6 @@ export interface VaultsGridProps {
   onRename: (vault: Vault, opener: HTMLElement | null) => void;
   onDelete: (vault: Vault, opener: HTMLElement | null) => void;
 }
-
-const SKELETON_CARDS = [0, 1, 2];
-
-const GRID =
-  "grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4";
 
 /** The vaults as cards. The same page and the same paging as the list. */
 export const VaultsGrid = ({
@@ -43,18 +39,12 @@ export const VaultsGrid = ({
     return (
       <div aria-busy="true">
         <span className="sr-only">Loading vaults</span>
-        <ul className={GRID}>
-          {SKELETON_CARDS.map((card) => (
-            <li key={card}>
-              <Skeleton className="h-44 w-full rounded-lg" />
-            </li>
-          ))}
-        </ul>
+        <VaultsGridSkeleton />
       </div>
     );
   const shared = sharedNameIds(vaults);
   return (
-    <ul className={GRID} aria-label="Vaults" aria-busy={stale}>
+    <ul className={VAULTS_GRID_CLASS} aria-label="Vaults" aria-busy={stale}>
       {vaults.map((vault) => (
         <VaultCard
           key={vault.id}

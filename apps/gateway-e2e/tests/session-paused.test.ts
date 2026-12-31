@@ -7,6 +7,7 @@ import {
 } from "../src/control.js";
 import { callOnTunnel, openTunnel } from "../src/mitm.js";
 import {
+  UNKEEPABLE_BODY,
   connectThroughProxy,
   startHeldRequest,
   throughProxy,
@@ -22,11 +23,13 @@ import { scenario, type Cx } from "../src/scenario.js";
  * `session_over`: an agent told "over" stops for good, and this session
  * comes back.
  *
- * - A call held for approval is let go with 401 `session_paused`, and an
- *   approval that comes first sends nothing and answers the same.
+ * - A call that waits on its connection for approval (here: one too large
+ *   to be kept) is let go with 401 `session_paused`, and an approval that
+ *   comes first sends nothing and answers the same.
  * - A request on a connection opened while the session worked is answered
  *   401 `session_paused` and the connection is closed.
- * - A new connection gets the 407 every refused token gets, with no body.
+ * - A new connection gets the 407 every refused token gets, which never
+ *   says paused.
  * - When the person can use the vault again, the same token works.
  *
  * The member row is changed by hand, as the API changes it, and the flush
@@ -88,7 +91,8 @@ const holdOne = async (cx: Cx) => {
       method: "POST",
       url: upstream.url("/v1/send"),
       token: cx.ids.sessionToken,
-      body: "{}",
+      // Too large to be kept, so it waits on its connection.
+      body: UNKEEPABLE_BODY,
     },
     HOLD_MS,
   );
@@ -167,6 +171,7 @@ describe("a paused session", () => {
           token: cx.ids.sessionToken,
         });
         expect(refused.status).toBe(407);
+        expect(refused.json()).toMatchObject({ error: "unauthenticated" });
         expect(refused.body).not.toContain("session_paused");
         expect(upstream.requests()).toHaveLength(1);
 

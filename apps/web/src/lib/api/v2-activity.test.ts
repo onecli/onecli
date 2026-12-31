@@ -73,44 +73,25 @@ describe("/v2/usage client", () => {
     expect(apiFetch.mock.calls[0]?.[0]).toBe("/v2/usage?days=4");
   });
 
-  it("sends the vault and the session", async () => {
+  it("sends the vault", async () => {
     apiFetch.mockResolvedValue(json({}));
-    await usage.summary(30, { vault: "v1", session: "a/1" });
+    await usage.summary(30, { vault: "v/1" });
     expect(Object.fromEntries(urlOf().searchParams)).toEqual({
       days: "30",
-      vault: "v1",
-      session: "a/1",
+      vault: "v/1",
     });
   });
 
-  it("reads names from the first page of vaults and sessions, ids and names only", async () => {
+  it("reads names from the first page of vaults, ids and names only", async () => {
     apiFetch.mockResolvedValueOnce(
       json({
         data: [{ id: "v1", name: "Prod", serviceCount: 3 }],
         nextCursor: "more",
       }),
     );
-    apiFetch.mockResolvedValueOnce(
-      json({ data: [{ id: "sess-1", name: "Bot", runtime: "docker" }] }),
-    );
     expect(await usage.vaultNames()).toEqual([{ id: "v1", name: "Prod" }]);
-    expect(await usage.sessionNames()).toEqual([{ id: "sess-1", name: "Bot" }]);
     expect(apiFetch.mock.calls.map(([path]) => path)).toEqual([
       "/v2/vaults?limit=100",
-      "/v2/agent-sessions?limit=100",
     ]);
-  });
-
-  it("reads one vault's sessions when the page is about a vault", async () => {
-    apiFetch.mockResolvedValueOnce(
-      json({ data: [{ id: "sess-1", name: "Bot" }] }),
-    );
-    expect(await usage.sessionNames("v 1")).toEqual([
-      { id: "sess-1", name: "Bot" },
-    ]);
-    const [path] = apiFetch.mock.calls[0] ?? [];
-    const query = new URL(String(path), "http://api.test").searchParams;
-    expect(query.get("vault")).toBe("v 1");
-    expect(query.get("limit")).toBe("100");
   });
 });

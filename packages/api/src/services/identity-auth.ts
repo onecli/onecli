@@ -1,4 +1,5 @@
 import { db } from "@onecli/db";
+import { authKeyStands } from "../lib/auth-key-life";
 import {
   NO_ROW_HASH,
   canHashCredentials,
@@ -36,12 +37,12 @@ export const identityPausedError = (): ServiceError =>
  * it without loading the rest.
  *
  * `null` for every failure, so none can be told apart: another kind of
- * token, an unknown id, a wrong secret, a key that was revoked or ran out,
- * an identity that was deleted, a device whose person left the
- * organization or is suspended, and a key of one family that names an
- * identity of the other. Looked up by the id inside the token, then the
- * hash is compared in constant time, before anything else about the row is
- * read.
+ * token, an unknown id, a wrong secret, a key that was revoked, ran out or
+ * went unused too long (`authKeyStands`), an identity that was deleted, a
+ * device whose person left the organization or is suspended, and a key of
+ * one family that names an identity of the other. Looked up by the id
+ * inside the token, then the hash is compared in constant time, before
+ * anything else about the row is read.
  *
  * A device acts for its person, as a managing key does: its person's
  * standing is asked on every call, so a departure or a suspension stops the
@@ -130,6 +131,8 @@ export const identityKeyStanding = async (
       secretHash: true,
       permissions: true,
       expiresAt: true,
+      lastUsedAt: true,
+      createdAt: true,
       revokedAt: true,
       identity: {
         select: {
@@ -149,7 +152,7 @@ export const identityKeyStanding = async (
   const match = matchCredential(token, row?.secretHash ?? NO_ROW_HASH);
   if (!row || !match) return null;
   if (row.revokedAt) return null;
-  if (row.expiresAt.getTime() <= now.getTime()) return null;
+  if (!authKeyStands(row, now)) return null;
 
   const { identity } = row;
   const owner = identityOwnerOf(identity);

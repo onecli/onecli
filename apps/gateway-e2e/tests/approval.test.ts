@@ -1,11 +1,8 @@
 import { describe, expect } from "vitest";
 
 import { decideApproval, waitForApproval } from "../src/control.js";
-import { startHeldRequest } from "../src/proxy.js";
+import { keepRequest } from "../src/proxy.js";
 import { scenario } from "../src/scenario.js";
-
-/** How long to prove the socket is genuinely held before acting on it. */
-const HOLD_MS = 300;
 
 /** Rule + API key: everything the manual-approval flow needs. */
 const APPROVAL_WORLD = {
@@ -21,22 +18,18 @@ const APPROVAL_WORLD = {
 };
 
 describe("manual approval", () => {
-  scenario("holds the request and surfaces it for review", async (cx) => {
+  scenario("keeps the request and surfaces it for review", async (cx) => {
     const upstream = await cx.upstream();
     await cx.seed(APPROVAL_WORLD);
     const gw = await cx.startGateway();
 
-    // Correct behavior is no response bytes at all — the socket simply stays open.
-    const held = await startHeldRequest(
-      gw.origin,
-      {
-        method: "POST",
-        url: upstream.url("/v1/send"),
-        token: cx.ids.sessionToken,
-        body: "{}",
-      },
-      HOLD_MS,
-    );
+    // Kept: answered `approval_pending` at once, and nothing is sent.
+    const kept = await keepRequest(gw.origin, {
+      method: "POST",
+      url: upstream.url("/v1/send"),
+      token: cx.ids.sessionToken,
+      body: "{}",
+    });
 
     const approval = await waitForApproval(gw, cx.ids.apiKey);
     expect(approval.url).toContain("/v1/send");
@@ -46,7 +39,7 @@ describe("manual approval", () => {
     expect(upstream.requests()).toHaveLength(0);
 
     await decideApproval(gw, cx.ids.apiKey, approval.id, "deny");
-    await held.response;
+    await kept.collect();
   });
 
   scenario(
@@ -57,21 +50,17 @@ describe("manual approval", () => {
       await cx.seed(APPROVAL_WORLD);
       const gw = await cx.startGateway();
 
-      const held = await startHeldRequest(
-        gw.origin,
-        {
-          method: "POST",
-          url: upstream.url("/v1/contacts"),
-          token: cx.ids.sessionToken,
-          headers: {
-            "X-OneCLI-Batch": "import-7",
-            "X-OneCLI-Batch-Label": " Add 3\tcontacts ",
-            "X-OneCLI-Batch-Total": "3",
-          },
-          body: "{}",
+      const kept = await keepRequest(gw.origin, {
+        method: "POST",
+        url: upstream.url("/v1/contacts"),
+        token: cx.ids.sessionToken,
+        headers: {
+          "X-OneCLI-Batch": "import-7",
+          "X-OneCLI-Batch-Label": " Add 3\tcontacts ",
+          "X-OneCLI-Batch-Total": "3",
         },
-        HOLD_MS,
-      );
+        body: "{}",
+      });
       const approval = await waitForApproval(gw, cx.ids.apiKey);
       // Parsed and sanitized onto the card (the label is one line)...
       expect(approval.batch).toEqual({
@@ -81,7 +70,7 @@ describe("manual approval", () => {
       });
 
       await decideApproval(gw, cx.ids.apiKey, approval.id, "approve");
-      expect((await held.response).status).toBe(200);
+      expect((await kept.collect()).status).toBe(200);
       // ...and stripped before forwarding: they are for OneCLI only.
       const [forwarded] = await upstream.waitForRequests(1);
       expect(
@@ -92,40 +81,39 @@ describe("manual approval", () => {
     },
   );
 
-  scenario("resumes the original request when approved", async (cx) => {
-    const upstream = await cx.upstream();
-    upstream.respond({
-      status: 200,
-      body: JSON.stringify({ delivered: true }),
-    });
-    await cx.seed(APPROVAL_WORLD);
-    const gw = await cx.startGateway();
+  scenario(
+    "sends the kept request when approved, and the agent collects its answer",
+    async (cx) => {
+      const upstream = await cx.upstream();
+      upstream.respond({
+        status: 200,
+        body: JSON.stringify({ delivered: true }),
+      });
+      await cx.seed(APPROVAL_WORLD);
+      const gw = await cx.startGateway();
 
-    const held = await startHeldRequest(
-      gw.origin,
-      {
+      const kept = await keepRequest(gw.origin, {
         method: "POST",
         url: upstream.url("/v1/send"),
         token: cx.ids.sessionToken,
         body: "{}",
-      },
-      HOLD_MS,
-    );
-    const approval = await waitForApproval(gw, cx.ids.apiKey);
+      });
+      const approval = await waitForApproval(gw, cx.ids.apiKey);
 
-    const decision = await decideApproval(
-      gw,
-      cx.ids.apiKey,
-      approval.id,
-      "approve",
-    );
-    const res = await held.response;
+      const decision = await decideApproval(
+        gw,
+        cx.ids.apiKey,
+        approval.id,
+        "approve",
+      );
+      const res = await kept.collect();
 
-    expect(decision.status).toBe(200);
-    expect(res.status).toBe(200);
-    expect(res.json()).toMatchObject({ delivered: true });
-    await upstream.waitForRequests(1);
-  });
+      expect(decision.status).toBe(200);
+      expect(res.status).toBe(200);
+      expect(res.json()).toMatchObject({ delivered: true });
+      await upstream.waitForRequests(1);
+    },
+  );
 
   scenario("forwards a body larger than the peek window intact", async (cx) => {
     const upstream = await cx.upstream();
@@ -139,19 +127,15 @@ describe("manual approval", () => {
       pad: "x".repeat(40_000),
       marker: "tail-intact",
     });
-    const held = await startHeldRequest(
-      gw.origin,
-      {
-        method: "POST",
-        url: upstream.url("/v1/send"),
-        token: cx.ids.sessionToken,
-        body,
-      },
-      HOLD_MS,
-    );
+    const kept = await keepRequest(gw.origin, {
+      method: "POST",
+      url: upstream.url("/v1/send"),
+      token: cx.ids.sessionToken,
+      body,
+    });
     const approval = await waitForApproval(gw, cx.ids.apiKey);
     await decideApproval(gw, cx.ids.apiKey, approval.id, "approve");
-    await held.response;
+    await kept.collect();
 
     const [seen] = await upstream.waitForRequests(1);
     expect(seen?.body).toHaveLength(body.length);
@@ -163,20 +147,16 @@ describe("manual approval", () => {
     await cx.seed(APPROVAL_WORLD);
     const gw = await cx.startGateway();
 
-    const held = await startHeldRequest(
-      gw.origin,
-      {
-        method: "POST",
-        url: upstream.url("/v1/send"),
-        token: cx.ids.sessionToken,
-        body: "{}",
-      },
-      HOLD_MS,
-    );
+    const kept = await keepRequest(gw.origin, {
+      method: "POST",
+      url: upstream.url("/v1/send"),
+      token: cx.ids.sessionToken,
+      body: "{}",
+    });
     const approval = await waitForApproval(gw, cx.ids.apiKey);
 
     await decideApproval(gw, cx.ids.apiKey, approval.id, "deny");
-    const res = await held.response;
+    const res = await kept.collect();
 
     expect(res.status).toBe(403);
     expect(res.header("x-should-retry")).toBe("false");
@@ -203,18 +183,14 @@ describe("manual approval", () => {
           token: cx.ids.sessionToken,
           body: original,
         };
-        const first = await startHeldRequest(gw.origin, request, HOLD_MS);
+        const first = await keepRequest(gw.origin, request);
         const declined = await waitForApproval(gw, cx.ids.apiKey);
         await decideApproval(gw, cx.ids.apiKey, declined.id, "deny");
-        expect((await first.response).status).toBe(403);
+        expect((await first.collect()).status).toBe(403);
         expect(upstream.requests()).toHaveLength(0);
 
         // Simulates a new user-directed send, not an automatic HTTP retry.
-        const second = await startHeldRequest(
-          gw.origin,
-          { ...request, body },
-          HOLD_MS,
-        );
+        const second = await keepRequest(gw.origin, { ...request, body });
         const pending = await waitForApproval(gw, cx.ids.apiKey);
         expect(pending.id).not.toBe(declined.id);
         expect(upstream.requests()).toHaveLength(0);
@@ -228,7 +204,7 @@ describe("manual approval", () => {
         expect(upstream.requests()).toHaveLength(0);
 
         await decideApproval(gw, cx.ids.apiKey, pending.id, "approve");
-        expect((await second.response).status).toBe(200);
+        expect((await second.collect()).status).toBe(200);
         const seen = await upstream.waitForRequests(1);
         expect(seen).toHaveLength(1);
         expect(seen[0]?.body).toBe(body);
@@ -266,7 +242,7 @@ describe("manual approval", () => {
     async (cx) => {
       // The production shape behind #1074: a client re-sends its decision
       // (~when its local timeout fires) after the gateway already honoured
-      // it. The held request was released on the FIRST decision; the second
+      // it. The kept request was sent on the FIRST decision; the second
       // finds nothing pending. 404 is correct — the same answer the web and
       // channel clients map to "already settled" — and the log names the id
       // so the two events can be joined instead of read as a lost click.
@@ -278,16 +254,12 @@ describe("manual approval", () => {
       await cx.seed(APPROVAL_WORLD);
       const gw = await cx.startGateway();
 
-      const held = await startHeldRequest(
-        gw.origin,
-        {
-          method: "POST",
-          url: upstream.url("/v1/send"),
-          token: cx.ids.sessionToken,
-          body: "{}",
-        },
-        HOLD_MS,
-      );
+      const kept = await keepRequest(gw.origin, {
+        method: "POST",
+        url: upstream.url("/v1/send"),
+        token: cx.ids.sessionToken,
+        body: "{}",
+      });
       const approval = await waitForApproval(gw, cx.ids.apiKey);
 
       const first = await decideApproval(
@@ -296,7 +268,7 @@ describe("manual approval", () => {
         approval.id,
         "approve",
       );
-      const res = await held.response;
+      const res = await kept.collect();
       expect(first.status).toBe(200);
       expect(res.status).toBe(200);
       await upstream.waitForRequests(1);

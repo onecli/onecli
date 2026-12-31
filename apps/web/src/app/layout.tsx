@@ -8,11 +8,16 @@ import "./globals.css";
 import { AuthProvider } from "@/providers/auth-provider";
 import { pinnedOrigins } from "@private/browser-auth";
 import { buildCapability } from "@onecli/api/lib/build-capabilities";
-import { apiOrigin, gatewayHttpOrigin } from "@onecli/api/lib/public-origins";
+import {
+  apiOrigin,
+  appOrigin,
+  gatewayHttpOrigin,
+} from "@onecli/api/lib/public-origins";
 import { QueryProvider } from "@/providers/query-provider";
 import { ThemeProvider } from "@/providers/theme-provider";
 import { Toaster } from "@onecli/ui/components/sonner";
 import { NavigationProgress } from "@/lib/navigation-progress/navigation-progress";
+import { siteMetadata } from "@/lib/site-metadata";
 import { ScrollbarGutterWidth } from "./_components/scrollbar-gutter-width";
 import { ThemeColorSync } from "./_components/theme-color-sync";
 
@@ -37,8 +42,9 @@ export const dynamic = "force-dynamic";
 // Dev: the dev server proxies `/v1`, `/auth` and `/gw` under its own origin
 // (`next.config.js` rewrites), so the browser must call the origin it is
 // already on — whatever that is. `location.origin` resolves it in the browser,
-// which is what makes an ngrok tunnel work with zero config: the injected
-// value cannot name a tunnel hostname the server does not know.
+// so one tunnel to the dev server carries the API and the gateway too. The
+// tunnel's own host is named in ONECLI_EXTERNAL_URL (`devAllowedHosts` in
+// `next.config.js`).
 //
 // Production: the absolute env-configured URLs, injected per request because a
 // prebuilt image cannot bake a deployment's addresses. Browsers talk to the
@@ -48,22 +54,18 @@ const browserOriginScript = () =>
     ? `window.__GATEWAY_API_URL__=location.origin+"/gw";window.__API_URL__=location.origin`
     : `window.__GATEWAY_API_URL__=${JSON.stringify(gatewayHttpOrigin())};window.__API_URL__=${JSON.stringify(apiOrigin())}`;
 
+// No viewport-fit cover: the page stays inside the screen's safe area,
+// so a phone turned sideways never puts its notch over the sidebar's toggle
+// or a page's edge. Cover would need `env(safe-area-inset-*)` padding on
+// every edge, and nothing here draws to the screen's edge on purpose.
 export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
-  viewportFit: "cover",
 };
 
-export const metadata: Metadata = {
-  title: {
-    default: "OneCLI",
-    template: "%s - OneCLI",
-  },
-  description: "Universal CLI gateway for AI agents.",
-  icons: {
-    icon: "/favicon.svg",
-  },
-};
+// Per request, like the origins above: the link-preview image is a full URL
+// on this deployment's own address.
+export const generateMetadata = (): Metadata => siteMetadata(appOrigin());
 
 export default async function RootLayout({
   children,

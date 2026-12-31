@@ -7,7 +7,7 @@ import type { SessionListTab } from "@/lib/screens/sessions/session-words";
 import { ScreenSkeleton } from "@/lib/screens/skeletons/screen-skeleton";
 import { TrailSkeleton } from "@/lib/screens/skeletons/trail-skeleton";
 
-/** The header's facts ("Made by ... on ...", "Last used ..."), about as
+/** The header's facts ("Connected by ... on ...", "Last used ..."), about as
  *  long as their words, so they wrap where the words do. */
 const FACT_WIDTHS = ["w-60", "w-36"];
 

@@ -15,12 +15,14 @@ import { PendingLanding } from "./pending-landing";
  *   `/v/<vaultId>` included): `PendingLanding`, as their page is not known
  *   until the answer is in.
  * - Anything else (`/o/<orgId>/...`, `/account`): the shell's own
- *   skeleton, as every page that renders draws the shell.
+ *   skeleton, as every page that renders draws the shell, with `page` in
+ *   its panel: the page's own skeleton, so the page lands where it stood.
+ *   Left out: a generic page of blocks.
  */
-export const PendingDashboard = () => {
+export const PendingDashboard = ({ page }: { page?: React.ReactNode }) => {
   const pathname = usePathname();
   if (pathname === "/" || isRedirectOnlyPath(pathname)) {
     return <PendingLanding />;
   }
-  return <ScreensShellSkeleton />;
+  return <ScreensShellSkeleton body={page} />;
 };

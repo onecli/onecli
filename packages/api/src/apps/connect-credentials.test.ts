@@ -5,7 +5,7 @@ import {
   resolveConnectCredentials,
 } from "./connect-credentials";
 import { ClientCredentialsExchangeError } from "./oauth/client-credentials";
-import type { AppDefinition } from "./types";
+import type { AppDefinition, KeyGrant } from "./types";
 
 // The caller's organization, which server-owned fields resolve against.
 const ORG = "org-1";
@@ -80,6 +80,145 @@ describe("resolveConnectCredentials", () => {
       credentials: { access_token: "sk-123", apiKey: "sk-123" },
       // No account named: the key takes its app's name, never "API Key".
       metadata: { name: "Key App" },
+    });
+  });
+
+  describe("a key whose provider can be asked what it may do", () => {
+    const grantOf = (read: KeyGrant["read"]): KeyGrant => ({
+      permissions: [],
+      checked: "keyapp:checked",
+      read,
+      toolScopes: {},
+      page: null,
+    });
+    const asks = (read: KeyGrant["read"]): AppDefinition => ({
+      ...apiKeyApp,
+      connectionMethod: {
+        type: "api_key",
+        fields: [{ name: "apiKey", label: "API Key", placeholder: "key" }],
+        grant: grantOf(read),
+      },
+    });
+    const connect = (app: AppDefinition) =>
+      resolveConnectCredentials(
+        "keyapp",
+        app,
+        { fields: { apiKey: " sk-123 " } },
+        ORG,
+      );
+
+    it("keeps the provider's answer as the connection's grant", async () => {
+      const seen: Record<string, unknown>[] = [];
+      const result = await connect(
+        asks(async (credentials) => {
+          seen.push(credentials);
+          return ["keyapp:checked", "keyapp:send"];
+        }),
+      );
+      expect(result).toMatchObject({
+        ok: true,
+        scopes: ["keyapp:checked", "keyapp:send"],
+      });
+      // Asked with what is stored: the key as it will be sent.
+      expect(seen).toEqual([{ access_token: "sk-123", apiKey: " sk-123 " }]);
+    });
+
+    // An empty grant says nothing. Left out, a reconnect would keep the
+    // grant of the key this one replaces.
+    it("stores an empty grant when the provider does not say", async () => {
+      expect(await connect(asks(async () => null))).toMatchObject({
+        ok: true,
+        scopes: [],
+      });
+    });
+
+    it("connects all the same when the question fails", async () => {
+      const result = await connect(
+        asks(async () => {
+          throw new Error("sk-123 was refused");
+        }),
+      );
+      expect(result).toMatchObject({ ok: true, scopes: [] });
+    });
+
+    // PagerDuty and Resend: the call that names the key says what it may
+    // do, so the provider is asked once.
+    describe("an app that answers both in one call", () => {
+      const both = (
+        resolveConnect: () => Promise<{
+          metadata: Record<string, unknown> | null;
+          grant: string[] | null;
+        }>,
+        read = vi.fn(),
+        resolveMetadata = vi.fn(),
+      ): AppDefinition => ({
+        ...apiKeyApp,
+        connectionMethod: {
+          type: "api_key",
+          fields: [{ name: "apiKey", label: "API Key", placeholder: "key" }],
+          resolveConnect,
+          resolveMetadata,
+          grant: grantOf(read),
+        },
+      });
+
+      it("keeps its name and its grant, and asks nothing more", async () => {
+        const read = vi.fn();
+        const resolveMetadata = vi.fn();
+        const result = await connect(
+          both(
+            async () => ({
+              metadata: { name: "Dana Cohen" },
+              grant: ["keyapp:checked"],
+            }),
+            read,
+            resolveMetadata,
+          ),
+        );
+        expect(result).toMatchObject({
+          ok: true,
+          scopes: ["keyapp:checked"],
+          metadata: { name: "Dana Cohen" },
+        });
+        expect(read).not.toHaveBeenCalled();
+        expect(resolveMetadata).not.toHaveBeenCalled();
+      });
+
+      it("stores an empty grant when the call does not say", async () => {
+        const result = await connect(
+          both(async () => ({ metadata: null, grant: null })),
+        );
+        expect(result).toMatchObject({ ok: true, scopes: [] });
+      });
+
+      it("refuses the key when the call does", async () => {
+        const result = await connect(
+          both(async () => {
+            throw new Error("The app rejected this key.");
+          }),
+        );
+        expect(result).toEqual({
+          ok: false,
+          error: "The app rejected this key.",
+          failure: { stage: "verify", code: "credential_rejected" },
+        });
+      });
+    });
+
+    // Empty, not left out: a grant left as it was could be a sign-in's the
+    // key form sits beside, and hide a tool this key can use.
+    it("stores an empty grant for an app that has no such question", async () => {
+      const result = await connect(apiKeyApp);
+      expect(result.ok && result.scopes).toEqual([]);
+    });
+
+    it("stores an empty grant when the question throws as it begins", async () => {
+      const result = await connect(
+        asks(() => {
+          throw new Error("boom sk-123");
+        }),
+      );
+      expect(result.ok && result.scopes).toEqual([]);
     });
   });
 
@@ -211,6 +350,7 @@ describe("resolveConnectCredentials", () => {
     expect(result).toEqual({
       ok: false,
       error: "Invalid API key sk-echoed-secret",
+      failure: { stage: "verify", code: "credential_rejected" },
     });
     // Logged like a rejected exchange: the app and the error's name only.
     expect(logger.warn).toHaveBeenCalledWith(
@@ -261,7 +401,11 @@ describe("resolveConnectCredentials", () => {
       ORG,
     );
     expect(result).toMatchObject({ ok: true });
-    expect(result.ok && result.metadata).toEqual({ email: "ada@acme.io" });
+    // With the form that made it: an app can offer one beside its sign-in.
+    expect(result.ok && result.metadata).toEqual({
+      email: "ada@acme.io",
+      connectedWith: "api_key",
+    });
   });
 
   it("validates credentials_import group fields by privateKey presence", async () => {
@@ -345,12 +489,50 @@ describe("resolveConnectCredentials", () => {
     ).resolves.toEqual({
       ok: false,
       error: "Provider rejected these credentials",
+      failure: { stage: "verify", code: "credential_rejected" },
     });
     expect(logger.warn).toHaveBeenCalledWith(
       { appId: "rejecting", errorName: "Error" },
       "Credential exchange rejected on connect",
     );
   });
+
+  it.each([
+    ["no answer", new TypeError("fetch failed"), "no_answer"],
+    ["a timeout", new DOMException("too slow", "TimeoutError"), "no_answer"],
+    [
+      "the provider's own error",
+      new Error("Could not connect", {
+        cause: new ClientCredentialsExchangeError(503, "busy"),
+      }),
+      "no_answer",
+    ],
+    [
+      "a refusal",
+      new ClientCredentialsExchangeError(401, "wrong secret"),
+      "credential_rejected",
+    ],
+  ])("tells %s apart in the failure it names", async (_name, thrown, code) => {
+    const app: AppDefinition = {
+      ...apiKeyApp,
+      connectionMethod: {
+        type: "credentials_import",
+        fields: [{ name: "clientId", label: "Client ID", placeholder: "id" }],
+        exchangeCredentials: async () => {
+          throw thrown;
+        },
+      },
+    };
+    expect(
+      await resolveConnectCredentials(
+        "app",
+        app,
+        { fields: { clientId: "x" } },
+        ORG,
+      ),
+    ).toMatchObject({ ok: false, failure: { stage: "verify", code } });
+  });
+
   // ── Server-owned fields ────────────────────────────────────────────────
   // The reason `serverFields` exists: AWS's external ID defeats the
   // confused-deputy problem only while the CUSTOMER cannot choose it.
@@ -445,7 +627,11 @@ describe("resolveConnectCredentials", () => {
     );
 
     // Fail closed: no credentials come back, so nothing can be stored.
-    expect(result).toEqual({ ok: false, error: "external id missing" });
+    expect(result).toEqual({
+      ok: false,
+      error: "external id missing",
+      failure: { stage: "verify", code: "credential_rejected" },
+    });
   });
 
   it("leaves apps without serverFields untouched", async () => {

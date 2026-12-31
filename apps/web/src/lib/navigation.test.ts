@@ -17,6 +17,7 @@ import {
   servicePermissionPath,
   sharedServicePath,
   sharedServicesPath,
+  approvePath,
   shortVaultPath,
   vaultPath,
   vaultsPath,
@@ -24,11 +25,11 @@ import {
 } from "./navigation";
 
 describe("serviceLink", () => {
-  it("links the vault's own service to its page in the vault, whoever looks", () => {
+  it("links the vault's own service to its panel over the vault's Services, whoever looks", () => {
     for (const canOpenShared of [true, false])
       expect(
         serviceLink("o1", "v1", { id: "s/1", shared: false }, canOpenShared),
-      ).toBe("/o/o1/v/v1/services/s%2F1");
+      ).toBe("/o/o1/v/v1/services?open=s%2F1");
   });
 
   it("links a shared service to the organization's page only for who may open it", () => {
@@ -44,7 +45,7 @@ describe("serviceLink", () => {
 
   it("says where a service's permission is set for a vault", () => {
     expect(servicePermissionPath("o1", "v1", { id: "s1", shared: false })).toBe(
-      "/o/o1/v/v1/services/s1",
+      "/o/o1/v/v1/services?open=s1&panel=permissions",
     );
     // A shared service's level for a vault is set on the vault's Services.
     expect(servicePermissionPath("o1", "v1", { id: "s1", shared: true })).toBe(
@@ -187,7 +188,19 @@ describe("the screens' paths", () => {
       "/o/o1/v/v1/access?tab=machines",
     );
     expect(vaultPath("o1", "v1", "activity")).toBe("/o/o1/v/v1/activity");
-    expect(servicePath("o1", "v1", "svc-1")).toBe("/o/o1/v/v1/services/svc-1");
+    // A service opens in its panel over the vault's Services.
+    expect(servicePath("o1", "v1", "svc-1")).toBe(
+      "/o/o1/v/v1/services?open=svc-1",
+    );
+    expect(servicePath("o1", "v1", "svc-1", { tab: "details" })).toBe(
+      "/o/o1/v/v1/services?open=svc-1",
+    );
+    expect(servicePath("o1", "v1", "svc-1", { tab: "permissions" })).toBe(
+      "/o/o1/v/v1/services?open=svc-1&panel=permissions",
+    );
+    expect(servicePath("o1", "v1", "svc-1", { reconnect: true })).toBe(
+      "/o/o1/v/v1/services?open=svc-1&reconnect=1",
+    );
     expect(sessionPath("o1", "v1", "sess-1")).toBe(
       "/o/o1/v/v1/sessions?open=sess-1",
     );
@@ -195,13 +208,16 @@ describe("the screens' paths", () => {
       "/o/o1/v/v1/access/machines/mch-1",
     );
     expect(shortVaultPath("v1")).toBe("/v/v1");
+    expect(approvePath("v1", "sess-1", "req-1")).toBe(
+      "/approve/v1/sess-1?request=req-1",
+    );
   });
 
   it("percent-encodes ids so a crafted value cannot splice segments", () => {
     expect(screenPath("../x", "vaults")).toBe("/o/..%2Fx/vaults");
     expect(vaultPath("o1", "v1?tab=people")).toBe("/o/o1/v/v1%3Ftab%3Dpeople");
     expect(servicePath("o1", "v1", "../../auth/login")).toBe(
-      "/o/o1/v/v1/services/..%2F..%2Fauth%2Flogin",
+      "/o/o1/v/v1/services?open=..%2F..%2Fauth%2Flogin",
     );
     expect(sessionPath("o1", "v/1", "a/b")).toBe(
       "/o/o1/v/v%2F1/sessions?open=a%2Fb",
@@ -210,6 +226,14 @@ describe("the screens' paths", () => {
       "/o/o1/v/v%2F1/access/machines/a%2Fb",
     );
     expect(shortVaultPath("../auth/login")).toBe("/v/..%2Fauth%2Flogin");
+    expect(approvePath("../v", "a/b", "r&request=other")).toBe(
+      "/approve/..%2Fv/a%2Fb?request=r%26request%3Dother",
+    );
+  });
+
+  it("the approve page draws no dashboard: it has its own look while it waits", () => {
+    expect(isDashboardPath("/approve/v1/sess-1")).toBe(false);
+    expect(isScreensPath("/approve/v1/sess-1")).toBe(false);
   });
 
   it("puts a vault page's search and place in the query", () => {

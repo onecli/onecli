@@ -2,18 +2,17 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
 import { seedOldKey } from "../../testing/old-key.js";
 import { proofDatabaseUrl } from "../../testing/pg-proof.js";
-import type { SessionFreshness } from "../../providers/session-freshness.js";
 
 /**
  * `/v2/keys` and the managing key check, on REAL PostgreSQL through the real
  * HTTP stack (auth middleware, key lookup, the partial name index, audit):
  *
- *   - a session that confirmed it's them makes a key, gets it once, and the
- *     row holds only its hash;
+ *   - a signed-in session makes a key, gets it once, and the row holds only
+ *     its hash;
  *   - the key works on `/v1` and `/v2`, is fenced to its organization and
  *     person, and stops at once on revoke, on expiry, and when its person
  *     leaves;
- *   - a key cannot make a key, and a stale session cannot either;
+ *   - a key cannot make a key;
  *   - a second live key with the same name is a 409, a revoked one frees it;
  *   - an old `oc_` key hashed into a managing key keeps working on its one
  *     workspace, and an old `oc_org_` key on its organization;
@@ -41,15 +40,6 @@ const OTHER_USER = `${P}other-user`;
 const SESSION = "Bearer session-of-user";
 const OLD_WS_KEY = `oc_${"a1".repeat(32)}`;
 const OLD_ORG_KEY = `oc_org_${"b2".repeat(32)}`;
-
-/** The session this suite signs in with, and when it last confirmed. */
-let confirmedAt: Date | null = null;
-
-const freshness: SessionFreshness = {
-  lastConfirmedAt: async (request) =>
-    request.headers.get("authorization") === SESSION ? confirmedAt : null,
-  confirm: async () => "unsupported",
-};
 
 const sessionHeaders = {
   authorization: SESSION,
@@ -100,7 +90,6 @@ describe.skipIf(!PROOF_URL)("managing keys (real PostgreSQL)", () => {
             : null,
       },
       {
-        sessionFreshness: freshness,
         hooks: {
           accessCheck: {
             roleOf: async (userId, organizationId) =>
@@ -116,7 +105,6 @@ describe.skipIf(!PROOF_URL)("managing keys (real PostgreSQL)", () => {
   });
 
   beforeEach(async () => {
-    confirmedAt = new Date();
     const users = [USER, OTHER_USER];
     await db.auditLog.deleteMany({ where: { userId: { in: users } } });
     await db.managingKey.deleteMany({ where: { userId: { in: users } } });
@@ -218,7 +206,7 @@ describe.skipIf(!PROOF_URL)("managing keys (real PostgreSQL)", () => {
     expect(JSON.stringify(audits)).not.toContain(key.key);
   });
 
-  it("refuses a key that makes a key, and a stale session", async () => {
+  it("refuses a key that makes a key", async () => {
     const key = await created(await makeKey({ name: "first" }));
     const byKey = await app.request("/v2/keys", {
       method: "POST",
@@ -226,14 +214,6 @@ describe.skipIf(!PROOF_URL)("managing keys (real PostgreSQL)", () => {
       body: JSON.stringify({ name: "second" }),
     });
     expect(byKey.status).toBe(403);
-
-    confirmedAt = new Date(Date.now() - 11 * 60 * 1000);
-    const stale = await makeKey({ name: "second" });
-    expect(stale.status).toBe(403);
-    const body = (await stale.json()) as {
-      error: { details: { issue: string }[] };
-    };
-    expect(body.error.details[0]?.issue).toBe("reauthentication_required");
     expect(await db.managingKey.count({ where: { userId: USER } })).toBe(1);
   });
 

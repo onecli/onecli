@@ -1,5 +1,6 @@
 import type { Context } from "hono";
 import type { AuthContext } from "../../providers/types";
+import type { SignupCaller } from "../../services/agent-signup-service";
 import type { IdentityPrincipal } from "../../services/identity-auth";
 import type { CallingIdentity } from "../../services/vault-service";
 import type { ApiEnv } from "../../types";
@@ -25,5 +26,31 @@ export const callerOf = (c: Context<ApiEnv>): AuthContext | CallingIdentity => {
 export const identityOf = (c: Context<ApiEnv>): IdentityPrincipal => {
   const principal = c.get("identity");
   if (!principal) throw new Error("this route is not for an identity");
+  return principal;
+};
+
+/**
+ * The sign-up whose own key called a route with `auth: "signupKey"`. The
+ * auth mode sets it before any handler runs, so a missing one is a route
+ * wired to the wrong mode.
+ */
+export const signupCallerOf = (c: Context<ApiEnv>): SignupCaller => {
+  const caller = c.get("signupKey");
+  if (!caller) throw new Error("this route is not for a sign-up's key");
+  return caller;
+};
+
+/**
+ * The device that called a route with `auth: "device"`, with its person.
+ * The auth mode lets no machine in, so one here is a route wired to the
+ * wrong mode.
+ */
+export const deviceOf = (
+  c: Context<ApiEnv>,
+): Extract<IdentityPrincipal, { kind: "device" }> => {
+  const principal = identityOf(c);
+  if (principal.kind !== "device") {
+    throw new Error("a device route was called by a machine");
+  }
   return principal;
 };

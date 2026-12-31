@@ -14,7 +14,7 @@ export const aMachine = (over: Partial<Machine> = {}): Machine => ({
   lastUsedAt: "2026-12-01T10:00:00.000Z",
   authKeyCount: 1,
   liveSessionCount: 2,
-  createdBy: { person: "Dana Levi", keyName: null },
+  createdBy: { person: "Dana Levi", keyName: null, left: false },
   canChange: true,
   ...over,
 });

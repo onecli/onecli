@@ -324,6 +324,7 @@ describe("api-server CORS wiring", () => {
   // strict (pinned) when private code is loaded but nothing was installed.
   // Whitespace-insensitive so reformatting cannot fail this on style alone.
   it("keeps the pinned arm on the configured dashboard origin", () => {
+    expect(source).toMatch(/const appUrl\s*=\s*browserAppOrigin\(\s*\)/);
     expect(source).toMatch(
       /buildCapability\("pinnedDashboardOrigin"\)\s*\?\s*\[appUrl\]/,
     );

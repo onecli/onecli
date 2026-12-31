@@ -11,11 +11,7 @@ import {
 import { useCreateAuthKey } from "@/hooks/use-machines";
 import type { Machine } from "@/lib/api/v2-machines";
 import { CreatedAuthKey } from "./created-auth-key";
-import {
-  AUTH_KEY_SHOWN_WORDS,
-  DEFAULT_AUTH_KEY_EXPIRY,
-  createAuthKeyProblem,
-} from "./machine-words";
+import { AUTH_KEY_SHOWN_WORDS, createAuthKeyProblem } from "./machine-words";
 import { NewAuthKeyForm, type NewAuthKeyDraft } from "./new-auth-key-form";
 
 export interface NewAuthKeyDialogProps {
@@ -26,10 +22,7 @@ export interface NewAuthKeyDialogProps {
   onCloseAutoFocus: (event: Event) => void;
 }
 
-const EMPTY_DRAFT: NewAuthKeyDraft = {
-  name: "",
-  expiry: DEFAULT_AUTH_KEY_EXPIRY,
-};
+const EMPTY_DRAFT: NewAuthKeyDraft = { name: "" };
 
 /**
  * "New auth key" for a machine: the fields, then the key, once. A
@@ -66,10 +59,7 @@ export const NewAuthKeyDialog = ({
     createKey
       .mutateAsync({
         machineId: machine.id,
-        authKey: {
-          name: draft.name.trim(),
-          expiresInDays: Number(draft.expiry),
-        },
+        authKey: { name: draft.name.trim() },
         reveal: setToken,
       })
       // The refusal is drawn from `createKey.error` by the form.

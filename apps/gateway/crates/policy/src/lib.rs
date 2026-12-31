@@ -11,7 +11,7 @@ pub use condition_match::{BufferedBody, ConditionBody};
 use tracing::warn;
 
 use cache::CacheStore;
-use inject::path_matches;
+use inject::{path_matches, path_matches_loosely};
 
 // ── Data types ──────────────────────────────────────────────────────────
 
@@ -39,6 +39,17 @@ pub struct PolicyRule {
     pub action: PolicyAction,
     #[serde(default)]
     pub conditions_raw: Option<serde_json::Value>,
+}
+
+impl PolicyRule {
+    /// Whether the rule holds a request back (blocks it, asks a person, or
+    /// counts it) rather than letting it through. What cannot be told for
+    /// sure about a request (an unseen part of its body, another spelling of
+    /// its path) then counts as a match, so a doubt never lets it past.
+    #[must_use]
+    pub fn restricts(&self) -> bool {
+        !matches!(self.action, PolicyAction::Allow)
+    }
 }
 
 /// The v2 rule that decided a request — recorded into telemetry so Activity
@@ -108,29 +119,50 @@ pub async fn check_rate_limit(
     window_secs: u64,
     cache: &dyn CacheStore,
 ) -> Option<PolicyDecision> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let window_id = now / window_secs.max(1);
-    let key = format!("rate:{org_id}:{workspace_id}:{rule_id}:{window_id}");
-
-    match cache.incr(&key, window_secs).await {
-        Some(count) if count > max_requests => {
-            let window_end = (window_id + 1) * window_secs;
-            Some(PolicyDecision::RateLimited {
-                rule_name: rule_name.to_string(),
-                limit: max_requests,
-                window: rate_window_name(window_secs),
-                retry_after_secs: window_end.saturating_sub(now),
-            })
-        }
+    match count_in_window(org_id, workspace_id, rule_id, window_secs, cache).await {
+        Some(counted) if counted.count > max_requests => Some(PolicyDecision::RateLimited {
+            rule_name: rule_name.to_string(),
+            limit: max_requests,
+            window: rate_window_name(window_secs),
+            retry_after_secs: counted.window_ends_in_secs,
+        }),
         Some(_) => None,
         None => {
             warn!(rule = %rule_name, "policy: rate limit cache unavailable, allowing through");
             None
         }
     }
+}
+
+/// A rule's counter after one more call, and how long its window still runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowCount {
+    pub count: u64,
+    pub window_ends_in_secs: u64,
+}
+
+/// Count one more call in a rule's current window. `None`: the store could
+/// not count it. What that means is the caller's to say: a person's rule
+/// lets the call through (`check_rate_limit`), and a cap on an account
+/// nobody answers for does not (`proxy::unclaimed`).
+pub async fn count_in_window(
+    org_id: &str,
+    workspace_id: &str,
+    rule_id: &str,
+    window_secs: u64,
+    cache: &dyn CacheStore,
+) -> Option<WindowCount> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let window_id = now / window_secs.max(1);
+    let key = format!("rate:{org_id}:{workspace_id}:{rule_id}:{window_id}");
+    let count = cache.incr(&key, window_secs).await?;
+    Some(WindowCount {
+        count,
+        window_ends_in_secs: ((window_id + 1) * window_secs).saturating_sub(now),
+    })
 }
 
 fn rate_window_name(window_secs: u64) -> &'static str {
@@ -152,17 +184,24 @@ fn rate_window_name(window_secs: u64) -> &'static str {
 /// `Truncated` body resolves an unfound value by the rule's polarity
 /// (`condition_match::matches`), so throwaway rules built for this matcher
 /// must carry the REAL rule's polarity in `action`, never a hardcoded one.
+/// The path follows it too: a rule that restricts matches every spelling a
+/// service may read as its path, a rule that allows only its own.
 pub fn matches_request(
     rule: &PolicyRule,
     method: &str,
     path: &str,
     body: ConditionBody<'_>,
 ) -> bool {
-    let direct = path_matches(path, &rule.path_pattern)
-        && rule
-            .method
-            .as_ref()
-            .is_none_or(|m| m.eq_ignore_ascii_case(method))
+    let path_matches = if rule.restricts() {
+        path_matches_loosely
+    } else {
+        path_matches
+    };
+    let direct = rule
+        .method
+        .as_ref()
+        .is_none_or(|m| m.eq_ignore_ascii_case(method))
+        && path_matches(path, &rule.path_pattern)
         && crate::condition_match::matches(rule, body);
     if direct {
         return true;

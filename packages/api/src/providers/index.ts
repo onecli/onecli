@@ -15,7 +15,7 @@ export {
   type SessionDenial,
   type SessionEnforcer,
   type SessionThrottle,
-  type AgentSessionRequestThrottle,
+  type SignupThrottle,
   type AuthKeyFailureLimit,
   type OAuthOrgHandlers,
   type OrgAppConfigProvider,
@@ -36,10 +36,7 @@ export { initSelfUrl, getSelfUrl } from "./self-url";
 export type { AccessCheck } from "./access-check";
 export { initSessionEnforcer, getSessionEnforcer } from "./session-enforcer";
 export { initSessionThrottle, getSessionThrottle } from "./session-throttle";
-export {
-  initAgentSessionRequestThrottle,
-  getAgentSessionRequestThrottle,
-} from "./agent-session-request-throttle";
+export { initSignupThrottle, getSignupThrottle } from "./signup-throttle";
 export {
   initAuthKeyFailureLimit,
   getAuthKeyFailureLimit,

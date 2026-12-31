@@ -1,131 +1,108 @@
 "use client";
 
-import { useMemo, useRef, useState } from "react";
-import { SlidersHorizontal } from "lucide-react";
-import { Badge } from "@onecli/ui/components/badge";
-import { Button } from "@onecli/ui/components/button";
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableRow,
-} from "@onecli/ui/components/table";
+import { useMemo } from "react";
+import { Table, TableBody } from "@onecli/ui/components/table";
 import { useApps } from "@/hooks/use-apps";
+import { useLlmKeyRests } from "@/hooks/use-llm-key-rests";
 import type { Service } from "@/lib/api/v2-services";
-import { servicePath } from "@/lib/navigation";
-import { ServiceName } from "@/lib/screens/services/service-name";
+import { useServicePanel } from "@/lib/screens/services/service-panel-place";
 import {
+  deleteServiceWarning,
+  serviceSections,
   sortedServices,
-  unusedFlag,
 } from "@/lib/screens/services/service-words";
-import { ManagePermissionsSheet } from "@/lib/screens/services/manage-permissions-sheet";
-import { WorksOnChip } from "@/lib/screens/services/works-on-chip";
+import { serviceKindTab, type ServiceKindFilter } from "./service-kind-words";
+import { ServicesSectionRow } from "./services-section-row";
 import { SERVICES_TABLE_CLASS, ServicesTableHead } from "./services-table-head";
+import { ServicesTableRow } from "./services-table-row";
 import { ServicesTableSkeleton } from "./services-table-skeleton";
 
 export interface ServicesTableProps {
-  orgId: string;
+  /** The vault the rows are of. */
+  vaultId: string;
   /** The page's rows. `undefined` while the first answer is on its way. */
   services: Service[] | undefined;
   /** The rows are the last answer's, and a new one is loading. */
   stale?: boolean;
-  /** The second column's word, as the open tab names it. */
-  column?: string;
-  /** The vault's name, for the permissions sheet. Null while not known. */
+  /** The tab that is open, or null for All. */
+  kind?: ServiceKindFilter;
+  /** The vault's name, for a delete's warning. Null while not known. */
   vaultName?: string | null;
+  /** How many agent sessions are live on the vault, for a delete's
+   *  warning. Null while not known. */
+  sessionCount?: number | null;
   /** The time the unused flag is measured from. Now, unless a test pins it. */
   now?: Date;
 }
 
 /**
  * A vault's services. Its columns are what `GET /v2/vaults/{id}/services`
- * returns, in kind order: apps, then LLM keys, then API keys, each by
- * name. On a narrow screen the hosts give way, and the name and
- * Manage stay. An app's row shows the app's mark and name, read from
- * the catalogue: the service carries only the app's id. The rows wait for
- * its first read, so an app never shows a key before its mark.
+ * returns, in kind order: LLM keys, then apps, then API keys. A page that
+ * holds LLM keys and others has a label over each part.
+ * Permissions says what agents may do with each, as Read and Write
+ * (`PermissionAccess`). In a narrow table the hosts and Manage give way,
+ * and the name, Read and Write, and the row's menu stay. A row's links are
+ * this page's address with the service's panel added, so the list under it
+ * keeps its kind and its page. An app's row shows the app's mark and name,
+ * read from the catalogue: the service carries only the app's id. The rows
+ * wait for its first read, so an app never shows a key before its mark.
+ * The LLM keys' rests are read only when the rows hold an LLM key.
  */
 export const ServicesTable = ({
-  orgId,
+  vaultId,
   services,
   stale = false,
-  column = "Works on",
+  kind = null,
   vaultName = null,
+  sessionCount = null,
   now = new Date(),
 }: ServicesTableProps) => {
+  const { hrefOf } = useServicePanel();
   const hasApp = services?.some((service) => service.kind === "app") ?? false;
   const apps = useApps({ enabled: hasApp });
-  const [managed, setManaged] = useState<Service | null>(null);
-  // The Manage button that opened the sheet: the keyboard goes back to it.
-  const opener = useRef<HTMLElement | null>(null);
-  const manage = (service: Service, from: HTMLElement) => {
-    opener.current = from;
-    setManaged(service);
-  };
-  const returnFocus = (event: Event) => {
-    if (!opener.current?.isConnected) return;
-    event.preventDefault();
-    opener.current.focus();
-  };
+  const hasLlmKey =
+    services?.some((service) => service.kind === "llm_key") ?? false;
+  const { rests } = useLlmKeyRests(vaultId, hasLlmKey);
   const sorted = useMemo(
-    () => (services ? sortedServices(services) : undefined),
+    () => (services ? serviceSections(sortedServices(services)) : undefined),
     [services],
   );
   // A failed catalogue read is not pending: the rows show, with a key.
-  const rows = hasApp && apps.isPending ? undefined : sorted;
+  const sections = hasApp && apps.isPending ? undefined : sorted;
 
-  if (rows === undefined)
+  if (sections === undefined)
     return (
       <div aria-busy="true">
-        <ServicesTableSkeleton column={column} />
+        <ServicesTableSkeleton kind={kind} />
         <span className="sr-only">Loading services</span>
       </div>
     );
 
+  const deleteWarning = deleteServiceWarning(vaultName, sessionCount);
   return (
     // No dimming while a new answer loads: faded text would drop under AA.
     <div className={SERVICES_TABLE_CLASS} aria-busy={stale}>
       <Table>
-        <ServicesTableHead column={column} />
-        <TableBody>
-          {rows.map((service) => (
-            <TableRow key={service.id}>
-              <TableCell className="max-w-0 whitespace-normal">
-                <ServiceName
-                  service={service}
-                  apps={apps.data}
-                  href={servicePath(orgId, service.vaultId, service.id)}
-                >
-                  {unusedFlag(service, now) ? (
-                    <Badge variant="outline">{unusedFlag(service, now)}</Badge>
-                  ) : null}
-                </ServiceName>
-              </TableCell>
-              <TableCell className="hidden max-w-0 md:table-cell">
-                <WorksOnChip hosts={service.hosts} />
-              </TableCell>
-              <TableCell className="text-right">
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="text-muted-foreground hover:text-foreground"
-                  aria-label={`Manage permissions of ${service.name}`}
-                  onClick={(event) => manage(service, event.currentTarget)}
-                >
-                  <SlidersHorizontal aria-hidden="true" />
-                  Manage
-                </Button>
-              </TableCell>
-            </TableRow>
-          ))}
-        </TableBody>
+        <ServicesTableHead column={serviceKindTab(kind).column} />
+        {sections.map(({ label, services: part }) => (
+          // Keyed by the part, labelled or not: its rows, and a dialog open
+          // on one, stay when the other part comes or goes.
+          <TableBody key={label} className="not-first-of-type:border-t">
+            {sections.length > 1 ? <ServicesSectionRow label={label} /> : null}
+            {part.map((service) => (
+              <ServicesTableRow
+                key={service.id}
+                service={service}
+                apps={apps.data}
+                hrefOf={hrefOf}
+                rest={rests.get(service.id)}
+                deleteWarning={deleteWarning}
+                now={now}
+              />
+            ))}
+          </TableBody>
+        ))}
       </Table>
-      <ManagePermissionsSheet
-        service={managed}
-        vaultName={vaultName}
-        onClose={() => setManaged(null)}
-        onCloseAutoFocus={returnFocus}
-      />
     </div>
   );
 };

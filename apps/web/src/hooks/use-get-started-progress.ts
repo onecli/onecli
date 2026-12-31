@@ -83,7 +83,7 @@ export const useGetStartedProgress = (
   const service = useCheck(
     queryKeys.v2.services.setup(vaultId),
     async () =>
-      (await listServices(vaultId, null, null, 2)).data.some(
+      (await listServices(vaultId, { limit: 2 })).data.some(
         (row) => !isSeededTestKey(row),
       ),
     enabled,

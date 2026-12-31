@@ -32,7 +32,7 @@ import {
 } from "../../validations/policy";
 import { ruleConditionSchema } from "../../validations/policy-rule";
 import { v2Route } from "./route";
-import { errorJson, idParams } from "./errors";
+import { APPROVAL_PLAN_NOTE, errorJson, idParams } from "./errors";
 
 /**
  * `/v2/org/rules`: the organization's rules, the ones that hold for every
@@ -168,7 +168,12 @@ const targetOut = (target: PolicyTargetDto) => {
 const ruleFields = {
   name: z.string().trim().min(1).max(255),
   enabled: z.boolean().optional(),
-  requireApproval: z.boolean().optional(),
+  requireApproval: z
+    .boolean()
+    .optional()
+    .openapi({
+      description: `true, with action allow: a person approves each matching request first. ${APPROVAL_PLAN_NOTE}`,
+    }),
   identities: z.array(identityInSchema).max(100).optional().openapi({
     description:
       "Who the rule is for: people, groups or vaults of the organization. Left out or empty: every vault.",

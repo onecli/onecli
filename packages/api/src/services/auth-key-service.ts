@@ -1,5 +1,6 @@
 import { db } from "@onecli/db";
 import type { Prisma } from "@onecli/db";
+import { liveAuthKeyWhere } from "../lib/auth-key-life";
 import { makeCredential } from "../lib/credentials";
 import { endSessionsOfAuthKeyInTx } from "./agent-session-end";
 import type { EndedSessions } from "./agent-session-end";
@@ -15,8 +16,9 @@ import type { PageSlice } from "./vault-service";
  * shares the table and is made and revoked by `device-service.ts` only.
  *
  * The token is in the answer of the create only: the row holds its hash.
- * A key always ends. Its end, and its revoke, never end or shorten an
- * agent session, unless the person who revokes it asks for that.
+ * An auth key made here has no end: it stops after 90 days unused
+ * (`lib/auth-key-life.ts`). Its stop, and its revoke, never end or shorten
+ * an agent session, unless the person who revokes it asks for that.
  */
 
 /** An auth key's name: 1 to this many characters. */
@@ -27,16 +29,6 @@ export interface MachineRef {
   id: string;
   organizationId: string;
 }
-
-/**
- * A key of either family that still checks out at `now`: not revoked, not
- * run out.
- */
-export const liveAuthKeyWhere = (now: Date) =>
-  ({
-    revokedAt: null,
-    expiresAt: { gt: now },
-  }) satisfies Prisma.IdentityAuthKeyWhereInput;
 
 /** What every read returns. Never the token or its hash. */
 const authKeySelect = {
@@ -60,12 +52,24 @@ const authKeyNotFound = () =>
 export interface CreateAuthKeyInput {
   machine: MachineRef;
   name: string;
-  /** An auth key always ends. */
-  expiresAt: Date;
+  /**
+   * When it ends. Null: never, and it stops after 90 days unused. Only a
+   * sign-up's key before its claim ends: with its unclaimed account.
+   */
+  expiresAt: Date | null;
   /** The person who made it, or approved the sign-in that did. */
   createdByUserId: string | null;
   /** The API key the call was made with, when one was. */
   createdByKeyId: string | null;
+}
+
+/** A key just made: its view, and its token with the token's id. */
+export interface MadeAuthKey {
+  key: AuthKeyView;
+  /** The key itself. Handed out once, never stored as it is. */
+  token: string;
+  /** The id inside the token. Safe to log. */
+  tokenId: string;
 }
 
 /**
@@ -78,7 +82,7 @@ export interface CreateAuthKeyInput {
 export const createAuthKeyInTx = async (
   tx: Prisma.TransactionClient,
   input: CreateAuthKeyInput,
-): Promise<{ key: AuthKeyView; token: string }> => {
+): Promise<MadeAuthKey> => {
   const { id: identityId, organizationId } = input.machine;
   const held = await tx.$queryRaw<
     { id: string }[]
@@ -101,11 +105,52 @@ export const createAuthKeyInTx = async (
       },
       select: authKeySelect,
     });
-    return { key, token: made.token };
+    return { key, token: made.token, tokenId: made.tokenId };
   } catch (err) {
     if (isNameTaken(err)) throw nameTakenError(AUTH_KEY_NAME_TAKEN);
     throw err;
   }
+};
+
+/** A person's claim of the auth key an agent's sign-up made. */
+export interface AuthKeyClaim {
+  /** The key, by its token's id, and the unclaimed organization it is in
+   *  until now. */
+  keyTokenId: string;
+  fromOrganizationId: string;
+  /** The person's new machine it moves onto. */
+  machine: MachineRef;
+  /** The person who claims. */
+  createdByUserId: string;
+}
+
+/**
+ * Moves a sign-up's auth key onto the machine its claim made: the token the
+ * agent holds is the same, and from this write it is a key of that machine,
+ * with no end. `null` when the key is not a live key of the unclaimed
+ * organization any more (the agent deleted its sign-up). The caller then
+ * throws, so the machine made for it is rolled back with its transaction.
+ */
+export const claimAuthKeyInTx = async (
+  tx: Prisma.TransactionClient,
+  claim: AuthKeyClaim,
+  now: Date,
+): Promise<AuthKeyView | null> => {
+  const [key] = await tx.identityAuthKey.updateManyAndReturn({
+    where: {
+      tokenId: claim.keyTokenId,
+      organizationId: claim.fromOrganizationId,
+      ...liveAuthKeyWhere(now),
+    },
+    data: {
+      organizationId: claim.machine.organizationId,
+      identityId: claim.machine.id,
+      expiresAt: null,
+      createdByUserId: claim.createdByUserId,
+    },
+    select: authKeySelect,
+  });
+  return key ?? null;
 };
 
 /**

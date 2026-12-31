@@ -7,14 +7,12 @@ import {
   DEFAULT_KEY_PERMISSIONS,
   KEY_EXPIRY_OPTIONS,
   KEY_PERMISSION_WORDS,
-  confirmProblem,
   createKeyProblem,
   dayOrWords,
   expiresInDays,
   isExpired,
   isKeyExpiryChoice,
   madeByWords,
-  needsConfirmation,
   revokeKeyProblem,
 } from "./key-words";
 
@@ -132,20 +130,6 @@ describe("a key's row", () => {
 });
 
 describe("a refused create", () => {
-  it("is a next step only for a 403 that asks to confirm", () => {
-    expect(needsConfirmation(refusal(403, "reauthentication_required"))).toBe(
-      true,
-    );
-    expect(needsConfirmation(refusal(403, "session_required"))).toBe(false);
-    expect(needsConfirmation(refusal(403))).toBe(false);
-    expect(needsConfirmation(refusal(401, "reauthentication_required"))).toBe(
-      false,
-    );
-    expect(needsConfirmation(new Error("reauthentication_required"))).toBe(
-      false,
-    );
-  });
-
   it("puts a taken name and a bad name under the Name field", () => {
     expect(createKeyProblem(refusal(409))).toEqual({
       message: "You already have a key with this name.",
@@ -194,32 +178,5 @@ describe("a refused revoke", () => {
       aboutName: false,
       requestId: "req-7",
     });
-  });
-});
-
-describe("a refused confirmation", () => {
-  it("lets the person try another password", () => {
-    expect(confirmProblem(refusal(403, "wrong_password"))).toEqual({
-      kind: "retry",
-      message: "That password is not right.",
-    });
-  });
-
-  it("asks for a wait after too many tries", () => {
-    expect(confirmProblem(refusal(429))).toEqual({
-      kind: "retry",
-      message: "Too many wrong passwords. Wait a few minutes, then try again.",
-    });
-  });
-
-  it("knows a sign-in with no password to check", () => {
-    expect(confirmProblem(refusal(403, "reauthentication_required"))).toEqual({
-      kind: "sign-in-again",
-    });
-  });
-
-  it("is a plain retry for anything else", () => {
-    expect(confirmProblem(refusal(500))).toMatchObject({ kind: "retry" });
-    expect(confirmProblem(new TypeError("x"))).toMatchObject({ kind: "retry" });
   });
 });

@@ -10,10 +10,9 @@ import {
 } from "@/lib/screens/activity/log-href";
 import { dayLabel } from "@/lib/screens/usage/day-series";
 
-/** The vault and session the page counts, carried to the log it opens. */
+/** The vault the page counts, carried to the log it opens. */
 export interface UsageScope {
   vault: string | null;
-  session: string | null;
 }
 
 export interface UsageTilesProps {
@@ -89,7 +88,7 @@ export const usageTiles = (usage: Usage): Tile[] => {
           },
     {
       key: "allowed",
-      value: usage.total === 0 ? "–" : `${percentOf(allowed, usage.total)}%`,
+      value: usage.total === 0 ? "-" : `${percentOf(allowed, usage.total)}%`,
       caption: `Allowed · ${blocked.toLocaleString()} blocked`,
       log: { ...span, result: "allowed" },
     },

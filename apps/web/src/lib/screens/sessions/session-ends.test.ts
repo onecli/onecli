@@ -16,37 +16,40 @@ import {
 const NOW = new Date(2026, 11, 7, 12, 0, 0).getTime();
 
 describe("the Ends choices of a new agent session", () => {
-  it("offers the plan's eight, in order, with 7 days as the default", () => {
+  it("offers six, in order, with 7 days as the default", () => {
     expect(SESSION_END_OPTIONS.map((option) => option.label)).toEqual([
       "In 1 hour",
-      "In 8 hours",
       "In 1 day",
       "In 7 days",
       "In 30 days",
-      "In 90 days",
       "On a date",
       "When I end it",
     ]);
     expect(DEFAULT_SESSION_END).toBe("7d");
     expect(isSessionEndChoice("7d")).toBe(true);
     expect(isSessionEndChoice("forever")).toBe(false);
+    // The lengths that were dropped are no choice any more.
+    expect(isSessionEndChoice("8h")).toBe(false);
+    expect(isSessionEndChoice("90d")).toBe(false);
   });
 
   it.each([
     ["1h", 3_600],
-    ["8h", 28_800],
     ["1d", 86_400],
     ["7d", 604_800],
     ["30d", 2_592_000],
-    ["90d", 7_776_000],
   ] as const)("%s sends expiresIn alone: %i seconds", (choice, seconds) => {
     expect(sessionEndBody(choice, "", NOW)).toEqual({ expiresIn: seconds });
   });
 
-  it("the longest choice is the API's own limit", () => {
-    expect(sessionEndBody("90d", "", NOW)).toEqual({
-      expiresIn: SESSION_MAX_SECONDS,
-    });
+  it("a date still reaches the API's own limit, 90 days on", () => {
+    const { max } = sessionEndDayBounds(NOW);
+    expect(sessionEndDayProblem(max, NOW)).toBeNull();
+    const body = sessionEndBody("date", max, NOW);
+    expect(body).not.toBeNull();
+    const at = body && "expiresAt" in body ? Date.parse(body.expiresAt) : 0;
+    expect((at - NOW) / 1000).toBeLessThanOrEqual(SESSION_MAX_SECONDS);
+    expect((at - NOW) / 1000).toBeGreaterThan(SESSION_MAX_SECONDS - 86_400);
   });
 
   it("no end sends noExpiry alone, whatever the day field holds", () => {

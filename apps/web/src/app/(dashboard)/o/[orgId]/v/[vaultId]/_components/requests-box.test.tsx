@@ -8,7 +8,6 @@ import type { Usage, UsageDays, UsageFilters } from "@/lib/api/v2-usage";
 const usageApi = vi.hoisted(() => ({
   summary: vi.fn<(days: UsageDays, f: UsageFilters) => Promise<Usage>>(),
   vaultNames: vi.fn(),
-  sessionNames: vi.fn(),
 }));
 vi.mock("@/lib/api/v2-usage", () => usageApi);
 const push = vi.hoisted(() => vi.fn());
@@ -125,10 +124,10 @@ describe("a vault Overview's requests chart", () => {
         .getAllByRole("listitem")
         .map((item) => item.textContent),
     ).toEqual(["Allowed1,455", "Asked first60", "Blocked45"]);
-    // The span opens Usage on this vault.
+    // The span opens Usage on this vault, over the same days.
     expect(screen.getByRole("link", { name: "Last 14 days" })).toHaveAttribute(
       "href",
-      "/o/o1/usage?vault=v1",
+      "/o/o1/usage?vault=v1&days=14",
     );
     // A total opens the vault's log over exactly the 14 UTC days, at that
     // result.

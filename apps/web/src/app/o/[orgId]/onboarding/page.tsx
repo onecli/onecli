@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import { OnboardingFlow } from "@/lib/screens/onboarding/onboarding-flow";
 
-export const metadata: Metadata = { title: "Connect your manager agent" };
+export const metadata: Metadata = { title: "Set up the CLI" };
 
 interface Props {
   params: Promise<{ orgId: string }>;

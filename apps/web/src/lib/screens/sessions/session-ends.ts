@@ -12,16 +12,12 @@ const DAY_S = 24 * HOUR_S;
 export const SESSION_MIN_SECONDS = 5 * MINUTE_S;
 export const SESSION_MAX_SECONDS = 90 * DAY_S;
 
-/** A length of time, a day the person names, or no end at all. */
-export type SessionEndChoice =
-  | "1h"
-  | "8h"
-  | "1d"
-  | "7d"
-  | "30d"
-  | "90d"
-  | "date"
-  | "never";
+/**
+ * A length of time, a day the person names, or no end at all. Four lengths
+ * and no more: a day covers a working day, and a date reaches the API's
+ * 90 days for anyone who needs that long.
+ */
+export type SessionEndChoice = "1h" | "1d" | "7d" | "30d" | "date" | "never";
 
 export interface SessionEndOption {
   value: SessionEndChoice;
@@ -30,11 +26,9 @@ export interface SessionEndOption {
 
 export const SESSION_END_OPTIONS: readonly SessionEndOption[] = [
   { value: "1h", label: "In 1 hour" },
-  { value: "8h", label: "In 8 hours" },
   { value: "1d", label: "In 1 day" },
   { value: "7d", label: "In 7 days" },
   { value: "30d", label: "In 30 days" },
-  { value: "90d", label: "In 90 days" },
   { value: "date", label: "On a date" },
   { value: "never", label: "When I end it" },
 ];
@@ -46,11 +40,9 @@ export const isSessionEndChoice = (value: string): value is SessionEndChoice =>
 
 const SECONDS: Record<Exclude<SessionEndChoice, "date" | "never">, number> = {
   "1h": HOUR_S,
-  "8h": 8 * HOUR_S,
   "1d": DAY_S,
   "7d": 7 * DAY_S,
   "30d": 30 * DAY_S,
-  "90d": 90 * DAY_S,
 };
 
 /** The end as the API takes it: exactly one of the three. */

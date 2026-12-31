@@ -1,8 +1,12 @@
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { getApp } from "@onecli/api/apps/registry";
-import { describeScopes } from "@onecli/api/apps/missing-permissions";
+import {
+  describeScopes,
+  setAtProvider,
+} from "@onecli/api/apps/missing-permissions";
 import { checkAppConfigExists } from "@/lib/server/app-config";
+import { appConnectPreview } from "@/lib/link-previews";
 import { ConnectFlow } from "../_components/connect-flow";
 import { ConnectLayout } from "../_components/connect-layout";
 import { ConnectUpdated } from "../_components/connect-updated";
@@ -12,10 +16,18 @@ interface Props {
   searchParams: Promise<{
     status?: string;
     message?: string;
+    /** `cancelled`: the person cancelled, or was refused, on the app's own
+     *  consent screen. The failed screen then says nothing went wrong. */
+    reason?: string;
+    /** The account the connect is of, when it exists: the one to sign in
+     *  again, and on a success the one that did. */
     connectionId?: string;
     /** The freshly-created connection (the callback's success redirect) —
-     * distinct from `connectionId`, which means "re-authenticate". */
+     * distinct from `connectionId`, which was there before. */
     connected?: string;
+    /** `api_key`: the connection was made with a pasted key, so an app
+     *  that also signs in opens on its key form. */
+    method?: string;
     /** The vault the connect is for. */
     vaultId?: string;
     orgId?: string;
@@ -28,6 +40,22 @@ interface Props {
      * Resolved to the app's own permission names, so only scopes the app
      * requests and describes are ever shown. */
     missing?: string;
+    /** Scopes the connection lacks that are not reported missing, for an
+     *  app whose sign-in asks for nothing: never shown as allowed. */
+    unheld?: string;
+    /** `1`: with what was granted, no agent can use the connection at all. */
+    nothing?: string;
+    /** `now`: a link the person opened to connect just this app. */
+    start?: string;
+    /** The agent session whose link opened the connect, before the app's
+     *  sign-in and, with the account's id, after it. Only a question to the
+     *  API. */
+    session?: string;
+    /** `1`: the connect is for one more account of the app. */
+    another?: string;
+    /** `1`, on a success: the person was adding an account and chose one
+     *  the vault has (`connectionId`). Nothing was added. */
+    same?: string;
   }>;
 }
 
@@ -35,7 +63,7 @@ export const generateMetadata = async ({
   params,
 }: Pick<Props, "params">): Promise<Metadata> => {
   const app = getApp((await params).provider);
-  return { title: app ? `Connect ${app.name}` : "Connect an app" };
+  return appConnectPreview(app?.name ?? null);
 };
 
 export default async function ConnectPage({ params, searchParams }: Props) {
@@ -43,12 +71,20 @@ export default async function ConnectPage({ params, searchParams }: Props) {
   const {
     status,
     message,
+    reason,
     connectionId,
     connected,
+    method,
     vaultId,
     orgId,
     settingsOrg,
     missing,
+    unheld,
+    nothing,
+    start,
+    session,
+    another,
+    same,
   } = await searchParams;
 
   const app = getApp(provider);
@@ -71,6 +107,18 @@ export default async function ConnectPage({ params, searchParams }: Props) {
   const missingPermissions = describeScopes(provider, (scope) =>
     missingScopes.has(scope),
   );
+  // What was allowed is the rest of what the app asks for, less what the
+  // connection lacks without it being reported (a permission no tool waits
+  // on). Only read beside something missing: a full sign-in has nothing to
+  // compare.
+  const unheldScopes = new Set((unheld ?? "").split(" "));
+  const allowedPermissions =
+    missingPermissions.length > 0
+      ? describeScopes(
+          provider,
+          (scope) => !missingScopes.has(scope) && !unheldScopes.has(scope),
+        )
+      : [];
 
   // Check if platform defaults are available (server-only env var check)
   let hasEnvDefaults = false;
@@ -126,12 +174,23 @@ export default async function ConnectPage({ params, searchParams }: Props) {
       hasDefaults={hasEnvDefaults || hasAppConfig}
       status={status === "success" || status === "error" ? status : undefined}
       errorMessage={message}
+      errorReason={reason === "cancelled" ? "cancelled" : undefined}
       connectionId={connectionId}
       connectedId={connected}
+      startWithApiKey={method === "api_key"}
       vaultId={vaultId}
       orgId={orgId}
       settingsOrgId={settingsOrg ?? orgId}
       missingPermissions={missingPermissions}
+      allowedPermissions={allowedPermissions}
+      gaveNothing={nothing === "1"}
+      // A sign-in that asks for nothing gives the same again: what is
+      // missing is added on the app at its provider, not here.
+      retryAdds={!setAtProvider(provider)}
+      startNow={start === "now"}
+      sessionId={session}
+      another={another === "1"}
+      sameAccount={same === "1"}
     />
   );
 }

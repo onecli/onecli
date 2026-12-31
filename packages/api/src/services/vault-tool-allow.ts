@@ -1,5 +1,5 @@
 import type { Prisma } from "@onecli/db";
-import { getRuleActionGate } from "../providers";
+import { permissionWriteOf } from "../lib/permission-levels";
 import { getServiceLinkHooks } from "../providers/hooks/service-link-hooks";
 import { inTx } from "./audit-service";
 import { ServiceError } from "./errors";
@@ -7,18 +7,17 @@ import {
   assertPermissionWrite,
   deleteServicePermissionsInTx,
   loadVaultPermissionRules,
+  readingOf,
   servicePermissionsFrom,
   toolsWithOwnRow,
   writeServicePermissionsInTx,
 } from "./permission-service";
 import type {
-  PermissionLevel,
-  PermissionRuleRow,
   PermissionService,
   PermissionWrite,
   ServicePermissions,
 } from "./permission-service";
-import { gatedActions, lockScope, publishDraftInTx } from "./policy-service";
+import { lockScope, publishDraftInTx } from "./policy-service";
 import type { PolicyScopeBase } from "./policy-service";
 import type { VaultScope } from "./tenant-scope";
 
@@ -90,46 +89,27 @@ const requireVaultAppService = async (
 };
 
 /**
- * The stored form of what a service's permissions read as: the base, and a
- * row for each tool whose level differs from it.
+ * The write that stores what a service's permissions read as.
+ *
+ * A service that takes one level (`otherSplit` false) is written with one,
+ * whatever rows from before vaults hold: the service's own, which is the
+ * stricter of the two. So the write is never refused for holding two, and
+ * never looser than what was stored.
  */
-const writeOf = (permissions: ServicePermissions): PermissionWrite => ({
-  service: permissions.service,
-  tools: permissions.tools.flatMap((t) =>
-    t.level !== null && t.level !== permissions.service
-      ? [{ tool: t.tool, level: t.level }]
-      : [],
-  ),
-});
-
-/**
- * What a write would read back as, through the reader the gateway mirrors.
- * The check for "nothing to change" compares these, never the raw rows.
- */
-const readingOf = (
-  service: PermissionService,
-  write: PermissionWrite,
-): ServicePermissions => {
-  const row = (level: PermissionLevel, tools: string[]): PermissionRuleRow => ({
-    action: level === "never" ? "block" : "allow",
-    requireApproval: level === "ask",
-    targets: [
-      {
-        kind: "connection",
-        secretId: null,
-        appConnectionId: service.id,
-        appTools: tools,
-      },
-    ],
+export const writeOf = (permissions: ServicePermissions): PermissionWrite => {
+  const { service, otherSplit, tools } = permissions;
+  return permissionWriteOf({
+    service,
+    otherReads: otherSplit ? permissions.otherReads : service,
+    otherWrites: otherSplit ? permissions.otherWrites : service,
+    tools,
   });
-  return servicePermissionsFrom(service, [
-    ...write.tools.map((t) => row(t.level, [t.tool])),
-    ...(write.service === null ? [] : [row(write.service, [])]),
-  ]);
 };
 
 const sameReading = (a: ServicePermissions, b: ServicePermissions): boolean =>
   a.service === b.service &&
+  a.otherReads === b.otherReads &&
+  a.otherWrites === b.otherWrites &&
   a.tools.length === b.tools.length &&
   a.tools.every(
     (t, i) => t.tool === b.tools[i]?.tool && t.level === b.tools[i]?.level,
@@ -189,7 +169,9 @@ export const allowToolsOnVault = (
           )
         : [];
     const write: PermissionWrite = {
-      service: current.service,
+      // The levels for other reads and other writes stay as they are: the
+      // click moves tools only.
+      ...current,
       tools: [
         ...current.tools.filter((t) => !flip.has(t.tool)),
         ...stillAsk,
@@ -202,12 +184,8 @@ export const allowToolsOnVault = (
     if (sameReading(permissions, readingOf(service, write))) {
       return { changed: false };
     }
-    if (write.service === "ask" || write.tools.some((t) => t.level === "ask")) {
-      await getRuleActionGate().assertAllowed(
-        base(scope),
-        gatedActions({ requireApproval: true }),
-      );
-    }
+    // No plan gate: this only takes approvals away, so there is no new one
+    // to ask about (`assertLevelsAllowed`).
     await deleteServicePermissionsInTx(tx, scope.workspaceId, service);
     await writeServicePermissionsInTx(
       tx,

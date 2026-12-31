@@ -260,3 +260,7 @@ export const removeProblem = (error: unknown): OrgAppProblem => {
     return known("You do not have permission to change this app.");
   return { message: failed, requestId: error.requestId };
 };
+
+/** The App config tab's line, shared by the tab and its skeleton. */
+export const ORG_APPS_LINE =
+  "When people sign in to an app, OneCLI uses an OAuth app. Use your own for any of these.";

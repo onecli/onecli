@@ -12,7 +12,11 @@ import {
   toolClassesOf,
   writeServicePermissionsInTx,
 } from "./permission-service";
-import type { PermissionRuleRow } from "./permission-service";
+import type {
+  PermissionLevel,
+  PermissionRuleRow,
+  ServicePermissions,
+} from "./permission-service";
 
 const SECRET = { table: "secret", id: "s1" } as const;
 const GITHUB = { table: "connection", id: "c1", provider: "github" } as const;
@@ -60,7 +64,13 @@ describe("servicePermissionsFrom", () => {
   it("reads null for a service with no rule (before the move), never a default", () => {
     expect(servicePermissionsFrom(SECRET, [])).toEqual({
       service: null,
+      otherReads: null,
+      otherWrites: null,
+      otherSplit: false,
       tools: [],
+      notGranted: [],
+      ungranted: [],
+      grantSetAtApp: false,
     });
     const app = servicePermissionsFrom(GITHUB, []);
     expect(app.service).toBeNull();
@@ -76,7 +86,13 @@ describe("servicePermissionsFrom", () => {
     ];
     expect(servicePermissionsFrom(SECRET, rules)).toEqual({
       service: "ask",
+      otherReads: "ask",
+      otherWrites: "ask",
+      otherSplit: false,
       tools: [],
+      notGranted: [],
+      ungranted: [],
+      grantSetAtApp: false,
     });
   });
 
@@ -105,9 +121,85 @@ describe("servicePermissionsFrom", () => {
       description: "Get repository details, files, and metadata",
       class: "read",
       level: "ask",
+      granted: true,
+      usable: true,
+      meets: "ask",
+      fallsTo: "otherReads",
     });
     expect(byTool.get("create_pull")?.level).toBe("allow");
     expect(byTool.get("create_pull")?.class).toBe("write");
+  });
+
+  // monday's queries are one `POST /v2` to the gateway: a row on any of them
+  // decides them all, the strictest first, and before the service's own row.
+  it("says the level a call meets when tools share a request", () => {
+    const own = { kind: "connection", appConnectionId: "c1" };
+    const meets = (rules: PermissionRuleRow[]) => {
+      const { tools } = servicePermissionsFrom(
+        { ...GITHUB, provider: "monday" },
+        rules,
+      );
+      const of = (id: string) => tools.find(({ tool }) => tool === id);
+      return [of("query_boards"), of("mutate_boards")].map((tool) => [
+        tool?.level,
+        tool?.meets,
+      ]);
+    };
+    const users = { ...own, appTools: ["query_users"] };
+    const docs = { ...own, appTools: ["query_docs"] };
+    // A mutation is another request: it keeps the service's level.
+    expect(
+      meets([rule("block", false, users), rule("allow", false, own)]),
+    ).toEqual([
+      ["allow", "never"],
+      ["allow", "allow"],
+    ]);
+    expect(
+      meets([
+        rule("allow", true, docs),
+        rule("allow", false, users),
+        rule("block", false, own),
+      ]),
+    ).toEqual([
+      ["never", "ask"],
+      ["never", "never"],
+    ]);
+    expect(meets([rule("allow", false, own)])).toEqual([
+      ["allow", "allow"],
+      ["allow", "allow"],
+    ]);
+  });
+
+  // What a tool does is not how it is sent: a search or a clone reads, and is
+  // a POST, so "other reads" (GET, HEAD) is not what decides it.
+  it("says which level a tool with none of its own falls to, by its method", () => {
+    const perms = (provider: string) =>
+      servicePermissionsFrom({ ...GITHUB, provider }, [
+        rule("block", false, {
+          kind: "connection",
+          appConnectionId: "c1",
+          method: "GET,HEAD",
+        }),
+        rule("allow", false, { kind: "connection", appConnectionId: "c1" }),
+      ]).tools;
+    const of = (provider: string, tool: string) =>
+      perms(provider).find((t) => t.tool === tool);
+    expect(of("github", "get_repo")).toMatchObject({
+      class: "read",
+      fallsTo: "otherReads",
+      level: "never",
+    });
+    expect(of("onyx", "search")).toMatchObject({
+      class: "read",
+      fallsTo: "otherWrites",
+      level: "allow",
+    });
+    // Sent both ways: the stricter of the two.
+    expect(of("posthog", "run_query")).toMatchObject({
+      class: "read",
+      fallsTo: "service",
+      level: "never",
+    });
   });
 
   it("a never base: its own tool rows win, every other tool is never", () => {
@@ -135,6 +227,124 @@ describe("servicePermissionsFrom", () => {
     ];
     const perms = servicePermissionsFrom(GITHUB, rules);
     expect(perms.tools.every((t) => t.level === "never")).toBe(true);
+  });
+
+  describe("a connection that was not given every permission", () => {
+    const G = "https://www.googleapis.com/auth/";
+    const allowAll = [
+      rule("allow", false, { kind: "connection", appConnectionId: "c9" }),
+    ];
+    const gmail = (scopes?: string[]) =>
+      servicePermissionsFrom(
+        { table: "connection", id: "c9", provider: "gmail", scopes },
+        allowAll,
+      );
+
+    it("marks the tools it cannot use, and keeps their level", () => {
+      const perms = gmail(["openid", `${G}gmail.send`]);
+      const usable = perms.tools.filter((t) => t.granted).map((t) => t.tool);
+      expect(usable).toEqual(["send_email"]);
+      // The level is what the vault's rules say, whatever was given: it is
+      // there again when the permission is.
+      expect(perms.tools.every((t) => t.level === "allow")).toBe(true);
+    });
+
+    it("says when the sign-in has nothing to tick, so the permissions are added at the app", () => {
+      const of = (provider: string) =>
+        servicePermissionsFrom(
+          { table: "connection", id: "c9", provider, scopes: [] },
+          allowAll,
+        ).grantSetAtApp;
+      for (const provider of ["zoom", "monday", "attio", "github-app"])
+        expect(of(provider), provider).toBe(true);
+      // Their sign-in asks, or offers, each permission.
+      for (const provider of ["gmail", "github", "hubspot", "aws"])
+        expect(of(provider), provider).toBe(false);
+    });
+
+    it("names the permissions that were not given, in the app's words", () => {
+      expect(
+        gmail(["openid", `${G}gmail.send`]).notGranted.map(
+          ({ scope, name, description }) => ({ scope, name, description }),
+        ),
+      ).toEqual([
+        {
+          scope: `${G}gmail.readonly`,
+          name: "Read emails",
+          description: "View your email messages and settings",
+        },
+        {
+          scope: `${G}gmail.modify`,
+          name: "Manage emails",
+          description: "Read, draft, and organize email and labels",
+        },
+      ]);
+    });
+
+    it("says which tools each missing permission would add", () => {
+      const [manage, send] = gmail(["openid", `${G}gmail.readonly`]).notGranted;
+      expect(send).toMatchObject({
+        name: "Send emails",
+        tools: ["send_email"],
+      });
+      expect(manage?.name).toBe("Manage emails");
+      // Sending works with either, so it is under both.
+      expect(manage?.tools).toContain("send_email");
+      expect(manage?.tools).toContain("create_draft");
+      expect(manage?.tools).toContain("trash_message");
+      // Reading was given: no tool that reads waits on anything.
+      expect(manage?.tools).not.toContain("get_message");
+    });
+
+    it("says which side a connection was given nothing for", () => {
+      const ungranted = (scopes: string[]) =>
+        summarize(gmail(scopes), "gmail").ungranted;
+      expect(ungranted(["openid"])).toEqual(["read", "write"]);
+      expect(ungranted([`${G}gmail.readonly`])).toEqual(["write"]);
+      expect(ungranted([`${G}gmail.send`])).toEqual(["read"]);
+      expect(ungranted([`${G}gmail.modify`])).toEqual([]);
+      // A grant that is not known hides nothing.
+      expect(ungranted([])).toEqual([]);
+    });
+
+    it("says from the summary alone that something is missing", () => {
+      const missing = (scopes: string[]) =>
+        summarize(gmail(scopes), "gmail").missingPermissions;
+      expect(missing(["openid"])).toBe(true);
+      expect(missing([`${G}gmail.send`])).toBe(true);
+      expect(
+        missing([`${G}gmail.readonly`, `${G}gmail.modify`, `${G}gmail.send`]),
+      ).toBe(false);
+      expect(missing([])).toBe(false);
+    });
+
+    it("counts only the tools it can use", () => {
+      const summary = summarize(gmail(["openid", `${G}gmail.send`]), "gmail");
+      expect(summary.allow).toBe(1);
+      expect(summary.read).toEqual({ allow: 0, ask: 0, never: 0 });
+      expect(summary.write).toEqual({ allow: 1, ask: 0, never: 0 });
+    });
+
+    it("holds every tool once every permission is given", () => {
+      const perms = gmail([
+        "openid",
+        `${G}gmail.readonly`,
+        `${G}gmail.modify`,
+        `${G}gmail.send`,
+      ]);
+      expect(perms.tools.every((t) => t.granted)).toBe(true);
+      expect(perms.notGranted).toEqual([]);
+    });
+
+    it("read without the grant (a write, a check): every tool, nothing named", () => {
+      const perms = gmail();
+      expect(perms.tools.every((t) => t.granted)).toBe(true);
+      expect(perms.notGranted).toEqual([]);
+    });
+
+    it("a key has nothing to be given", () => {
+      expect(servicePermissionsFrom(SECRET, []).notGranted).toEqual([]);
+    });
   });
 
   it("leaves out a tool the catalog no longer lists", () => {
@@ -250,7 +460,10 @@ describe("summarize", () => {
   it("counts the tools per level and keeps the service's switch", () => {
     expect(
       summarize({
-        service: "allow",
+        service: "ask",
+        otherReads: "ask",
+        otherWrites: "allow",
+        otherSplit: true,
         tools: [
           {
             tool: "a",
@@ -258,6 +471,10 @@ describe("summarize", () => {
             description: "",
             class: "read",
             level: "allow",
+            granted: true,
+            usable: true,
+            meets: "allow",
+            fallsTo: "otherReads",
           },
           {
             tool: "b",
@@ -265,6 +482,10 @@ describe("summarize", () => {
             description: "",
             class: "write",
             level: "ask",
+            granted: true,
+            usable: true,
+            meets: "ask",
+            fallsTo: "otherWrites",
           },
           {
             tool: "c",
@@ -272,6 +493,10 @@ describe("summarize", () => {
             description: "",
             class: "write",
             level: "ask",
+            granted: true,
+            usable: true,
+            meets: "ask",
+            fallsTo: "otherWrites",
           },
           {
             tool: "d",
@@ -279,11 +504,75 @@ describe("summarize", () => {
             description: "",
             class: "write",
             level: "never",
+            granted: true,
+            usable: true,
+            meets: "never",
+            fallsTo: "otherWrites",
           },
-          { tool: "e", name: "e", description: "", class: "read", level: null },
+          {
+            tool: "e",
+            name: "e",
+            description: "",
+            class: "read",
+            level: null,
+            granted: true,
+            usable: true,
+            meets: null,
+            fallsTo: "otherReads",
+          },
         ],
+        notGranted: [],
+        ungranted: [],
+        grantSetAtApp: false,
       }),
-    ).toEqual({ service: "allow", allow: 1, ask: 2, never: 1 });
+    ).toEqual({
+      service: "ask",
+      otherReads: "ask",
+      otherWrites: "allow",
+      exhaustive: false,
+      allow: 1,
+      ask: 2,
+      never: 1,
+      read: { allow: 1, ask: 0, never: 0 },
+      write: { allow: 0, ask: 2, never: 1 },
+      ungranted: [],
+      missingPermissions: false,
+    });
+  });
+
+  /** What was read of a service with one level and no tool listed. */
+  const plain = (level: PermissionLevel): ServicePermissions => ({
+    service: level,
+    otherReads: level,
+    otherWrites: level,
+    otherSplit: false,
+    tools: [],
+    notGranted: [],
+    ungranted: [],
+    grantSetAtApp: false,
+  });
+
+  it("says when an app's tools are every request it can make", () => {
+    const of = (provider: string) =>
+      summarize(plain("allow"), provider).exhaustive;
+    expect(of("postgres")).toBe(true);
+    expect(of("github")).toBe(false);
+  });
+
+  it("counts nothing by class for a key, which has no tools", () => {
+    expect(summarize(plain("ask"))).toEqual({
+      service: "ask",
+      otherReads: "ask",
+      otherWrites: "ask",
+      exhaustive: false,
+      allow: 0,
+      ask: 0,
+      never: 0,
+      read: { allow: 0, ask: 0, never: 0 },
+      write: { allow: 0, ask: 0, never: 0 },
+      ungranted: [],
+      missingPermissions: false,
+    });
   });
 });
 
@@ -330,12 +619,13 @@ describe("writeServicePermissionsInTx", () => {
       ["target", 3],
     ]);
     const [rules, identities, targets] = calls.map((c) => c.data);
-    // Tool rows first, then the service's own switch, after the tail.
+    // Tool rows first, the stricter level before the looser, then the
+    // service's own switch, after the tail.
     expect(
       rules?.map((r) => [r.priority, r.action, r.requireApproval]),
     ).toEqual([
-      [8, "allow", false],
-      [9, "block", false],
+      [8, "block", false],
+      [9, "allow", false],
       [10, "allow", true],
     ]);
     const ids = rules?.map((r) => r.id);
@@ -343,10 +633,16 @@ describe("writeServicePermissionsInTx", () => {
     expect(identities?.map((i) => [i.ruleId, i.profileId])).toEqual(
       ids?.map((id) => [id, "p1"]),
     );
-    expect(targets?.map((t) => [t.ruleId, t.appTools])).toEqual([
-      [ids?.[0], ["a"]],
-      [ids?.[1], ["b"]],
-      [ids?.[2], []],
+    // No method on any row: other reads and other writes are one level.
+    expect(targets?.map((t) => [t.ruleId, t.appTools, t.method])).toEqual([
+      [ids?.[0], ["b"], null],
+      [ids?.[1], ["a"], null],
+      [ids?.[2], [], null],
+    ]);
+    expect(rules?.map((r) => r.name)).toEqual([
+      "Permission b",
+      "Permission a",
+      "Permission",
     ]);
   });
 

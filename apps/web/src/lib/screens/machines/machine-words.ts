@@ -1,11 +1,6 @@
 import { V2ApiError } from "@/lib/api/v2-client";
-import type { Machine } from "@/lib/api/v2-machines";
-import {
-  KEY_EXPIRY_OPTIONS,
-  type KeyExpiryChoice,
-  type KeyExpiryOption,
-  type KeyProblem,
-} from "@/lib/screens/keys/key-words";
+import type { AuthKey, Machine } from "@/lib/api/v2-machines";
+import { isExpired, type KeyProblem } from "@/lib/screens/keys/key-words";
 import type { SessionListWords } from "@/lib/screens/sessions/session-list";
 import { apiHostOf } from "@/lib/screens/sessions/session-token-words";
 
@@ -31,34 +26,23 @@ export const MACHINE_SECTION_WORDS = {
 /** The name of the auth key made with a new machine. */
 export const FIRST_AUTH_KEY_NAME = "First key";
 
-/** The choices of an auth key's "Expires". An auth key always ends. */
-export type AuthKeyExpiryChoice = Exclude<KeyExpiryChoice, "none">;
+/** An auth key made now has no end date: it stops by itself when unused
+ *  this long. Said where a key is made. */
+export const IDLE_END_WORDS = "Stops after 90 days unused";
 
-export interface AuthKeyExpiryOption extends KeyExpiryOption {
-  value: AuthKeyExpiryChoice;
-}
+/** The same under an "Ends" heading, for a key with no end date. */
+export const IDLE_END_CELL = "After 90 days unused";
 
-export const AUTH_KEY_EXPIRY_OPTIONS: readonly AuthKeyExpiryOption[] =
-  KEY_EXPIRY_OPTIONS.filter(
-    (option): option is AuthKeyExpiryOption => option.value !== "none",
-  );
-
-export const DEFAULT_AUTH_KEY_EXPIRY: AuthKeyExpiryChoice = "90";
-
-export const isAuthKeyExpiryChoice = (
-  value: string,
-): value is AuthKeyExpiryChoice =>
-  AUTH_KEY_EXPIRY_OPTIONS.some((option) => option.value === value);
-
-/** After this long with no use, a machine is called out as unused. */
+/** After this long with no use, a machine is called out as unused, and an
+ *  auth key with no end date stops (the API's `AUTH_KEY_IDLE_DAYS`). */
 export const UNUSED_AFTER_DAYS = 90;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 /**
- * Whether a machine has gone unused for `UNUSED_AFTER_DAYS`: since its last
- * use, or since it was made when it was never used. A date that cannot be
- * read is not unused.
+ * Whether a machine or a key has gone unused for `UNUSED_AFTER_DAYS`: since
+ * its last use, or since it was made when it was never used. A date that
+ * cannot be read is not unused.
  */
 export const isUnused = (
   machine: Pick<Machine, "lastUsedAt" | "createdAt">,
@@ -67,6 +51,16 @@ export const isUnused = (
   const since = new Date(machine.lastUsedAt ?? machine.createdAt).getTime();
   return !Number.isNaN(since) && now - since >= UNUSED_AFTER_DAYS * DAY_MS;
 };
+
+/**
+ * Whether an auth key has stopped by time, as the API decides it: at its
+ * end date, or with no end date once it has gone unused too long.
+ */
+export const authKeyStopped = (
+  key: Pick<AuthKey, "expiresAt" | "lastUsedAt" | "createdAt">,
+  now: number,
+): boolean =>
+  key.expiresAt === null ? isUnused(key, now) : isExpired(key, now);
 
 /** "1 auth key", "3 auth keys": the ones that still work. */
 export const authKeyCountLabel = (count: number): string =>
@@ -78,14 +72,24 @@ export const activeSessionCountLabel = (count: number): string =>
   `${count.toLocaleString()} active ${count === 1 ? "session" : "sessions"}`;
 
 /**
- * Who made a machine, and with which API key when one did: "Dana Levi",
- * "Dana Levi, with the key ci-deploy". Names only. A person whose account
- * is gone has no name.
+ * Who connected a machine, and with which API key when one did: "Dana
+ * Levi", "Dana Levi (left)" once they are no longer a member, "Dana Levi,
+ * with the key ci-deploy". Names only. A person whose account is gone has
+ * no name: `removed` stands for them.
  */
-export const madeByLabel = ({
-  createdBy,
-}: Pick<Machine, "createdBy">): string =>
-  `${createdBy.person ?? "A removed account"}${createdBy.keyName ? `, with the key ${createdBy.keyName}` : ""}`;
+const whoConnected = (
+  { createdBy }: Pick<Machine, "createdBy">,
+  removed: string,
+): string =>
+  `${createdBy.person ?? removed}${createdBy.left && createdBy.person ? " (left)" : ""}${createdBy.keyName ? `, with the key ${createdBy.keyName}` : ""}`;
+
+/** Who connected a machine, under a "Connected by" heading. */
+export const connectorLabel = (machine: Pick<Machine, "createdBy">): string =>
+  whoConnected(machine, "A removed account");
+
+/** The same in a sentence: "Connected by Dana Levi (left)". */
+export const connectedByLabel = (machine: Pick<Machine, "createdBy">): string =>
+  `Connected by ${whoConnected(machine, "a removed account")}`;
 
 /**
  * Under "Also revoke the auth keys it made", where an API key is revoked.

@@ -103,7 +103,7 @@ export const getUserOrgsWithWorkspaces = async (
 };
 
 const MIN_WORKSPACE_NAME_LEN = 2;
-const MAX_WORKSPACE_NAME_LEN = 50;
+export const MAX_WORKSPACE_NAME_LEN = 50;
 
 const validateWorkspaceName = (raw: string): string => {
   const trimmed = raw.trim();
@@ -193,7 +193,13 @@ const writeWithFreeSlug = async <T>(
   }
 };
 
-export const createWorkspace = async (
+/**
+ * Makes a vault in the caller's open transaction: the build's "vault was
+ * made" step lands with the vault, and so does whatever else the caller
+ * writes (a claim that makes a vault for its agent).
+ */
+export const createWorkspaceInTx = async (
+  tx: Prisma.TransactionClient,
   userId: string,
   userEmail: string,
   rawName: string,
@@ -204,23 +210,30 @@ export const createWorkspace = async (
   const baseSlug = slugify(name) || "vault";
   const slug = `${baseSlug}-${randomSlugTail()}`;
 
-  // One transaction: the build's "vault was made" step lands with the vault.
-  return db.$transaction(async (tx) => {
-    const made = await createVaultInTx(tx, organizationId, {
-      id: generateWorkspaceId(),
-      name,
-      slug,
-      createdByUserId: userId,
-      createdByUserEmail: userEmail,
-      // The creator's owner row, written atomically with the workspace. The
-      // shared principal lookup reads it, so deny rules match the creator on
-      // every build. createdByUserId left null marks it a system write,
-      // matching the migration seed.
-      accessBindings: { create: { userId, role: "owner" } },
-    });
-    return { id: made.id, name: made.name, slug: made.slug };
+  const made = await createVaultInTx(tx, organizationId, {
+    id: generateWorkspaceId(),
+    name,
+    slug,
+    createdByUserId: userId,
+    createdByUserEmail: userEmail,
+    // The creator's owner row, written atomically with the workspace. The
+    // shared principal lookup reads it, so deny rules match the creator on
+    // every build. createdByUserId left null marks it a system write,
+    // matching the migration seed.
+    accessBindings: { create: { userId, role: "owner" } },
   });
+  return { id: made.id, name: made.name, slug: made.slug };
 };
+
+export const createWorkspace = (
+  userId: string,
+  userEmail: string,
+  rawName: string,
+  organizationId: string,
+) =>
+  db.$transaction((tx) =>
+    createWorkspaceInTx(tx, userId, userEmail, rawName, organizationId),
+  );
 
 /**
  * Delete a workspace (in a transaction) and flush it from the gateway's

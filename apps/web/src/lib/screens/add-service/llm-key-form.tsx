@@ -24,6 +24,9 @@ export interface LlmSignIn {
 }
 
 export interface LlmKeyFormProps {
+  /** The vault the key goes into, to pick it from a secret manager
+   *  connected to it. Left out: keys can only be pasted. */
+  vaultId?: string;
   pending: boolean;
   problem: AddServiceProblem | null;
   /** Called with the body to send, only when every field passes. */
@@ -44,6 +47,7 @@ export interface LlmKeyFormProps {
  * the line that sent the key.
  */
 export const LlmKeyForm = ({
+  vaultId,
   pending,
   problem,
   onSubmit,
@@ -64,6 +68,7 @@ export const LlmKeyForm = ({
             pending={pending}
             sending={pending && sending === provider.id}
             problem={sending === provider.id ? problem : null}
+            vaultId={vaultId}
             onOpenChange={onEdit}
             onSubmitKey={(value) => {
               setSending(provider.id);

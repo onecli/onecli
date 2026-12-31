@@ -51,7 +51,9 @@ import { buildInjectionProbe, grantedSecretIdsOn } from "./injection";
 //   the tool's own kind (a minimal pure query / a minimal mutation), so the
 //   fail-closed classifier resolves the same way it will live and the panel's
 //   verdict matches the gateway. (Without a body, every GraphQL-tagged query
-//   tool would fail-close to "mutation" and misreport as blocked.)
+//   tool would fail-close to "mutation" and misreport as blocked.) An
+//   `lfsOps`-tagged tool gets a minimal Git LFS batch of its own operation,
+//   for the same reason.
 // - `hasInjections` is DERIVED per tool host from the agent's credential pools
 //   (the injection-probe approximation, hoisted once per request); the response
 //   discloses whether a credential is attached so a "Not managed" wall on an
@@ -193,15 +195,17 @@ export const synthesizeHost = (pattern: string): string =>
   pattern.replaceAll("*", TOKEN);
 
 /** Synthesize the representative request body for a tool: GraphQL-tagged
- * tools get a minimal document of their own kind (so the fail-closed
- * classifier resolves exactly as it will live - see the honesty note above);
- * everything else stays body-less. The documents are the smallest valid
+ * tools get a minimal document of their own kind and LFS-tagged tools a
+ * minimal batch of their own operation (so the fail-closed classifiers
+ * resolve exactly as they will live - see the honesty note above);
+ * everything else stays body-less. The bodies are the smallest valid
  * members of each class under both ports' classifiers. */
 export const synthesizeBody = (tool: AppTool): string | undefined => {
   if (tool.graphqlOps === "query")
     return JSON.stringify({ query: `query { ${TOKEN} }` });
   if (tool.graphqlOps === "mutation")
     return JSON.stringify({ query: `mutation { ${TOKEN} }` });
+  if (tool.lfsOps) return JSON.stringify({ operation: tool.lfsOps });
   return undefined;
 };
 

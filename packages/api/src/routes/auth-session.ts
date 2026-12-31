@@ -1,5 +1,4 @@
 import { Hono } from "hono";
-import { db, Prisma } from "@onecli/db";
 import {
   getSessionProvider,
   getSessionEnforcer,
@@ -8,22 +7,17 @@ import {
 import type { SessionUser } from "../providers/types";
 import { withLegacyProjectId } from "../lib/legacy-project-compat";
 import { logger } from "../lib/logger";
-import { findUsableDefaultWorkspace } from "../services/default-workspace";
+import { defaultWorkspaceForSignIn } from "../services/default-workspace";
 import {
   ensureUserOrganization,
   findUserFirstOrganizationId,
 } from "../services/organization-service";
 import { canUseVault } from "../providers/access-check";
-
-/** Extra attributes to spread into the user upsert (create + update). */
-type SessionAttributes = Record<string, unknown>;
-
-/** The DB user a conflicting session's email already belongs to. */
-export interface ExistingIdentity {
-  id: string;
-  email: string;
-  externalAuthId: string;
-}
+import {
+  syncSessionUserRow,
+  type IdentityDecider,
+  type SessionAttributes,
+} from "../services/user-identity-service";
 
 /** Single user-facing message for a rejected identity relink (409). */
 export const IDENTITY_CONFLICT_ERROR =
@@ -48,17 +42,28 @@ export interface SessionHooks {
    */
   beforeIdentitySync(session: SessionUser): Promise<void>;
   /**
-   * Fires once when the session upsert created a new user row — for every
+   * Fires once when the session sync created a new user row — for every
    * flow, not just organic signups. A first sign-in that lost the race to
    * make the row (two tabs) did not make it and does not fire.
    * `context.bootstrappedOrg` says whether the default org bootstrap ran
    * for this user; editions use it to tell organic signups apart from users
-   * the build places in an existing org.
+   * the build places in an existing org. It is about THIS request, and
+   * another tab's may have made the organization, so `context.hasVault` says
+   * whether the person has a vault of their own now, whoever made it.
+   * `context.signInId` and `context.identityProviders` are the session's:
+   * the id it signs in with, and the providers it came through (none for an
+   * email sign-in).
    */
   onUserCreated(
     user: { email: string; name: string | null },
     attributes: SessionAttributes,
-    context: { bootstrappedOrg: boolean },
+    context: {
+      bootstrappedOrg: boolean;
+      hasVault: boolean;
+      signInId: string;
+      identityProviders: readonly string[];
+      createdAt: Date;
+    },
   ): void;
   /**
    * Whether a user with no organization should be given one now.
@@ -81,12 +86,11 @@ export interface SessionHooks {
    * a DIFFERENT auth identity (`externalAuthId` mismatch): "link" re-points
    * the user to the session's identity; "reject" refuses the sign-in (409).
    * The default preserves the historical behavior (always link) — editions
-   * with untrusted identity sources override this with a real policy.
+   * with untrusted identity sources override this with a real policy. Asked
+   * in two steps (`IdentityDecider`): the session before the row is locked,
+   * then the locked row inside the re-point's transaction.
    */
-  resolveIdentityConflict(
-    existing: ExistingIdentity,
-    session: SessionUser,
-  ): "link" | "reject" | Promise<"link" | "reject">;
+  resolveIdentityConflict: IdentityDecider;
   /**
    * Ensure the build's own org membership for the session's identity (a
    * hook that may add the user to an org) before the default org-bootstrap
@@ -114,7 +118,7 @@ const defaultHooks: SessionHooks = {
   augmentSessionResponse: async (userId) => ({
     hasOrg: (await findUserFirstOrganizationId(userId)) !== null,
   }),
-  resolveIdentityConflict: () => "link",
+  resolveIdentityConflict: () => () => "link",
   ensureSessionMembership: async () => {},
 };
 
@@ -135,86 +139,6 @@ export type SessionSyncResult =
       workspace: { id: string; organizationId: string } | null;
       bootstrappedOrg: boolean;
     };
-
-/** The user row a session's email already has, as the sync reads it. */
-const readUserRow = (email: string) =>
-  db.user.findUnique({
-    where: { email },
-    select: { id: true, email: true, externalAuthId: true, name: true },
-  });
-
-type UserRow = NonNullable<Awaited<ReturnType<typeof readUserRow>>>;
-
-/** A write that met another row on one of the user row's unique columns. */
-const isUniqueClash = (err: unknown): boolean =>
-  err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002";
-
-/**
- * Decide on the row the session's email already has (if any), then write the
- * session's identity to it, or make it. "conflict" when the edition refuses
- * the identity.
- */
-const writeUserRow = async (
-  user: SessionUser,
-  extra: SessionAttributes,
-  existing: UserRow | null,
-) => {
-  if (existing && existing.externalAuthId !== user.id) {
-    const decision = await _hooks.resolveIdentityConflict(existing, user);
-    if (decision === "reject") return "conflict" as const;
-  }
-
-  return db.user.upsert({
-    where: { email: user.email },
-    create: {
-      externalAuthId: user.id,
-      email: user.email,
-      name: user.name,
-      lastLoginAt: new Date(),
-      ...extra,
-    },
-    // The provider's name only fills a row that has none (one a directory
-    // made without a name). A name the person saved (`PATCH /v2/me`)
-    // survives every later sign-in.
-    update: {
-      externalAuthId: user.id,
-      ...(existing?.name ? {} : { name: user.name }),
-      lastLoginAt: new Date(),
-      ...extra,
-    },
-    select: { id: true, email: true, name: true },
-  });
-};
-
-/**
- * The session's user row, read, decided on and written.
- *
- * A person's first sign-in from two tabs at once runs this twice side by
- * side: both read no row and both insert. The insert that loses can meet the
- * other's row on a unique column (P2002) instead of updating it. That request
- * reads again and writes once more, now onto the row the other tab made,
- * deciding on that row like any other. Nothing else is retried: a clash on a
- * row this request already saw, or with no row under this email (the same
- * identity under another email), is a real error.
- *
- * `firstSignIn`: the person had no row when this request began. `madeRow`:
- * this request's write made it.
- */
-const syncUserRow = async (user: SessionUser, extra: SessionAttributes) => {
-  const existing = await readUserRow(user.email);
-  try {
-    const dbUser = await writeUserRow(user, extra, existing);
-    if (dbUser === "conflict") return dbUser;
-    return { dbUser, firstSignIn: !existing, madeRow: !existing };
-  } catch (err) {
-    if (existing || !isUniqueClash(err)) throw err;
-    const madeByOther = await readUserRow(user.email);
-    if (!madeByOther) throw err;
-    const dbUser = await writeUserRow(user, extra, madeByOther);
-    if (dbUser === "conflict") return dbUser;
-    return { dbUser, firstSignIn: true, madeRow: false };
-  }
-};
 
 /**
  * The auth -> DB sync for this request's session: the user row, edition
@@ -237,9 +161,16 @@ export const syncSessionIdentity = async (
 
   const extra = _hooks.getSessionAttributes(request);
 
-  const synced = await syncUserRow(user, extra);
+  const synced = await syncSessionUserRow(
+    user,
+    _hooks.resolveIdentityConflict,
+    extra,
+  );
   if (synced === "conflict") return { kind: "conflict" };
-  const { dbUser, firstSignIn, madeRow } = synced;
+  const { firstSignIn, madeRow } = synced;
+  // Another tab can already be connecting a service by the time the
+  // insert returns. The row's time keeps the two actions in order.
+  const { createdAt, ...dbUser } = synced.user;
 
   // The build's membership hook runs before the default
   // workspace resolution so a just-created membership's workspace is what
@@ -260,7 +191,8 @@ export const syncSessionIdentity = async (
   // Only a workspace the person can use is answered, and only that
   // one is seeded with a key. A workspace they created and were taken
   // off is not theirs to open.
-  let defaultWorkspace = await findUsableDefaultWorkspace(dbUser.id);
+  const initial = await defaultWorkspaceForSignIn(dbUser.id);
+  let defaultWorkspace = initial?.workspace ?? null;
 
   // `created` (not "the gate passed") feeds `onUserCreated`: a sync that
   // converged on a concurrent winner's org, or repaired a half-provisioned
@@ -287,6 +219,11 @@ export const syncSessionIdentity = async (
   if (madeRow) {
     _hooks.onUserCreated({ email: dbUser.email, name: dbUser.name }, extra, {
       bootstrappedOrg,
+      // Of their own: someone who joins may be shown a vault shared with them.
+      hasVault: initial ? initial.own : defaultWorkspace !== null,
+      signInId: user.id,
+      identityProviders: user.identityProviders ?? [],
+      createdAt,
     });
   }
 

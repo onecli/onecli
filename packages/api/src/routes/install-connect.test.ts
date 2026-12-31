@@ -48,8 +48,13 @@ vi.mock("../lib/agent-gateway", () => ({
   agentGateway: () => ({ ...served.gateway }),
 }));
 
-const { buildConnectScript, installConnectRoutes } =
-  await import("./install-connect");
+const {
+  buildConnectScript,
+  installConnectRoutes,
+  GH_TOKEN_PLACEHOLDER,
+  GIT_CONFIG_LINES,
+  GIT_REWRITES,
+} = await import("./install-connect");
 const { installRoutes } = await import("./install");
 
 // Built here: no token-shaped literal sits in the file.
@@ -320,6 +325,17 @@ describe("the connect script's text", () => {
     }
   });
 
+  it("bakes in git and gh settings that are plain inside double and single quotes", () => {
+    for (const [key, value] of GIT_REWRITES) {
+      expect(key).toMatch(/^[A-Za-z0-9:/._-]+$/);
+      expect(value).toMatch(/^[A-Za-z0-9@:/._-]+$/);
+    }
+    expect(GH_TOKEN_PLACEHOLDER).toMatch(/^[a-z-]+$/);
+    expect(text).toContain(
+      `  say "export GH_TOKEN='${GH_TOKEN_PLACEHOLDER}'"\n  cat <<'ONECLI_GIT'\n${GIT_CONFIG_LINES.join("\n")}\nONECLI_GIT\n`,
+    );
+  });
+
   it("bakes in the api's address, with no trailing slash", () => {
     expect(text).toContain("ONECLI_API_HOST='https://api.test.example'\n");
   });
@@ -466,9 +482,93 @@ describe("running the connect script", () => {
         "export PGSSLROOTCERT='<dir>/ca-bundle.pem'",
         "export AWS_CA_BUNDLE='<dir>/ca-bundle.pem'",
         "export DENO_CERT='<dir>/ca-bundle.pem'",
+        "export GH_TOKEN='onecli-gateway-placeholder'",
+        "# git: GitHub's SSH addresses become https (git 2.31 and later), after any",
+        "# GIT_CONFIG_* settings this shell already has. Added once: a shell started",
+        "# from this one already has them.",
+        'if [ -z "${ONECLI_GIT_CONFIG_AT-}" ]; then',
+        "  case ${GIT_CONFIG_COUNT-} in",
+        "    [1-9] | [1-9][0-9] | [1-9][0-9][0-9]) ONECLI_GIT_CONFIG_AT=$GIT_CONFIG_COUNT ;;",
+        "    *) ONECLI_GIT_CONFIG_AT=0 ;;",
+        "  esac",
+        "  export ONECLI_GIT_CONFIG_AT",
+        '  export "GIT_CONFIG_KEY_$((ONECLI_GIT_CONFIG_AT + 0))=url.https://github.com/.insteadOf"',
+        '  export "GIT_CONFIG_VALUE_$((ONECLI_GIT_CONFIG_AT + 0))=git@github.com:"',
+        '  export "GIT_CONFIG_KEY_$((ONECLI_GIT_CONFIG_AT + 1))=url.https://github.com/.insteadOf"',
+        '  export "GIT_CONFIG_VALUE_$((ONECLI_GIT_CONFIG_AT + 1))=ssh://git@github.com/"',
+        '  export "GIT_CONFIG_KEY_$((ONECLI_GIT_CONFIG_AT + 2))=url.https://gist.github.com/.insteadOf"',
+        '  export "GIT_CONFIG_VALUE_$((ONECLI_GIT_CONFIG_AT + 2))=git@gist.github.com:"',
+        '  export "GIT_CONFIG_KEY_$((ONECLI_GIT_CONFIG_AT + 3))=url.https://gist.github.com/.insteadOf"',
+        '  export "GIT_CONFIG_VALUE_$((ONECLI_GIT_CONFIG_AT + 3))=ssh://git@gist.github.com/"',
+        "  export GIT_CONFIG_COUNT=$((ONECLI_GIT_CONFIG_AT + 4))",
+        "fi",
         "",
       ].join("\n"),
     );
+  });
+
+  it("a shell that reads agent.env sends GitHub's SSH addresses over https, and leaves others alone", async () => {
+    const p = place();
+    expect((await run(p)).status).toBe(0);
+    const resolved = (remote: string) =>
+      execFileSync(
+        "sh",
+        ["-c", `. "${p.envFile}" && git ls-remote --get-url "$0"`, remote],
+        // No global or system config of the machine running the test.
+        {
+          encoding: "utf8",
+          env: {
+            PATH: "/usr/bin:/bin",
+            HOME: p.home,
+            GIT_CONFIG_NOSYSTEM: "1",
+          },
+        },
+      ).trim();
+    expect(resolved("git@github.com:acme/app.git")).toBe(
+      "https://github.com/acme/app.git",
+    );
+    expect(resolved("ssh://git@github.com/acme/app.git")).toBe(
+      "https://github.com/acme/app.git",
+    );
+    expect(resolved("git@gist.github.com:0123abcd.git")).toBe(
+      "https://gist.github.com/0123abcd.git",
+    );
+    expect(resolved("https://github.com/acme/app.git")).toBe(
+      "https://github.com/acme/app.git",
+    );
+    expect(resolved("git@gitlab.com:acme/app.git")).toBe(
+      "git@gitlab.com:acme/app.git",
+    );
+  });
+
+  it("a shell that already passes git settings keeps them, and reading agent.env again adds nothing", async () => {
+    const p = place();
+    expect((await run(p)).status).toBe(0);
+    // A container's own setting, passed the same way, then the file read
+    // twice: once by the shell, once by a shell started from it.
+    const seen = execFileSync(
+      "sh",
+      [
+        "-c",
+        `. "${p.envFile}" && sh -c '. "$0" && printf "%s\\n" "$GIT_CONFIG_COUNT" && git config --get safe.directory && git ls-remote --get-url git@github.com:acme/app.git' "${p.envFile}"`,
+      ],
+      {
+        encoding: "utf8",
+        env: {
+          PATH: "/usr/bin:/bin",
+          HOME: p.home,
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_COUNT: "1",
+          GIT_CONFIG_KEY_0: "safe.directory",
+          GIT_CONFIG_VALUE_0: "/work",
+        },
+      },
+    );
+    expect(seen.trim().split("\n")).toEqual([
+      "5",
+      "/work",
+      "https://github.com/acme/app.git",
+    ]);
   });
 
   it("a shell that reads agent.env has the token under its own name", async () => {

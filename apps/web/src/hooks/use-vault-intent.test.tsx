@@ -83,7 +83,7 @@ describe("useVaultIntent", () => {
     expect(api.get).not.toHaveBeenCalled();
     await act(() => vi.advanceTimersByTimeAsync(VAULT_INTENT_MS));
     expect(api.get).toHaveBeenCalledWith("v1");
-    expect(api.list).toHaveBeenCalledWith("v1", null);
+    expect(api.list).toHaveBeenCalledWith("v1");
   });
 
   it("a pointer sweeping past asks for nothing", async () => {

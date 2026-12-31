@@ -32,7 +32,6 @@ import {
   readableMachine,
 } from "../../services/identity-service";
 import type { MachineView } from "../../services/identity-service";
-import { MAX_KEY_EXPIRY_DAYS, keyEndsAt } from "../key-rules";
 import {
   canHashCredentials,
   CREDENTIAL_PEPPER_MISSING_MESSAGE,
@@ -72,7 +71,8 @@ export const machineSchema = z
       description: "ISO 8601, to the minute. null: never used.",
     }),
     authKeyCount: z.number().int().openapi({
-      description: "Its auth keys that are neither revoked nor run out.",
+      description:
+        "Its auth keys that still work: not revoked, and not stopped by their end or by 90 days unused.",
     }),
     liveSessionCount: z.number().int().openapi({
       description: "The agent sessions it started that are not over.",
@@ -86,6 +86,10 @@ export const machineSchema = z
         keyName: z.string().nullable().openapi({
           description:
             "The name of the API key that made it. null: a person made it in the dashboard.",
+        }),
+        left: z.boolean().openapi({
+          description:
+            "true: the person who made it is no longer an active member. The machine works on: it belongs to its vault, not to them.",
         }),
       })
       .openapi({ description: "Names only: never a key's id." }),
@@ -101,8 +105,9 @@ export const authKeySchema = z
     id: z.string(),
     name: z.string(),
     createdAt: z.string().openapi({ description: "ISO 8601." }),
-    expiresAt: z.string().openapi({
-      description: "ISO 8601. An auth key always ends.",
+    expiresAt: z.string().nullable().openapi({
+      description:
+        "ISO 8601. null: no end. Such a key stops by itself after 90 days unused (lastUsedAt, else createdAt). Keys made before keys could go without an end keep theirs.",
     }),
     lastUsedAt: z.string().nullable().openapi({
       description: "ISO 8601, to the minute. null: never used.",
@@ -148,13 +153,6 @@ export const updateMachineBodySchema = z
 export const createAuthKeyBodySchema = z
   .object({
     name: z.string().trim().min(1).max(MAX_AUTH_KEY_NAME_LENGTH),
-    expiresInDays: z
-      .number()
-      .int()
-      .min(1)
-      .max(MAX_KEY_EXPIRY_DAYS)
-      .optional()
-      .openapi({ description: "1 to 365. Unset: 90 days. There is no never." }),
   })
   .strict()
   .openapi("CreateAuthKey");
@@ -181,7 +179,10 @@ export const ownIdentitySchema = z
       .object({
         id: z.string(),
         name: z.string(),
-        expiresAt: z.string().openapi({ description: "ISO 8601." }),
+        expiresAt: z.string().nullable().openapi({
+          description:
+            "ISO 8601. null: a machine's key with no end, which stops after 90 days unused.",
+        }),
       })
       .openapi({
         description:
@@ -232,7 +233,7 @@ const authKeyToWire = (key: AuthKeyView): z.infer<typeof authKeySchema> => ({
   id: key.id,
   name: key.name,
   createdAt: key.createdAt.toISOString(),
-  expiresAt: key.expiresAt.toISOString(),
+  expiresAt: key.expiresAt?.toISOString() ?? null,
   lastUsedAt: key.lastUsedAt?.toISOString() ?? null,
 });
 
@@ -376,7 +377,7 @@ export const createAuthKeyRoute = v2Route({
   idempotency: "refuse",
   summary: "Make an auth key for a machine identity",
   description:
-    "Makes an auth key and returns it once. For whoever manages the machine's vault. A machine may hold several live auth keys.",
+    "Makes an auth key and returns it once. For whoever manages the machine's vault. A machine may hold several live auth keys. A key has no end: it works while the machine uses it, and stops by itself after 90 days unused.",
   request: {
     params: idParams("The machine identity's id."),
     body: {
@@ -588,7 +589,7 @@ export const registerMachineRoutes = (app: OpenAPIHono<ApiEnv>) => {
         createAuthKeyInTx(tx, {
           machine,
           name: body.name,
-          expiresAt: keyEndsAt(body.expiresInDays),
+          expiresAt: null,
           createdByUserId: auth.userId,
           createdByKeyId: auth.keyId ?? null,
         }),
@@ -606,7 +607,6 @@ export const registerMachineRoutes = (app: OpenAPIHono<ApiEnv>) => {
           name: made.key.name,
           identityId: machine.id,
           identityName: machine.name,
-          expiresAt: made.key.expiresAt.toISOString(),
           ...viaKeyOf(auth),
         },
       }),
@@ -652,7 +652,7 @@ export const registerMachineRoutes = (app: OpenAPIHono<ApiEnv>) => {
         key: {
           id: key.id,
           name: key.name,
-          expiresAt: key.expiresAt.toISOString(),
+          expiresAt: key.expiresAt?.toISOString() ?? null,
         },
       },
       200,

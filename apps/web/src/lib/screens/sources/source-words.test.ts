@@ -1,233 +1,203 @@
 import { describe, expect, it } from "vitest";
+import { V2ApiError } from "@/lib/api/v2-client";
 import {
-  GatewaySourceError,
-  SOURCE_PROVIDERS,
-  type SourceFailure,
-} from "@/lib/api/gateway-sources";
-import {
-  SOURCE_FIELDS,
-  SOURCE_ICONS,
-  SOURCE_NAMES,
+  checkResultOf,
+  connectProblem,
   disconnectEffect,
-  disconnectTitle,
-  pairProblem,
-  sheetIntro,
-  sourceUse,
+  disconnectProblem,
+  entriesProblem,
+  keyCount,
+  oldReferenceHint,
+  pickTooltip,
+  problemHint,
+  sourceFact,
   standingOf,
-  statusLine,
-  unpairProblem,
 } from "./source-words";
 
-const KINDS: SourceFailure[] = [
-  "rejected",
-  "malformed",
-  "not_yours",
-  "no_answer",
-  "unreachable",
-  "failed",
-];
-
-const PLANTED = "ops_planted-service-account-token-0123456789";
-
-describe("the names and fields", () => {
-  it("names both password managers, each with an icon of the dashboard's own", () => {
-    expect(SOURCE_NAMES).toEqual({
-      bitwarden: "Bitwarden",
-      onepassword: "1Password",
-    });
-    for (const provider of SOURCE_PROVIDERS) {
-      expect(SOURCE_ICONS[provider]).toMatch(/^\/icons\/[a-z]+\.svg$/);
-      expect(SOURCE_FIELDS[provider].guide).toMatch(/^https:\/\//);
-    }
+const refusal = (status: number, issue?: string) =>
+  new V2ApiError({
+    status,
+    code: null,
+    message: "the API's own words",
+    details: issue ? [{ field: "ref", issue, message: "x" }] : [],
+    requestId: null,
   });
 
-  // The API says which kind a pairing is (`sessionsCanList`): the words
-  // name no password manager, so a third one reads right.
-  it("says how a pairing is used, by the API's word for it", () => {
-    expect(sourceUse(true)).toBe(
-      "An agent session uses it only when it was started with it, or given it after.",
-    );
-    expect(sourceUse(false)).toBe(
-      "A key that points at it works for every agent session that has the key.",
-    );
+describe("source words", () => {
+  it("counts the keys that read from a secret manager", () => {
+    expect(keyCount(0)).toBe("No keys");
+    expect(keyCount(1)).toBe("1 key");
+    expect(keyCount(4)).toBe("4 keys");
   });
 
-  it("names the vault, and says nothing of how each one is used", () => {
-    expect(sheetIntro("Engineering")).toBe(
-      "The password managers Engineering can fetch credentials from. They are fetched on demand. Nothing is stored in OneCLI.",
+  it("names the keys a disconnect stops, as far as they are known", () => {
+    expect(disconnectEffect(0, null)).toBe("No keys use it.");
+    expect(disconnectEffect(1, null)).toBe(
+      "1 key stops working until you reconnect.",
     );
-  });
-});
-
-describe("standingOf", () => {
-  it("is not connected when the API lists no pairing, whatever the gateway says", () => {
-    expect(standingOf(false, undefined)).toBe("not_connected");
-    expect(standingOf(false, { paired: true, reachable: true })).toBe(
-      "not_connected",
+    expect(disconnectEffect(3, null)).toBe(
+      "3 keys stop working until you reconnect.",
+    );
+    expect(disconnectEffect(1, ["OpenAI"])).toBe(
+      "OpenAI stops working until you reconnect.",
+    );
+    expect(disconnectEffect(2, ["OpenAI", "Stripe"])).toBe(
+      "OpenAI and Stripe stop working until you reconnect.",
+    );
+    expect(disconnectEffect(3, ["OpenAI", "Stripe", "GitHub"])).toBe(
+      "OpenAI, Stripe and GitHub stop working until you reconnect.",
+    );
+    expect(disconnectEffect(60, ["A", "B", "C", "D"])).toBe(
+      "A, B, C and 57 more stop working until you reconnect.",
+    );
+    // A key made since the count was read: the names win.
+    expect(disconnectEffect(0, ["OpenAI"])).toBe(
+      "OpenAI stops working until you reconnect.",
     );
   });
 
-  it("claims only a stored pairing while the gateway has not answered", () => {
-    expect(standingOf(true, undefined)).toBe("paired");
-  });
-
-  it("is connected only when the gateway says it is reachable", () => {
-    expect(standingOf(true, { paired: true, reachable: true })).toBe(
+  it("stands as the live answer says, and names its problem", () => {
+    expect(standingOf(undefined, false)).toBe("checking");
+    expect(standingOf(undefined, true)).toBe("unchecked");
+    expect(standingOf({ connected: true, problem: null }, false)).toBe(
       "connected",
     );
-    expect(standingOf(true, { paired: true, reachable: false })).toBe(
-      "not_reachable",
-    );
-    expect(standingOf(true, { paired: false, reachable: false })).toBe(
-      "not_reachable",
-    );
-  });
-});
-
-describe("statusLine", () => {
-  it("says since which day, from when the pairing was made", () => {
-    expect(statusLine("2026-11-04T10:00:00.000Z")).toMatch(
-      /^Connected .*2026$/,
-    );
-  });
-
-  it("says Not connected for no pairing", () => {
-    expect(statusLine(null)).toBe("Not connected");
-  });
-
-  it("says only Connected for a time that cannot be read", () => {
-    expect(statusLine("not a time")).toBe("Connected");
-  });
-});
-
-describe("pairProblem", () => {
-  const SAYS = [
-    [
-      "onepassword",
+    expect(standingOf({ connected: false, problem: "rejected" }, false)).toBe(
       "rejected",
-      "1Password did not accept this token. Check it and try again.",
-    ],
-    [
-      "bitwarden",
-      "rejected",
-      "Bitwarden did not accept this pairing code. Check it and try again.",
-    ],
-    ["onepassword", "malformed", "Enter a service account token."],
-    [
-      "bitwarden",
-      "malformed",
-      "This is not a whole pairing code. Paste all of it.",
-    ],
-    [
-      "onepassword",
-      "not_yours",
-      "You cannot change this vault's external sources.",
-    ],
-    [
-      "bitwarden",
-      "not_yours",
-      "You cannot change this vault's external sources.",
-    ],
-    [
-      "onepassword",
-      "no_answer",
-      "1Password did not answer. Check that it is running and try again.",
-    ],
-    [
-      "bitwarden",
-      "no_answer",
-      "Bitwarden did not answer. Check that it is running and try again.",
-    ],
-    [
-      "onepassword",
-      "unreachable",
-      "Could not reach the gateway. Nothing changed. Try again.",
-    ],
-    [
-      "bitwarden",
-      "unreachable",
-      "Could not reach the gateway. Nothing changed. Try again.",
-    ],
-    [
-      "onepassword",
-      "failed",
-      "Could not connect 1Password. Nothing changed. Try again.",
-    ],
-    [
-      "bitwarden",
-      "failed",
-      "Could not connect Bitwarden. Nothing changed. Try again.",
-    ],
-  ] as const;
-
-  it.each(SAYS)("%s, %s", (provider, kind, says) => {
-    expect(pairProblem(provider, new GatewaySourceError(kind))).toBe(says);
-  });
-
-  it("the table above holds every kind for both password managers", () => {
-    const pinned = SAYS.map(([provider, kind]) => `${provider} ${kind}`);
-    const every = SOURCE_PROVIDERS.flatMap((provider) =>
-      KINDS.map((kind) => `${provider} ${kind}`),
     );
-    expect([...pinned].sort()).toEqual([...every].sort());
-  });
-
-  it("says its one fallback for an error that is not the client's, with none of its words", () => {
-    const says = pairProblem("onepassword", new Error(`boom ${PLANTED}`));
-    expect(says).toBe(
-      "Could not connect 1Password. Nothing changed. Try again.",
-    );
-    expect(pairProblem("onepassword", PLANTED)).not.toContain(PLANTED);
-    expect(pairProblem("bitwarden", { kind: "rejected" })).toBe(
-      "Could not connect Bitwarden. Nothing changed. Try again.",
+    expect(standingOf({ connected: false, problem: null }, false)).toBe(
+      "unavailable",
     );
   });
-});
 
-describe("unpairProblem", () => {
-  it("has its three sentences", () => {
+  it("says what to do about a problem, and nothing otherwise", () => {
+    expect(problemHint("bitwarden", "connected", true)).toBeNull();
+    expect(problemHint("onepassword", "unavailable", true)).toBeNull();
+    expect(problemHint("bitwarden", "unavailable", true)).toBeNull();
+    expect(problemHint("bitwarden", "rejected", true)).toBe(
+      "This connection no longer works. Reconnect with an access token.",
+    );
+    expect(problemHint("onepassword", "rejected", true)).toBe(
+      "The token no longer works. Reconnect with a new one.",
+    );
+  });
+
+  it("tells someone who cannot reconnect whom to ask", () => {
+    expect(problemHint("onepassword", "rejected", false)).toBe(
+      "The token no longer works. Ask someone who manages this vault to reconnect.",
+    );
+    expect(problemHint("bitwarden", "rejected", false)).toBe(
+      "This connection no longer works. Ask someone who manages this vault to reconnect.",
+    );
+  });
+
+  it("names every connected secret manager in the tooltip", () => {
+    expect(pickTooltip([])).toBe("Use a value from a secret manager");
+    expect(pickTooltip(["onepassword"])).toBe("Use a value from 1Password");
+    expect(pickTooltip(["onepassword", "bitwarden"])).toBe(
+      "Use a value from 1Password or Bitwarden",
+    );
+  });
+
+  it("says why a level could not be listed, and when to connect again", () => {
     expect(
-      unpairProblem("bitwarden", new GatewaySourceError("not_yours")),
-    ).toBe("You cannot change this vault's external sources.");
+      entriesProblem("bitwarden", refusal(422, "connection_rejected")),
+    ).toBe(
+      "Bitwarden no longer accepts this vault's token. Reconnect it in Secret managers.",
+    );
+    expect(entriesProblem("onepassword", refusal(404))).toBe(
+      "Not there anymore. Go back and pick again.",
+    );
+    expect(entriesProblem("bitwarden", refusal(429))).toBe(
+      "Too many requests. Try again in a minute.",
+    );
+    expect(entriesProblem("bitwarden", refusal(503))).toBe(
+      "Could not reach Bitwarden. Try again.",
+    );
+  });
+
+  it("words a connect failure in fixed sentences only", () => {
     expect(
-      unpairProblem("bitwarden", new GatewaySourceError("unreachable")),
-    ).toBe("Could not reach the gateway. Nothing changed. Try again.");
-    for (const kind of [
-      "rejected",
-      "malformed",
-      "no_answer",
-      "failed",
-    ] as const) {
-      expect(unpairProblem("onepassword", new GatewaySourceError(kind))).toBe(
-        "Could not disconnect 1Password. Nothing changed. Try again.",
+      connectProblem("bitwarden", refusal(422, "connection_rejected")),
+    ).toBe("Bitwarden did not accept this token.");
+    expect(
+      connectProblem("onepassword", refusal(422, "connection_rejected")),
+    ).toBe("1Password did not accept this token.");
+    expect(connectProblem("bitwarden", refusal(503))).toBe(
+      "Bitwarden did not answer. Try again.",
+    );
+    expect(connectProblem("onepassword", refusal(503))).toBe(
+      "1Password did not answer. Try again.",
+    );
+    expect(connectProblem("onepassword", refusal(403))).toBe(
+      "You cannot change this vault.",
+    );
+    expect(connectProblem("bitwarden", refusal(422))).toBe(
+      "That is not an access token.",
+    );
+    expect(connectProblem("onepassword", refusal(429))).toBe(
+      "Too many requests. Try again in a minute.",
+    );
+    expect(connectProblem("onepassword", new Error("x"))).toBe(
+      "Could not connect 1Password. Try again.",
+    );
+    // What the API said is never repeated.
+    for (const status of [400, 403, 422, 500, 503]) {
+      expect(connectProblem("bitwarden", refusal(status))).not.toContain(
+        "the API's own words",
       );
     }
   });
 
-  it("says its fallback for an error that is not the client's, with none of its words", () => {
-    expect(unpairProblem("bitwarden", new Error(PLANTED))).toBe(
-      "Could not disconnect Bitwarden. Nothing changed. Try again.",
+  it("words a disconnect failure", () => {
+    expect(disconnectProblem("bitwarden", refusal(404))).toBe(
+      "You cannot change this vault.",
+    );
+    expect(disconnectProblem("bitwarden", refusal(503))).toBe(
+      "Could not disconnect Bitwarden. Try again.",
     );
   });
-});
 
-describe("the disconnect dialog's words", () => {
-  it("names the password manager and the vault", () => {
-    expect(disconnectTitle("bitwarden", "Engineering")).toBe(
-      "Disconnect Bitwarden from Engineering?",
+  it("reads a refused check as its result", () => {
+    expect(checkResultOf(refusal(422, "not_found"))).toBe("not_found");
+    expect(checkResultOf(refusal(422, "not_header_safe"))).toBe(
+      "not_header_safe",
     );
-    expect(disconnectTitle("onepassword", "Engineering")).toBe(
-      "Disconnect 1Password from Engineering?",
+    expect(checkResultOf(refusal(422, "invalid_ref"))).toBe("invalid_ref");
+    expect(checkResultOf(refusal(409, "not_connected"))).toBe("not_connected");
+    expect(checkResultOf(refusal(422, "connection_rejected"))).toBe("rejected");
+    expect(checkResultOf(refusal(429))).toBe("rate_limited");
+    expect(checkResultOf(refusal(503))).toBe("unavailable");
+    expect(checkResultOf(new Error("offline"))).toBe("unavailable");
+  });
+
+  it("says where a key's value comes from, by its names when it has them", () => {
+    expect(
+      sourceFact({
+        provider: "onepassword",
+        ref: "op://a/b/c",
+        label: ["Engineering", "OpenAI", "credential"],
+      }),
+    ).toBe("From 1Password: Engineering / OpenAI / credential");
+    expect(
+      sourceFact({
+        provider: "bitwarden",
+        ref: "bw://0f8c2a1e-6b1d-4a6e-9f3c-1d2e3f4a5b6c",
+        label: null,
+      }),
+    ).toBe("From Bitwarden: bw://0f8c2a1e-6b1d-4a6e-9f3c-1d2e3f4a5b6c");
+  });
+
+  it("asks for a secret again only when the reference is one no longer read", () => {
+    const id = "0f8c2a1e-6b1d-4a6e-9f3c-1d2e3f4a5b6c";
+    const hint = (provider: string, ref: string) =>
+      oldReferenceHint({ provider, ref, label: null });
+    expect(hint("bitwarden", `bw://${id}/password`)).toBe(
+      "This no longer works with Bitwarden. Replace it and pick a secret again.",
     );
-    expect(disconnectEffect("Engineering", true)).toBe(
-      "The agent sessions on Engineering that were given it stop getting credentials from it on their next request.",
-    );
-    expect(disconnectEffect("Engineering", false)).toBe(
-      "The keys on Engineering that point at it stop working on the next request.",
-    );
-    // Its row was not read: the words true of both kinds.
-    expect(disconnectEffect("Engineering", undefined)).toBe(
-      "Agent sessions on Engineering stop getting credentials from it on their next request.",
-    );
+    expect(hint("bitwarden", `bw://${id}`)).toBeNull();
+    expect(hint("onepassword", "op://a/b/c")).toBeNull();
+    // A provider this build does not know: nothing is known of its rules.
+    expect(hint("another-manager", "x")).toBeNull();
   });
 });

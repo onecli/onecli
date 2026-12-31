@@ -64,6 +64,15 @@ vi.mock("@/lib/api/v2-vaults", () => ({
   get: getVault,
 }));
 
+// The vaults' names, one read for every row of the bell's list.
+const readVaultNames = vi.hoisted(() =>
+  vi.fn<() => Promise<{ id: string; name: string }[]>>(),
+);
+vi.mock("@/lib/api/v2-usage", async (original) => ({
+  ...(await original<typeof import("@/lib/api/v2-usage")>()),
+  vaultNames: readVaultNames,
+}));
+
 // The bell's read: `/v2/approvals`, what waits on the person.
 const listWaiting = vi.hoisted(() =>
   vi.fn<(vault: string | null) => Promise<V2ApprovalList>>(async () => ({
@@ -205,6 +214,9 @@ const WAITING: V2Approval = {
   app: "github",
   serviceId: "svc1",
   tool: null,
+  command: null,
+  commandOnly: false,
+  commandReadsOnly: false,
   request: {
     method: "POST",
     host: "api.github.com",
@@ -214,6 +226,9 @@ const WAITING: V2Approval = {
   },
   createdAt: new Date(Date.now() - 4 * 60_000).toISOString(),
   expiresAt: null,
+  kept: true,
+  state: "waiting",
+  sendFailure: null,
   status: "pending",
 };
 
@@ -256,6 +271,9 @@ beforeEach(() => {
   window.localStorage.clear();
   listVaults.mockResolvedValue({ data: VAULTS, nextCursor: null });
   pickVaults.mockResolvedValue({ data: VAULTS, nextCursor: null });
+  readVaultNames.mockResolvedValue(
+    VAULTS.map(({ id, name }) => ({ id, name })),
+  );
   getVault.mockImplementation(async (id) => {
     const found = VAULTS.find((row) => row.id === id);
     if (!found) throw new Error("not found");
@@ -293,6 +311,7 @@ afterEach(() => {
   });
   pickVaults.mockReset();
   getVault.mockReset();
+  readVaultNames.mockReset();
   push.mockClear();
 });
 
@@ -313,7 +332,7 @@ describe("ScreensShell", () => {
     expect(main).toContainElement(screen.getByText("the page"));
   });
 
-  it("draws the page, the open vault's four rows, the organization's Usage, and Docs", async () => {
+  it("draws the page, the open vault's five rows, the organization's Usage, and Docs", async () => {
     getMe.mockReturnValue(new Promise(() => {}));
     show("/o/o1/v/v1/services");
     expect(screen.getByText("the page")).toBeInTheDocument();
@@ -325,6 +344,7 @@ describe("ScreensShell", () => {
       ["Overview", "/o/o1/v/v1"],
       ["Agent sessions", "/o/o1/v/v1/sessions"],
       ["Services", "/o/o1/v/v1/services"],
+      ["Secret managers", "/o/o1/v/v1/secret-managers"],
       ["Access", "/o/o1/v/v1/access"],
     ]);
     expect(links("Organization")).toEqual([["Usage", "/o/o1/usage"]]);
@@ -335,6 +355,36 @@ describe("ScreensShell", () => {
     expect(docs).toHaveAttribute("target", "_blank");
     expect(docs).toHaveAttribute("rel", "noopener noreferrer");
     expect(docs).toHaveAccessibleName("Docs, opens in a new tab");
+  });
+
+  it("marks Services while an app of the open vault needs a new sign-in, and no other row", async () => {
+    getMe.mockResolvedValue(ME);
+    getVault.mockResolvedValue({
+      ...vault("v1", "Engineering"),
+      needsAttention: true,
+      needsAttentionSince: "2026-12-18T11:00:00.000Z",
+    });
+    show("/o/o1/v/v1");
+    const rows = within(screen.getByRole("navigation", { name: "Vault" }));
+    const services = await rows.findByRole("link", {
+      name: "Services, an app needs a new sign-in",
+    });
+    expect(
+      services.querySelector('[data-slot="attention-mark"]'),
+    ).not.toBeNull();
+    expect(
+      screen
+        .getByRole("complementary", { name: "Sidebar" })
+        .querySelectorAll('[data-slot="attention-mark"]'),
+    ).toHaveLength(1);
+  });
+
+  it("marks no row while every app of the open vault is signed in", async () => {
+    getMe.mockResolvedValue(ME);
+    show("/o/o1/v/v1");
+    await screen.findByRole("button", { name: /account menu/ });
+    await vi.waitFor(() => expect(getVault).toHaveBeenCalled());
+    expect(document.querySelector('[data-slot="attention-mark"]')).toBeNull();
   });
 
   it("on a page that names no vault, the rows lead to the vault last opened here", () => {
@@ -350,6 +400,7 @@ describe("ScreensShell", () => {
       "/o/o1/v/v2",
       "/o/o1/v/v2/sessions",
       "/o/o1/v/v2/services",
+      "/o/o1/v/v2/secret-managers",
       "/o/o1/v/v2/access",
     ]);
     // Usage is the page: no vault row is lit.
@@ -367,13 +418,14 @@ describe("ScreensShell", () => {
     const vault = within(screen.getByRole("navigation", { name: "Vault" }));
     expect(
       vault.getAllByRole("link").map((a) => a.getAttribute("href")),
-    ).toEqual(["/o/o1", "/o/o1", "/o/o1", "/o/o1"]);
+    ).toEqual(["/o/o1", "/o/o1", "/o/o1", "/o/o1", "/o/o1"]);
   });
 
   it.each([
     ["/o/o1/v/v1", "Overview"],
     ["/o/o1/v/v1/services/svc1", "Services"],
     ["/o/o1/v/v1/sessions/a1", "Agent sessions"],
+    ["/o/o1/v/v1/secret-managers", "Secret managers"],
     ["/o/o1/v/v1/access/machines/mch1", "Access"],
   ])("on %s, marks only %s as current", (pathname, current) => {
     getMe.mockReturnValue(new Promise(() => {}));
@@ -399,6 +451,19 @@ describe("ScreensShell", () => {
     );
     expect(sidebar()).toHaveAttribute("data-state", "collapsed");
     expect(sidebar()).toHaveAttribute("data-collapsible", "icon");
+  });
+
+  // The bar is 48px tall and its controls stand apart, so each takes taps
+  // from a 44px box on a touch screen without lying over another.
+  it("gives the top bar's controls a finger's reach on a touch screen", async () => {
+    getMe.mockResolvedValue(ME);
+    show("/o/o1/v/v2/services");
+    const reached = [
+      screen.getByRole("button", { name: "Toggle Sidebar" }),
+      await screen.findByRole("combobox", { name: "Staging, switch vault" }),
+      await screen.findByRole("button", { name: /waiting on you/ }),
+    ];
+    for (const control of reached) expect(control).toHaveClass("touch-reach");
   });
 
   // Folded, a row is only an icon: its name must come back as a tooltip,
@@ -450,6 +515,20 @@ describe("ScreensShell", () => {
     expect(container.querySelector('[data-slot="waiting-badge"]')).toBeNull();
   });
 
+  it("shields dashboard buttons while the bell is open, even on wide touch screens", async () => {
+    getMe.mockReturnValue(new Promise(() => {}));
+    const { container } = show("/o/o1");
+    const backdrop = () =>
+      container.querySelector('[data-slot="waiting-backdrop"]');
+    expect(backdrop()).toBeNull();
+    await userEvent.click(
+      await screen.findByRole("button", { name: "No requests waiting on you" }),
+    );
+    expect(backdrop()).toHaveClass("max-sm:block", "pointer-coarse:block");
+    await userEvent.keyboard("{Escape}");
+    expect(backdrop()).toBeNull();
+  });
+
   it("opens a named list: each waiting request with Deny and Approve, and a way to the open vault's activity", async () => {
     getMe.mockReturnValue(new Promise(() => {}));
     // The badge and the opened list share one read: every call answers it.
@@ -465,13 +544,76 @@ describe("ScreensShell", () => {
     const list = await screen.findByRole("dialog", {
       name: "Requests waiting on you",
     });
-    expect(await within(list).findByText("Deploy bot")).toBeVisible();
+    expect(await within(list).findByText(/^Deploy bot/)).toBeVisible();
+    // The start of its id is there only when two sessions share the name.
+    expect(within(list).queryByText(/agent_1_…/)).toBeNull();
     expect(within(list).getByText("Open a pull request")).toBeVisible();
     expect(within(list).getByRole("button", { name: "Deny" })).toBeEnabled();
     expect(within(list).getByRole("button", { name: "Approve" })).toBeEnabled();
     expect(
       within(list).getByRole("link", { name: "All activity" }),
     ).toHaveAttribute("href", "/o/o1/usage/activity?vault=v1");
+  });
+
+  it("names each waiting request's vault from one read, made once the bell is open", async () => {
+    getMe.mockReturnValue(new Promise(() => {}));
+    listWaiting.mockResolvedValue({
+      data: [
+        WAITING,
+        { ...WAITING, id: "ap2", vaultId: "v2", sessionName: "Docs" },
+        {
+          ...WAITING,
+          id: "ap3",
+          vaultId: "vault_far_away",
+          sessionName: "Far",
+        },
+      ],
+      nextCursor: null,
+      truncated: false,
+    });
+    show("/o/o1");
+    const bell = await screen.findByRole("button", {
+      name: "3 requests waiting on you",
+    });
+    expect(readVaultNames).not.toHaveBeenCalled();
+    await userEvent.click(bell);
+    const list = await screen.findByRole("dialog", {
+      name: "Requests waiting on you",
+    });
+    expect(
+      await within(list).findByText("Deploy bot · Engineering"),
+    ).toBeVisible();
+    expect(within(list).getByText("Docs · Staging")).toBeVisible();
+    expect(within(list).getByText("Far · Vault vault_fa…")).toBeVisible();
+    expect(readVaultNames).toHaveBeenCalledTimes(1);
+    expect(getVault).not.toHaveBeenCalled();
+  });
+
+  it("tells apart two sessions of one name, and not two requests of one session", async () => {
+    getMe.mockReturnValue(new Promise(() => {}));
+    listWaiting.mockResolvedValue({
+      data: [
+        WAITING,
+        { ...WAITING, id: "ap2", sessionId: "agent_2_0123456" },
+        { ...WAITING, id: "ap3", sessionId: "other_1", sessionName: "Docs" },
+        { ...WAITING, id: "ap4", sessionId: "other_1", sessionName: "Docs" },
+      ],
+      nextCursor: null,
+      truncated: false,
+    });
+    show("/o/o1/v/v1");
+    await userEvent.click(
+      await screen.findByRole("button", { name: "4 requests waiting on you" }),
+    );
+    const list = await screen.findByRole("dialog", {
+      name: "Requests waiting on you",
+    });
+    expect(
+      await within(list).findByText(/^Deploy bot \(agent_1_…\)/),
+    ).toBeVisible();
+    expect(within(list).getByText(/^Deploy bot \(agent_2_…\)/)).toBeVisible();
+    for (const docs of within(list).getAllByText(/^Docs/))
+      expect(docs).not.toHaveTextContent("(");
   });
 
   // The held calls' answer has no cursor: it says a cut with `truncated`.
@@ -489,7 +631,7 @@ describe("ScreensShell", () => {
     const list = await screen.findByRole("dialog", {
       name: "Requests waiting on you",
     });
-    expect(await within(list).findByText("Deploy bot")).toBeVisible();
+    expect(await within(list).findByText(/^Deploy bot/)).toBeVisible();
     expect(
       within(list).getByRole("heading", { name: "1+ requests waiting on you" }),
     ).toBeVisible();
@@ -521,6 +663,7 @@ describe("ScreensShell", () => {
     expect(
       await within(list).findByText(/Nothing is waiting on you/),
     ).toBeVisible();
+    expect(readVaultNames).not.toHaveBeenCalled();
   });
 
   it("draws no bell off the /o screens, and asks nothing", async () => {
@@ -683,6 +826,30 @@ describe("ScreensShell: the vault switcher", () => {
     expect(pickVaults).toHaveBeenCalledWith("");
   });
 
+  it("marks, in the list, only a vault with an app that needs a new sign-in", async () => {
+    getMe.mockResolvedValue(ME);
+    pickVaults.mockResolvedValue({
+      data: [
+        vault("v1", "Engineering"),
+        {
+          ...vault("v2", "Staging"),
+          needsAttention: true,
+          needsAttentionSince: "2026-12-18T11:00:00.000Z",
+        },
+      ],
+      nextCursor: null,
+    });
+    show("/o/o1/v/v1");
+    await userEvent.click(await trigger("Engineering"));
+    const rows = await screen.findAllByRole("option");
+    const marked = rows.filter(
+      (row) => row.querySelector('[data-slot="attention-mark"]') !== null,
+    );
+    expect(marked.map((row) => row.textContent)).toEqual([
+      "SStaging, an app needs a new sign-in",
+    ]);
+  });
+
   it("a vault is a vault: none is pinned first or labelled as someone's own", async () => {
     getMe.mockResolvedValue(ME);
     pickVaults.mockResolvedValue({
@@ -743,6 +910,16 @@ describe("ScreensShell: the vault switcher", () => {
     await waitFor(() => expect(pickVaults).toHaveBeenLastCalledWith("team 7"));
     await waitFor(async () =>
       expect(await options()).toEqual(["TTeam 77", "All vaults", "New vault"]),
+    );
+  });
+
+  // Under 16px iOS zooms the page when the search takes focus.
+  it("draws the search at 16px on a touch screen", async () => {
+    getMe.mockResolvedValue(ME);
+    show("/o/o1/v/v2");
+    await userEvent.click(await trigger("Staging"));
+    expect(await screen.findByPlaceholderText("Search vaults…")).toHaveClass(
+      "pointer-coarse:text-base",
     );
   });
 
@@ -807,6 +984,37 @@ describe("ScreensShell: the vault switcher", () => {
       }),
     ).toBeInTheDocument();
     expect(getVault).not.toHaveBeenCalled();
+  });
+
+  // On a phone the bar has room for the tile, not the name: the tile
+  // stands for it, and the name stays the button's for a screen reader.
+  // "Choose a vault" has no tile, so its words stay.
+  it("on a phone shows the vault's tile, its name only to a screen reader", async () => {
+    getMe.mockResolvedValue(ME);
+    show("/o/o1/v/v2/services");
+    const open = await trigger("Staging");
+    expect(within(open).getByText("S")).toBeInTheDocument();
+    expect(within(open).getByText("Staging")).toHaveClass("max-sm:sr-only");
+    cleanup();
+    show("/o/o1/vaults");
+    const none = await trigger("Choose a vault");
+    expect(within(none).getByText("Choose a vault")).not.toHaveClass(
+      "max-sm:sr-only",
+    );
+  });
+
+  // Before the open vault is read the switcher holds its place: it never
+  // says "Choose a vault" for a vault that is open.
+  it("holds the open vault's place while it is read", async () => {
+    getMe.mockResolvedValue(ME);
+    getVault.mockImplementation(() => new Promise<Vault>(() => {}));
+    const { container } = show("/o/o1/v/v2/services");
+    expect(
+      await screen.findByText("Loading the open vault"),
+    ).toBeInTheDocument();
+    const bar = container.querySelector('[data-slot="screens-top-bar"]');
+    expect(bar?.querySelector('[aria-busy="true"]')).not.toBeNull();
+    expect(screen.queryByText("Choose a vault")).toBeNull();
   });
 
   it("draws a vault's name as text", async () => {
@@ -896,6 +1104,25 @@ describe("the profile in the new shell", () => {
     expect(await screen.findByText("the page")).toBeInTheDocument();
     await vi.waitFor(() => expect(getMe).toHaveBeenCalled());
     expect(screen.queryByRole("button", { name: /account menu/ })).toBeNull();
+  });
+
+  it("holds the sidebar's place on /account until /v2/me says whose it is", async () => {
+    let answer: (me: Me) => void = () => {};
+    getMe.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    const { container } = show("/account");
+    // Its skeleton, as wide as the sidebar, so the page does not move
+    // sideways when the sidebar comes.
+    const place = () => container.querySelector(".bg-sidebar.w-64");
+    expect(place()).toBeInTheDocument();
+    answer({ ...ME, activeOrganizationId: null });
+    await screen.findByRole("button", { name: /account menu/ });
+    expect(place()).toBeNull();
+  });
+
+  it("draws no sidebar skeleton on an organization's page", () => {
+    getMe.mockReturnValue(new Promise(() => {}));
+    const { container } = show("/o/o1/vaults");
+    expect(container.querySelector(".bg-sidebar.w-64")).toBeNull();
   });
 
   it("links Account in the account menu to /account", async () => {
@@ -1196,7 +1423,7 @@ describe("ScreensShell: Get started", () => {
     show("/o/o1/v/v1");
     const card = await screen.findByRole("region", { name: "Get started" });
     expect(within(card).getByText("0 of 3")).toBeVisible();
-    expect(getStarted.listServices).toHaveBeenCalledWith("v1", null, null, 2);
+    expect(getStarted.listServices).toHaveBeenCalledWith("v1", { limit: 2 });
   });
 
   // `/account` names no organization, so its reads would not be the

@@ -49,6 +49,7 @@ export const ALLOWED = new Map([
   ["dana.cohen@gmail.com", "made up: the org-name helper's test"],
   ["john.smith@gmail.com", "made up: the org bootstrap test"],
   ["person@gmail.com", "made up: a sign-up test"],
+  ["person@googlemail.com", "made up: a Google-hosted address test"],
   ["person@outlook.com", "made up: a sign-up test"],
   ["person@proton.me", "made up: a sign-up test"],
   ["someone@gmail.com", "made up: a sign-in lookup test"],
@@ -81,8 +82,16 @@ export const ALLOWED = new Map([
     "steve.francia@gmail.com",
     "the public author of vendored third-party files",
   ],
+  // Google Calendar ids: a calendar's address, not a person's.
+  ["team@group.calendar.google.com", "a made-up shared calendar's id"],
+  [
+    "holiday@group.v.calendar.google.com",
+    "the end of the id of Google's own public holiday calendars",
+  ],
   // Service addresses, not people.
   ["git@github.com", "GitHub's SSH remote user"],
+  ["git@gist.github.com", "GitHub Gist's SSH remote user"],
+  ["git@gitlab.com", "GitLab's SSH remote user"],
 ]);
 
 /** Domains made up by convention (RFC 2606 and 6761, and the usual fakes). */

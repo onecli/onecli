@@ -5,20 +5,21 @@
  * its output thrown away, so each script's test holds every `onecli <word>`
  * in it against this list.
  *
- * The list is the CLI's own, taken from onecli-cli at 310a774: the commands
- * `internal/cli/root.go` registers and the `completion` cobra adds, which
- * `onecli --help` prints. It has no
- * `auth` group: that went with this change. Change the list only with the
- * CLI, and name the CLI commit it was taken from here.
+ * The list is the CLI's own, taken from onecli-cli#189
+ * (feat/simpler-quickstart): the commands `internal/cli/root.go`
+ * registers, which `onecli --help` prints. Commands the CLI no longer has
+ * (such as `attach`, `completion`, `sandbox`, `requests` and `demo`) are
+ * not in it. Change the list only with the CLI, and name the CLI commit or
+ * pull request it was taken from here.
  *
  * This is a copy made by hand, and nothing fails when the CLI moves on. To
  * refresh it: in a checkout of onecli-cli at the commit to pin, run
  * `go run ./cmd/onecli --help` and take the first word of every line under
- * its three headings ("Agent commands", "Owner commands", "Other
- * commands"), in that order. Put them below, write the new commit above,
- * and run this package's tests: a served script that still names a command
- * the CLI dropped then fails by name. A CLI change that adds, renames or
- * removes a top-level command updates this file in the same round.
+ * its command headings, in that order. Put them below, write where they
+ * came from above, and run this package's tests: a served script that
+ * still names a command the CLI dropped then fails by name. A CLI change
+ * that adds, renames or removes a top-level command updates this file in
+ * the same round.
  */
 export const ONECLI_COMMANDS: readonly string[] = [
   // Agent commands
@@ -26,26 +27,24 @@ export const ONECLI_COMMANDS: readonly string[] = [
   "status",
   "services",
   "check",
-  "request",
   "exec",
-  "run",
-  "attach",
   "disconnect",
-  // Owner commands
+  // Sign in
   "login",
   "logout",
   "whoami",
-  "vaults",
+  // Start agents
+  "run",
   "sessions",
-  "requests",
+  // Manage OneCLI
+  "vaults",
+  "machines",
+  "devices",
   "keys",
-  "demo",
   // Other commands
   "config",
-  "sandbox",
   "version",
   "update",
-  "completion",
   "help",
 ];
 

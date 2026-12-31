@@ -7,6 +7,7 @@ import { daysBounds, fromOf, type TimeSpan } from "./activity-words";
  * holds them under a prefix (`logParam`), apart from the list under it.
  */
 export const LOG_PARAMS = [
+  "q",
   "session",
   "result",
   "time",
@@ -19,9 +20,9 @@ export type LogParam = (typeof LOG_PARAMS)[number];
 
 export type LogChanges = Partial<Record<LogParam, string | null>>;
 
-/** Usage's filters move the same way. Its page is no one vault's, so it
- *  has the one param the log does not: the vault. */
-export type UsageChanges = Partial<Record<"vault" | "session", string | null>>;
+/** Usage's own filters move the same way: the vault (its pages are no one
+ *  vault's) and the span of days its Summary counts. */
+export type UsageChanges = Partial<Record<"vault" | "days", string | null>>;
 
 /** A log key as the URL holds it: itself, or under `prefix` ("log" and
  *  "cursor": `logCursor`). */

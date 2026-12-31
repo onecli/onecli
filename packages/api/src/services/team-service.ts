@@ -8,6 +8,7 @@ import { liveSessionWhere } from "./agent-session-live";
 import { lockDevicesOf } from "./devices-lock";
 import {
   departingSoleVaults,
+  pauseDepartingMachinesInTx,
   removeDepartingDevicesInTx,
   revokeDepartingGrants,
 } from "./departure-revocation";
@@ -175,6 +176,12 @@ export const removeMember = async (
      * to leave keeps their own login.
      */
     revokeIdentity?: boolean;
+    /**
+     * Also pause the machines the target connected (`departingMachines`),
+     * audited as this person. Only a person removing a member by hand asks:
+     * otherwise their machines keep working.
+     */
+    pauseMachinesBy?: { userId: string; userEmail: string };
   },
 ): Promise<SignOutOutcome> => {
   const membership = await db.organizationMember.findUnique({
@@ -231,7 +238,13 @@ export const removeMember = async (
   // The agent sessions they started here end with the row, and their
   // devices here are removed with it, in one transaction: a session never
   // reads live while its starter is gone.
-  let ended: { sessionVaultIds: string[]; devicesRemoved: boolean };
+  const goneVaultIds = userWorkspaces.map((workspace) => workspace.id);
+  const pauseMachinesBy = options?.pauseMachinesBy;
+  let ended: {
+    sessionVaultIds: string[];
+    devicesRemoved: boolean;
+    pausedVaultIds: string[];
+  };
   try {
     ended = await db.$transaction(async (tx) => {
       // First: a sign-in of theirs that crosses this either made its
@@ -250,13 +263,22 @@ export const removeMember = async (
         { organizationId, userId: targetUserId },
         now,
       );
+      const pausedVaultIds = pauseMachinesBy
+        ? await pauseDepartingMachinesInTx(
+            tx,
+            { organizationId, userId: targetUserId },
+            pauseMachinesBy,
+            goneVaultIds,
+            now,
+          )
+        : [];
       await tx.organizationMember.delete({
         where: {
           organizationId_userId: { organizationId, userId: targetUserId },
           role: { not: "owner" },
         },
       });
-      return { sessionVaultIds, devicesRemoved };
+      return { sessionVaultIds, devicesRemoved, pausedVaultIds };
     });
   } catch (err) {
     if (isRowGone(err)) {
@@ -264,9 +286,11 @@ export const removeMember = async (
     }
     throw err;
   }
-  ended.sessionVaultIds.forEach((workspaceId) => {
-    flushGatewayCache({ workspaceId });
-  });
+  new Set([...ended.sessionVaultIds, ...ended.pausedVaultIds]).forEach(
+    (workspaceId) => {
+      flushGatewayCache({ workspaceId });
+    },
+  );
   // A device has no vault: its organization is told.
   if (ended.devicesRemoved) flushGatewayCache({ organizationId });
 

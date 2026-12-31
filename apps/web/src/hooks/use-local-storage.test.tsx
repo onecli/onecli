@@ -47,4 +47,38 @@ describe("useLocalStorage", () => {
     act(() => result.current[1]("kept"));
     expect(result.current[0]).toBe("kept");
   });
+
+  // A full storage: reads work, writes throw. The write must still count.
+  it("keeps a write for this page when storage reads but is full", () => {
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("storage is full");
+    });
+    const { result } = renderHook(() => useLocalStorage("full"));
+    expect(result.current[0]).toBeNull();
+    act(() => result.current[1]("kept"));
+    expect(result.current[0]).toBe("kept");
+    // Once the browser takes writes again, storage is the answer.
+    vi.restoreAllMocks();
+    act(() => result.current[1]("stored"));
+    expect(result.current[0]).toBe("stored");
+    expect(window.localStorage.getItem("full")).toBe("stored");
+  });
+
+  // Another tab freed space and wrote: its value is newer than ours.
+  it("takes another tab's write over the one it kept", () => {
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("storage is full");
+    });
+    const { result } = renderHook(() => useLocalStorage("tabs"));
+    act(() => result.current[1]("this tab"));
+    expect(result.current[0]).toBe("this tab");
+    vi.restoreAllMocks();
+    window.localStorage.setItem("tabs", "other tab");
+    act(() => {
+      window.dispatchEvent(
+        new StorageEvent("storage", { key: "tabs", newValue: "other tab" }),
+      );
+    });
+    expect(result.current[0]).toBe("other tab");
+  });
 });

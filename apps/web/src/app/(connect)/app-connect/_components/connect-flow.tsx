@@ -11,14 +11,15 @@ import type {
   OAuthAccessLevels,
 } from "@onecli/api/apps/types";
 import { Button } from "@onecli/ui/components/button";
+import { bearerAuth } from "@private/browser-auth";
 import { managedShortcut } from "@private/guide-links";
 import { API_ORIGIN, getAuthToken } from "@/lib/api-fetch";
 import { SetupGuideLink } from "@/lib/components/setup-guide-link";
-import { orgAppPath, shortVaultPath } from "@/lib/navigation";
+import { orgAppPath } from "@/lib/navigation";
 import { AccessLevelSelect } from "./access-level-select";
 import { ConnectLayout } from "./connect-layout";
 import { ConnectSuccess } from "./connect-success";
-import { CredentialsFlow } from "./credentials-flow";
+import { CredentialsFlow, type SavedAccount } from "./credentials-flow";
 import { DatabaseCredentialsFlow } from "./database-credentials-flow";
 import { OrDivider } from "./or-divider";
 import type { MissingPermission } from "@onecli/api/apps/missing-permissions";
@@ -44,13 +45,21 @@ interface ConnectFlowProps {
   hasDefaults: boolean;
   status?: "success" | "error";
   errorMessage?: string;
+  /** Why it failed, when the server knows. `cancelled`: the person
+   *  cancelled, or was refused, on the app's own consent screen. Nothing
+   *  went wrong, and the screen says so. */
+  errorReason?: "cancelled";
+  /** The account this connect is of, when it exists: the one to sign in
+   *  again, and after a success the one that was. */
   connectionId?: string;
   /** The freshly-CREATED connection (the OAuth callback's `connected` param) —
    * handed to the parent window on success so it can offer agent access.
-   * Distinct from `connectionId`, which means "re-authenticate this existing
-   * connection". */
+   * Distinct from `connectionId`: that one was there before. */
   connectedId?: string;
   preContent?: ReactNode;
+  /** Open on the API key form of an app that also signs in: the connection
+   *  being connected again was made with a key. */
+  startWithApiKey?: boolean;
   vaultId?: string;
   orgId?: string;
   /** The organization whose settings hold this app's OAuth app: where
@@ -60,6 +69,26 @@ interface ConnectFlowProps {
    * on the consent screen). The success screen warns and offers a retry,
    * which re-authenticates `connectionId` (so it can't create a second). */
   missingPermissions?: MissingPermission[];
+  /** The rest of what the app asked for, which the user did allow: shown
+   *  beside what is missing. */
+  allowedPermissions?: MissingPermission[];
+  /** The sign-in gave nothing an agent can use. */
+  gaveNothing?: boolean;
+  /** Whether signing in again can add what is missing. False for an app
+   *  whose sign-in asks for nothing: no retry is offered beside the note. */
+  retryAdds?: boolean;
+  /** A link the person opened to connect just this app: the app's sign-in
+   *  opens at once, with no countdown, when there is nothing to choose. */
+  startNow?: boolean;
+  /** The agent session whose link opened the connect. It goes through the
+   *  app's sign-in and back, and the done screen offers to let it use the
+   *  app. Nothing on the way gives it anything. */
+  sessionId?: string;
+  /** One more account of an app the vault has. */
+  another?: boolean;
+  /** The sign-in was meant to add an account, and the one chosen is in the
+   *  vault already (`connectionId`). */
+  sameAccount?: boolean;
 }
 
 export const ConnectFlow = ({
@@ -67,13 +96,22 @@ export const ConnectFlow = ({
   hasDefaults,
   status,
   errorMessage,
+  errorReason,
   connectionId,
   connectedId,
   preContent,
+  startWithApiKey = false,
   vaultId: explicitVaultId,
   orgId,
   settingsOrgId,
   missingPermissions = [],
+  allowedPermissions = [],
+  gaveNothing = false,
+  retryAdds = true,
+  startNow = false,
+  sessionId,
+  another = false,
+  sameAccount = false,
 }: ConnectFlowProps) => {
   const [state, setState] = useState<FlowState>(
     status === "success" ? "success" : status === "error" ? "error" : "ready",
@@ -81,15 +119,20 @@ export const ConnectFlow = ({
   const [error, setError] = useState(errorMessage ?? "");
   const [countdown, setCountdown] = useState(3);
   const redirectedRef = useRef(false);
-  const [mode, setMode] = useState<"oauth" | "apikey">("oauth");
+  const [mode, setMode] = useState<"oauth" | "apikey">(
+    startWithApiKey && app.apiKeyFields?.length ? "apikey" : "oauth",
+  );
   const CredentialForm = app.database
     ? DatabaseCredentialsFlow
     : CredentialsFlow;
-  // The credentials flow reports the connection it created client-side (the
-  // OAuth path delivers the same via the `connected` redirect param).
-  const [createdConnectionId, setCreatedConnectionId] = useState<
-    string | undefined
-  >(undefined);
+  // The credentials flow reports the account it saved client-side (the OAuth
+  // path delivers the same in the success redirect's params).
+  const [saved, setSaved] = useState<SavedAccount | null>(null);
+  const onSaved = (account: SavedAccount) => {
+    setSaved(account);
+    setState("success");
+  };
+  const newId = connectedId ?? saved?.connection?.id;
   const hasApiKeyAlternate = !!app.apiKeyFields?.length;
   const [accessLevel, setAccessLevel] = useState(
     app.accessLevels?.defaultValue,
@@ -107,27 +150,43 @@ export const ConnectFlow = ({
     !app.accessLevels &&
     !app.connectNote;
 
-  const doRedirect = useCallback(async () => {
-    if (redirectedRef.current) return;
-    redirectedRef.current = true;
-    setState("redirecting");
-    const params = new URLSearchParams();
-    if (connectionId) params.set("connectionId", connectionId);
-    if (accessLevel) params.set("access_level", accessLevel);
+  // Choosing another account is a new sign-in, not one of the account that
+  // is there.
+  const signsInAgain = sameAccount ? undefined : connectionId;
+  const signIn = useCallback(
+    async (again: string | undefined) => {
+      if (redirectedRef.current) return;
+      redirectedRef.current = true;
+      setState("redirecting");
+      const params = new URLSearchParams();
+      if (again) params.set("connectionId", again);
+      if (accessLevel) params.set("access_level", accessLevel);
 
-    const token = await getAuthToken();
-    if (token) params.set("_token", token);
-    if (explicitVaultId) params.set("_workspace", explicitVaultId);
-    if (orgId) params.set("_org", orgId);
+      const token = await getAuthToken();
+      if (token) params.set("_token", token);
+      if (explicitVaultId) params.set("_workspace", explicitVaultId);
+      if (orgId) params.set("_org", orgId);
+      if (sessionId) params.set("session", sessionId);
 
-    const qs = params.toString();
-    const authorizeUrl = `${API_ORIGIN}/v1/apps/${app.id}/authorize${qs ? `?${qs}` : ""}`;
-    window.location.href = authorizeUrl;
-  }, [app.id, connectionId, accessLevel, explicitVaultId, orgId]);
+      const qs = params.toString();
+      const authorizeUrl = `${API_ORIGIN}/v1/apps/${app.id}/authorize${qs ? `?${qs}` : ""}`;
+      window.location.href = authorizeUrl;
+    },
+    [app.id, accessLevel, explicitVaultId, orgId, sessionId],
+  );
+  const doRedirect = useCallback(
+    () => signIn(signsInAgain),
+    [signIn, signsInAgain],
+  );
+
+  // A connect link: straight to the app's sign-in.
+  useEffect(() => {
+    if (state === "ready" && autoRedirects && startNow) void doRedirect();
+  }, [state, autoRedirects, startNow, doRedirect]);
 
   // Countdown timer for auto-redirect
   useEffect(() => {
-    if (state !== "ready" || !autoRedirects) return;
+    if (state !== "ready" || !autoRedirects || startNow) return;
 
     setCountdown(3);
     const interval = setInterval(() => {
@@ -142,7 +201,7 @@ export const ConnectFlow = ({
     }, 1000);
 
     return () => clearInterval(interval);
-  }, [state, autoRedirects, doRedirect]);
+  }, [state, autoRedirects, startNow, doRedirect]);
 
   if (state === "success") {
     return (
@@ -151,20 +210,46 @@ export const ConnectFlow = ({
         appIcon={app.icon}
         appDarkIcon={app.darkIcon}
         variant="success"
+        // Not "Done" while there is more to do under it: permissions left
+        // out, or an agent that waits for a click.
+        title={
+          sameAccount
+            ? `This ${app.name} account is already connected`
+            : sessionId || missingPermissions.length > 0
+              ? `${app.name} is connected`
+              : undefined
+        }
       >
         <ConnectSuccess
           appName={app.name}
           appIcon={app.icon}
           provider={app.id}
-          connectedId={connectedId ?? createdConnectionId}
+          connectedId={newId}
+          accountId={newId ?? saved?.connectionId ?? connectionId}
           missingPermissions={missingPermissions}
-          returnTo={
-            explicitVaultId ? shortVaultPath(explicitVaultId) : undefined
+          allowedPermissions={allowedPermissions}
+          gaveNothing={gaveNothing}
+          vaultId={explicitVaultId}
+          orgId={settingsOrgId}
+          sessionId={sessionId}
+          onChooseAnother={
+            sameAccount
+              ? () => {
+                  redirectedRef.current = false;
+                  void doRedirect();
+                }
+              : undefined
           }
-          onRetry={() => {
-            redirectedRef.current = false;
-            void doRedirect();
-          }}
+          onRetry={
+            retryAdds
+              ? () => {
+                  redirectedRef.current = false;
+                  // What was left out is the account's that signed in, also
+                  // when it is one the vault had.
+                  void signIn(connectionId);
+                }
+              : undefined
+          }
         />
       </ConnectLayout>
     );
@@ -179,18 +264,12 @@ export const ConnectFlow = ({
         fields={app.apiKeyFields}
         method="api_key"
         connectionId={connectionId}
+        another={another}
         preContent={preContent}
         vaultId={explicitVaultId}
         orgId={orgId}
         onBack={() => setMode("oauth")}
-        onSuccess={(connection) => {
-          setCreatedConnectionId(connection?.id);
-          setState("success");
-        }}
-        onError={(msg) => {
-          setError(msg);
-          setState("error");
-        }}
+        onSuccess={onSaved}
       />
     );
   }
@@ -208,22 +287,38 @@ export const ConnectFlow = ({
         fields={app.fields}
         fileImport={app.fileImport}
         connectionId={connectionId}
+        another={another}
         preContent={preContent}
         vaultId={explicitVaultId}
         orgId={orgId}
-        onSuccess={(connection) => {
-          setCreatedConnectionId(connection?.id);
-          setState("success");
-        }}
-        onError={(msg) => {
-          setError(msg);
-          setState("error");
-        }}
+        onSuccess={onSaved}
       />
     );
   }
 
   if (state === "error") {
+    const cancelled = errorReason === "cancelled";
+    const words = !cancelled
+      ? {
+          title: `Could not connect ${app.name}`,
+          text: error || "Something went wrong.",
+          retry: "Try again",
+        }
+      : connectionId
+        ? {
+            title: "Nothing was changed",
+            text: `The sign-in was not completed. Your ${app.name} connection works as before.`,
+            retry: "Sign in again",
+          }
+        : {
+            title: `${app.name} was not connected`,
+            text: "The sign-in was not completed.",
+            retry: `Connect ${app.name}`,
+          };
+    // A bearer sign-in names its vault or organization on every call. With
+    // neither, the retry would only be refused: the person starts again
+    // from the page that knows them.
+    const noScope = bearerAuth && !explicitVaultId && !orgId;
     return (
       <ConnectLayout
         appName={app.name}
@@ -233,21 +328,32 @@ export const ConnectFlow = ({
       >
         <div className="flex flex-col items-center gap-5 py-4">
           <div className="text-center">
-            <p className="text-sm font-medium">Connection failed</p>
+            <p className="text-sm font-medium">{words.title}</p>
             <p className="mt-1.5 max-w-70 text-xs leading-relaxed text-muted-foreground">
-              {error || "An unexpected error occurred. Please try again."}
+              {words.text}
             </p>
+            {noScope ? (
+              <p className="mt-1.5 max-w-70 text-xs leading-relaxed text-muted-foreground">
+                Close this window and start again from OneCLI.
+              </p>
+            ) : null}
           </div>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => {
-              setError("");
-              setState("ready");
-            }}
-          >
-            Try again
-          </Button>
+          {noScope ? (
+            <Button variant="outline" size="sm" onClick={() => window.close()}>
+              Close
+            </Button>
+          ) : (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                setError("");
+                setState("ready");
+              }}
+            >
+              {words.retry}
+            </Button>
+          )}
         </div>
       </ConnectLayout>
     );
@@ -325,8 +431,9 @@ export const ConnectFlow = ({
   }
 
   // Ready / redirecting state
-  const isRedirecting = state === "redirecting";
-  const showCountdown = state === "ready" && autoRedirects && countdown > 0;
+  const isRedirecting = state === "redirecting" || (startNow && autoRedirects);
+  const showCountdown =
+    state === "ready" && autoRedirects && !startNow && countdown > 0;
   const totalSeconds = 3;
   const progress = showCountdown
     ? Math.round(((totalSeconds - countdown) / totalSeconds) * 100)
@@ -401,7 +508,7 @@ export const ConnectFlow = ({
               Connect to {app.name}
             </Button>
             {showCountdown && (
-              <p className="text-center text-xs text-muted-foreground/60">
+              <p className="text-center text-xs text-muted-foreground">
                 Auto-connecting in {countdown}s
               </p>
             )}

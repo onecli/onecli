@@ -22,6 +22,7 @@ const by = (
     deleted: false,
     ...identity,
   },
+  mcpApp: null,
   ...over,
 });
 
@@ -44,11 +45,49 @@ describe("who started a session, as drawn", () => {
     [
       "a person",
       by(null, { via: "dashboard", person: "Ada Lovelace" }),
-      "Ada Lovelace, in the dashboard",
+      "Ada Lovelace",
+    ],
+    [
+      "a person who connected a chat app",
+      by(null, {
+        via: "mcp",
+        person: "Ada Lovelace",
+        mcpApp: { id: "claude", name: "Claude" },
+      }),
+      "Ada Lovelace from Claude",
+    ],
+    [
+      "a removed account",
+      by(null, { via: "dashboard", person: null }),
+      "A removed account",
     ],
   ])("draws %s as words, with no link", (_, startedBy, words) => {
     show(startedBy);
     expect(screen.getByText(words)).toBeVisible();
     expect(screen.queryByRole("link")).toBeNull();
+  });
+
+  // A session is often named after the device: the person leads.
+  it("draws a person's device as the person, with the device under them", () => {
+    const { container } = show(
+      by({ kind: "device", name: "ada-mbp" }, { person: "Ada Lovelace" }),
+    );
+    expect(
+      [...container.querySelectorAll("span > span")].map(
+        (line) => line.textContent,
+      ),
+    ).toEqual(["Ada Lovelace", "ada-mbp"]);
+    expect(screen.queryByText(/'s device/)).toBeNull();
+    expect(screen.queryByRole("link")).toBeNull();
+  });
+
+  it("says so under the person when their device is deleted", () => {
+    show(
+      by(
+        { kind: "device", name: "ada-mbp", deleted: true },
+        { person: "Ada Lovelace" },
+      ),
+    );
+    expect(screen.getByText("ada-mbp, deleted")).toBeVisible();
   });
 });

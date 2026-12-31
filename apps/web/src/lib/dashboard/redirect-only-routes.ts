@@ -20,6 +20,9 @@ export const REDIRECT_ONLY_ROUTES = [
   // Activity is Usage's second tab: a vault's old Activity address opens
   // it, kept to that vault.
   "/o/*/v/*/activity",
+  // A service opens in a panel over its vault's Services: its old address
+  // opens that, on the tab a link named.
+  "/o/*/v/*/services/*",
   // A session opens in a panel over its vault's list: its old address
   // opens that, with the request a link named.
   "/o/*/v/*/sessions/*",
@@ -28,14 +31,6 @@ export const REDIRECT_ONLY_ROUTES = [
 ] as const;
 
 const SEGMENT = "[^/]+";
-
-/**
- * The short link to a vault (`/v/<vaultId>`, with its query): the page
- * draws only a skeleton while it asks `/v2` which organization the vault
- * is in, then sends the browser into the vault. A client page, so the
- * route-tree check above cannot see it forward.
- */
-const VAULT_LINK = /^\/v\/[^/]+\/?$/;
 
 /**
  * The org index (`/org`): a client page too, drawing a spinner while it
@@ -59,9 +54,7 @@ const PATTERN =
 /** Whether `pathname` is one of the dashboard's old addresses, a page that
  *  only forwards to its new one. */
 export const isRedirectOnlyPath = (pathname: string): boolean =>
-  (PATTERN?.test(pathname) ?? false) ||
-  VAULT_LINK.test(pathname) ||
-  ORG_INDEX.test(pathname);
+  (PATTERN?.test(pathname) ?? false) || ORG_INDEX.test(pathname);
 
 /**
  * The account's addresses (`lib/account/account-page`, every page under

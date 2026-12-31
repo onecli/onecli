@@ -10,7 +10,7 @@ import {
 } from "@onecli/ui/components/dialog";
 import { appById, useApps } from "@/hooks/use-apps";
 import { useEveryVaultService } from "@/hooks/use-services";
-import { useVaultNames } from "@/hooks/use-v2-activity";
+import { useRequestNow, useVaultNames } from "@/hooks/use-v2-activity";
 import {
   useCanOpenSharedServices,
   useSharedServiceOptions,
@@ -19,15 +19,17 @@ import type { ActivityRow } from "@/lib/api/v2-activity";
 import { Fact } from "@/lib/components/fact";
 import { TEXT_LINK_CLASS } from "@/lib/components/text-link-class";
 import { serviceLink, vaultPath } from "@/lib/navigation";
+import { StartedBy } from "@/lib/screens/sessions/started-by";
 import { nameOf } from "@/lib/screens/usage/count-list";
 import { ActivitySessionLink } from "./activity-session-link";
 import {
+  answererWords,
   bareHost,
   providerWords,
   resultWords,
   steppedIn,
 } from "./activity-words";
-import { ExactTime } from "./exact-time";
+import { ExactTime } from "@/lib/components/exact-time";
 import { MethodBadge } from "./method-badge";
 import { OutcomeBadge } from "./outcome-badge";
 import { ProviderName } from "./provider-name";
@@ -35,7 +37,8 @@ import { StatusCode } from "./status-code";
 
 export interface ActivityDetailDialogProps {
   orgId: string;
-  /** The request shown. It stays set while the dialog closes, so the
+  /** The request shown, as its row was when it was opened: a held one is
+   *  followed from there. It stays set while the dialog closes, so the
    *  dialog fades out whole. */
   row: ActivityRow | null;
   open: boolean;
@@ -46,7 +49,8 @@ export interface ActivityDetailDialogProps {
    *  details name the request's vault, linked to it. Left out where the
    *  page is the vault's own. */
   showVault?: boolean;
-  /** False on a session's own page: no Session, as the table has none. */
+  /** False on a session's own page, which says both itself: no Session and
+   *  no Started by, as the table has none. */
   showSession: boolean;
   /** As the table's: the session's name opens its panel in place, and the
    *  details close first. */
@@ -55,14 +59,16 @@ export interface ActivityDetailDialogProps {
 
 /**
  * One request, opened from its row in the log: the request itself as the
- * title, then what the gateway did, what the agent got back, the services it
- * used, who sent it where, and when to the second. Only what the activity
- * route answers: never a header value or a body. A fact the row does not
- * have, or one the title already says, is left out.
+ * title, then what the gateway did, who answered it when it was held for a
+ * person, what the agent got back, the services it used, the session that
+ * sent it with who started that (in words here: the log has only their
+ * picture, and a phone not even that), and when to the second. Only what
+ * the activity route answers: never a header value or a body. A fact the
+ * row does not have, or one the title already says, is left out.
  */
 export const ActivityDetailDialog = ({
   orgId,
-  row,
+  row: opened,
   open,
   onOpenChange,
   onCloseAutoFocus,
@@ -70,6 +76,7 @@ export const ActivityDetailDialog = ({
   showSession,
   sessionHref,
 }: ActivityDetailDialogProps) => {
+  const row = useRequestNow(opened, open);
   const apps = useApps();
   // The names the log's Vault filter already read: no read of its own. A
   // vault past the first page of names shows its short id.
@@ -131,7 +138,7 @@ export const ActivityDetailDialog = ({
             <dl className="divide-border-soft border-border-soft divide-y border-y text-sm">
               <Fact term="Result">
                 {steppedIn(row.result) ? (
-                  <OutcomeBadge result={row.result} />
+                  <OutcomeBadge result={row.result} approval={row.approval} />
                 ) : (
                   <span
                     className={
@@ -142,6 +149,14 @@ export const ActivityDetailDialog = ({
                   </span>
                 )}
               </Fact>
+              {row.answeredBy ? (
+                <Fact
+                  term={row.approval === "denied" ? "Denied by" : "Approved by"}
+                  className="wrap-anywhere"
+                >
+                  {answererWords(row.answeredBy)}
+                </Fact>
+              ) : null}
               <Fact term="Status">
                 <StatusCode status={row.status} />
               </Fact>
@@ -187,6 +202,15 @@ export const ActivityDetailDialog = ({
                     row={row}
                     sessionHref={sessionHref}
                     onOpen={sessionHref ? () => onOpenChange(false) : undefined}
+                  />
+                </Fact>
+              ) : null}
+              {showSession && row.sessionStartedBy ? (
+                <Fact term="Started by" className="wrap-anywhere">
+                  <StartedBy
+                    orgId={orgId}
+                    vaultId={row.vaultId}
+                    startedBy={row.sessionStartedBy}
                   />
                 </Fact>
               ) : null}

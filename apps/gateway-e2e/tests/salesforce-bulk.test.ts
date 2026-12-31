@@ -8,7 +8,7 @@ import {
 } from "../src/control.js";
 import { chooseTools } from "../src/fixtures.js";
 import type { GatewayHandle } from "../src/gateway.js";
-import { startHeldRequest, throughProxy } from "../src/proxy.js";
+import { keepRequest, throughProxy } from "../src/proxy.js";
 import { scenario } from "../src/scenario.js";
 
 /**
@@ -23,7 +23,6 @@ import { scenario } from "../src/scenario.js";
  */
 const HOST = "acme.my.salesforce.com";
 const BASE = `http://${HOST}/services/data/v60.0/composite/sobjects`;
-const HOLD_MS = 300;
 const id = (n: number) => `003QO00000Blk${String(n).padStart(3, "0")}AA`;
 
 const WORLD = {
@@ -58,17 +57,13 @@ const heldCard = async (
   url: string,
   body?: unknown,
 ): Promise<PendingApproval> => {
-  const held = await startHeldRequest(
-    gw.origin,
-    {
-      method,
-      url,
-      token: cx.ids.sessionToken,
-      headers: { "content-type": "application/json" },
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-    },
-    HOLD_MS,
-  );
+  const kept = await keepRequest(gw.origin, {
+    method,
+    url,
+    token: cx.ids.sessionToken,
+    headers: { "content-type": "application/json" },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
   let pending = await pendingApprovals(gw, cx.ids.apiKey);
   for (let i = 0; i < 50 && pending.length === 0; i++) {
     await new Promise((r) => setTimeout(r, 100));
@@ -77,7 +72,7 @@ const heldCard = async (
   const [card] = pending;
   if (!card) throw new Error(`${method} ${url} was not held`);
   await decideApproval(gw, cx.ids.apiKey, card.id, "deny");
-  expect((await held.response).status).toBe(403);
+  expect((await kept.collect()).status).toBe(403);
   return card;
 };
 

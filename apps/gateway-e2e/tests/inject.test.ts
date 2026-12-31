@@ -179,16 +179,84 @@ describe("injection shapes", () => {
     await throughProxy(gw.origin, {
       url: upstream.url("/v1/messages"),
       token: cx.ids.sessionToken,
-      headers: { authorization: "Bearer client-supplied-token" },
+      headers: {
+        authorization: "Bearer client-supplied-token",
+        "anthropic-beta": "claude-code-20250219",
+      },
     });
 
     const [seen] = await upstream.waitForRequests(1);
     expect(seen?.header("x-api-key")).toBe(SECRET);
+    // An API key takes no OAuth flag: the agent's betas go through as sent.
+    expect(seen?.header("anthropic-beta")).toBe("claude-code-20250219");
     // The removal is the half that matters and the only place anywhere in the
     // gateway that deletes a client header. Leaving the client's own
     // authorization in place makes Anthropic reject the request outright.
     expect(seen?.header("authorization")).toBeUndefined();
   });
+
+  // Anthropic reads an OAuth token only as a bearer beside `anthropic-beta:
+  // oauth-2025-04-20`. It goes on that way whatever placeholder the agent
+  // sent (an `x-api-key` one, a bearer of its own, both or none): the
+  // agent's `x-api-key` goes, and the flag joins the agent's own betas.
+  const OAUTH_CLIENTS: ReadonlyArray<
+    readonly [string, Readonly<Record<string, string>>, string]
+  > = [
+    [
+      "an x-api-key placeholder",
+      { "x-api-key": "placeholder", "anthropic-beta": "claude-code-20250219" },
+      "claude-code-20250219,oauth-2025-04-20",
+    ],
+    [
+      "a bearer of its own",
+      {
+        authorization: "Bearer client-supplied-token",
+        "anthropic-beta": "claude-code-20250219",
+      },
+      "claude-code-20250219,oauth-2025-04-20",
+    ],
+    [
+      "both",
+      {
+        "x-api-key": "placeholder",
+        authorization: "Bearer client-supplied-token",
+      },
+      "oauth-2025-04-20",
+    ],
+    ["neither", {}, "oauth-2025-04-20"],
+  ];
+  for (const [client, headers, beta] of OAUTH_CLIENTS) {
+    scenario(
+      `an Anthropic OAuth token goes on as a bearer with its flag: ${client}`,
+      async (cx) => {
+        const upstream = await cx.upstream();
+        await cx.seed({
+          permitAll: true,
+          secrets: [
+            {
+              type: "anthropic",
+              hostPattern: "127.0.0.1",
+              value: "sk-ant-oat01-e2e-proxy",
+            },
+          ],
+        });
+        const gw = await cx.startGateway();
+
+        await throughProxy(gw.origin, {
+          url: upstream.url("/v1/messages"),
+          token: cx.ids.sessionToken,
+          headers,
+        });
+
+        const [seen] = await upstream.waitForRequests(1);
+        expect(seen?.header("authorization")).toBe(
+          "Bearer sk-ant-oat01-e2e-proxy",
+        );
+        expect(seen?.header("x-api-key")).toBeUndefined();
+        expect(seen?.header("anthropic-beta")).toBe(beta);
+      },
+    );
+  }
 
   // The regression guard for a production bug: an org-scoped API key and a
   // workspace-scoped OAuth token both reached one session. They write DIFFERENT
@@ -196,10 +264,10 @@ describe("injection shapes", () => {
   // API-key rule ran first, set `x-api-key` and removed `authorization`, and
   // the workspace OAuth rule (a replace-if-present) then had nothing to
   // replace. The workspace's own choice of credential was silently swapped for
-  // the org's, and Anthropic 400'd the resulting `/v1/models` calls. Only the
-  // workspace one may survive.
+  // the org's, and Anthropic 400'd the resulting `/v1/models` calls. The
+  // workspace one is the default, and a request naming no key gets it alone.
   scenario(
-    "collapses two Anthropic credentials to the workspace one",
+    "the workspace's Anthropic key goes on over the organization's",
     async (cx) => {
       const upstream = await cx.upstream();
       await cx.seed({
@@ -224,8 +292,7 @@ describe("injection shapes", () => {
       await throughProxy(gw.origin, {
         url: upstream.url("/v1/models"),
         token: cx.ids.sessionToken,
-        // An OAuth credential injects via ReplaceHeader, which only fires when
-        // the header is already present, the shape a real Anthropic SDK sends.
+        // The agent's own bearer, the shape a real Anthropic SDK sends.
         headers: { authorization: "Bearer client-supplied-token" },
       });
 

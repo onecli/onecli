@@ -31,7 +31,7 @@ export const AuthKeysTableHead = ({ canRevoke }: AuthKeysTableHeadProps) => (
       <TableHead className={cn("w-32", AUTH_KEYS_SHOWN.lastUsed)}>
         Last used
       </TableHead>
-      <TableHead className="w-32">Expires</TableHead>
+      <TableHead className="w-32">Ends</TableHead>
       {canRevoke ? (
         <TableHead className="w-24">
           <span className="sr-only">Actions</span>

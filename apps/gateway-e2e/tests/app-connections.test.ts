@@ -81,7 +81,7 @@ describe("app connection resolution", () => {
     // an error and the request continues on the secret's rules alone —
     // reaching the policy engine, which blocks it. Before #722 this was a 409.
     expect(res.status).toBe(403);
-    expect(res.json()).toMatchObject({
+    expect(res.gatewayAnswer()).toMatchObject({
       error: "blocked_by_policy",
       rule_name: "block-gmail",
     });
@@ -115,7 +115,7 @@ describe("app connection resolution", () => {
     // above. This pair is the whole of #722's behavior change.
     expect(res.status).toBe(409);
     expect(res.header("x-should-retry")).toBe("false");
-    const body = res.json() as {
+    const body = res.gatewayAnswer() as {
       error: string;
       header: string;
       example: string;
@@ -148,7 +148,7 @@ describe("app connection resolution", () => {
     // An explicit override that names nothing is an error rather than a silent
     // fallback to the ambiguous set.
     expect(res.status).toBe(404);
-    expect(res.json()).toMatchObject({ error: "service_not_found" });
+    expect(res.gatewayAnswer()).toMatchObject({ error: "service_not_found" });
   });
 
   scenario("binds decisions to the winning connection", async (cx) => {
@@ -172,7 +172,7 @@ describe("app connection resolution", () => {
     // Via connection 0 the per-connection block decides…
     const viaWork = await send(`${cx.ids.vault}-conn-0`);
     expect(viaWork.status).toBe(403);
-    expect(viaWork.json()).toMatchObject({
+    expect(viaWork.gatewayAnswer()).toMatchObject({
       error: "blocked_by_policy",
       rule_name: "block-work-gmail",
     });
@@ -180,7 +180,7 @@ describe("app connection resolution", () => {
     // …via the same-provider sibling it does NOT bind — the backstop decides.
     const viaSibling = await send(`${cx.ids.vault}-conn-1`);
     expect(viaSibling.status).toBe(403);
-    expect(viaSibling.json()).toMatchObject({
+    expect(viaSibling.gatewayAnswer()).toMatchObject({
       error: "blocked_by_policy",
       rule_name: "backstop-block-gmail",
     });
@@ -206,13 +206,13 @@ describe("app connection resolution", () => {
 
     const viaWork = await send(`${cx.ids.vault}-conn-0`);
     expect(viaWork.status).toBe(403);
-    expect(viaWork.json()).toMatchObject({
+    expect(viaWork.gatewayAnswer()).toMatchObject({
       rule_name: "block-work-gmail",
     });
 
     const viaSibling = await send(`${cx.ids.vault}-conn-1`);
     expect(viaSibling.status).toBe(403);
-    expect(viaSibling.json()).toMatchObject({
+    expect(viaSibling.gatewayAnswer()).toMatchObject({
       rule_name: "backstop-block-gmail",
     });
   });
@@ -233,7 +233,7 @@ describe("app connection resolution", () => {
     });
 
     expect(res.status).toBe(409);
-    expect(res.json()).toMatchObject({ error: "multiple_services" });
+    expect(res.gatewayAnswer()).toMatchObject({ error: "multiple_services" });
   });
 
   scenario("records a host-gated mismatch with the bound host", async (cx) => {
@@ -278,7 +278,7 @@ describe("app connection resolution", () => {
     // The block decides the response (the mismatch is a soft signal, never a
     // pre-forward refusal of its own) …
     expect(res.status).toBe(403);
-    expect(res.json()).toMatchObject({
+    expect(res.gatewayAnswer()).toMatchObject({
       error: "blocked_by_policy",
       rule_name: "block-wrong-tenant",
     });
@@ -338,11 +338,11 @@ describe("app connection resolution", () => {
   const expectIncidentExplained = (res: {
     status: number;
     header(name: string): string | undefined;
-    json(): unknown;
+    gatewayAnswer(): unknown;
   }) => {
     expect(res.status).toBe(421);
     expect(res.header("x-should-retry")).toBe("false");
-    const body = res.json() as {
+    const body = res.gatewayAnswer() as {
       error: string;
       requested_host: string;
       provider: string;
@@ -423,7 +423,7 @@ describe("app connection resolution", () => {
       });
 
       expect(res.status).toBe(421);
-      const body = res.json() as {
+      const body = res.gatewayAnswer() as {
         error: string;
         provider: string;
         message: string;

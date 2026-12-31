@@ -1,5 +1,6 @@
 import type { AppDefinition } from "./types";
 import {
+  GOOGLE_SCOPE,
   buildGoogleAuthUrl,
   exchangeGoogleCode,
   googleConfigFields,
@@ -49,6 +50,12 @@ export const googleDrive: AppDefinition = {
         access: "read",
       },
     ],
+    // Either permission reads (the app's own files, or all of them). Only
+    // the app-files one writes.
+    toolScopes: {
+      read: [`${GOOGLE_SCOPE}drive.readonly`, `${GOOGLE_SCOPE}drive.file`],
+      write: [`${GOOGLE_SCOPE}drive.file`],
+    },
     buildAuthUrl: buildGoogleAuthUrl,
     exchangeCode: exchangeGoogleCode,
   },

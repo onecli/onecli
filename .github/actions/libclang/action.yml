@@ -1,0 +1,26 @@
+name: libclang for bindgen
+description: >-
+  Makes sure bindgen can load libclang: uses the one on the runner image when
+  it is there, and installs it only when it is not.
+
+runs:
+  using: composite
+  steps:
+    - name: libclang for bindgen
+      shell: bash
+      run: |
+        # pg_query (the gateway's SQL parser) runs bindgen at build time.
+        # bindgen loads the newest libclang there is, which reads its own
+        # clang's headers (stddef.h and the rest). The runner image has both,
+        # so there is nothing to download.
+        shopt -s nullglob
+        # libclang.so or libclang-21.so.21. libclang-cpp is another library.
+        libs=(/usr/lib/llvm-*/lib/libclang.so* /usr/lib/llvm-*/lib/libclang-[0-9]*.so*)
+        newest=$(printf '%s\n' "${libs[@]}" | sort -V | tail -n 1)
+        if [[ -n "$newest" ]] && compgen -G "${newest%/*}/clang/*/include/stddef.h" > /dev/null; then
+          echo "libclang is on the image: $newest"
+          exit 0
+        fi
+        echo "no libclang with its headers on the image: installing it"
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq --no-install-recommends libclang-dev clang

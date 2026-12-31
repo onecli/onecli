@@ -1,16 +1,22 @@
 // @vitest-environment jsdom
 import { act, renderHook, waitFor } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  QueryClient,
+  QueryClientProvider,
+  focusManager,
+} from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type {
-  PairInput,
-  SourceProvider,
-  SourceStatus,
-} from "@/lib/api/gateway-sources";
 import { queryKeysFor } from "@/lib/api/keys";
 import type { V2Page } from "@/lib/api/v2-client";
-import type { VaultSource } from "@/lib/api/v2-sources";
+import type {
+  EntriesQuery,
+  SourceConnectInput,
+  SourceDetails,
+  SourceEntry,
+  VaultSource,
+} from "@/lib/api/v2-sources";
+import type { Vault } from "@/lib/api/v2-vaults";
 
 // Rendered without `ApiScopeProvider`: the keys of a page naming no scope.
 const queryKeys = queryKeysFor({});
@@ -21,53 +27,61 @@ vi.mock("sonner", () => ({
 
 const api = vi.hoisted(() => ({
   list: vi.fn<(vaultId: string) => Promise<V2Page<VaultSource>>>(),
-}));
-vi.mock("@/lib/api/v2-sources", () => api);
-
-const gateway = vi.hoisted(() => ({
-  status:
+  get: vi.fn<(id: string) => Promise<SourceDetails>>(),
+  connect:
     vi.fn<
-      (vaultId: string, provider: SourceProvider) => Promise<SourceStatus>
+      (vaultId: string, input: SourceConnectInput) => Promise<VaultSource>
     >(),
-  pair: vi.fn<(vaultId: string, input: PairInput) => Promise<void>>(),
-  unpair: vi.fn<(vaultId: string, provider: SourceProvider) => Promise<void>>(),
+  disconnect: vi.fn<(id: string) => Promise<void>>(),
+  entries:
+    vi.fn<(id: string, query?: EntriesQuery) => Promise<V2Page<SourceEntry>>>(),
+  check: vi.fn<(id: string, ref: string) => Promise<{ found: true }>>(),
 }));
-vi.mock("@/lib/api/gateway-sources", async (original) => ({
-  ...(await original<typeof import("@/lib/api/gateway-sources")>()),
-  ...gateway,
+vi.mock("@/lib/api/v2-sources", async (original) => ({
+  ...(await original<typeof import("@/lib/api/v2-sources")>()),
+  ...api,
 }));
 
-const { usePairSource, useSourceStatus, useSources, useUnpairSource } =
-  await import("./use-sources");
-const { GatewaySourceError } = await import("@/lib/api/gateway-sources");
+const vaultsApi = vi.hoisted(() => ({
+  get: vi.fn<(id: string) => Promise<Vault>>(),
+}));
+vi.mock("@/lib/api/v2-vaults", () => vaultsApi);
+
+const {
+  useCheckSource,
+  useConnectSource,
+  useDisconnectSource,
+  usePickableSources,
+  useSourceEntries,
+  useSources,
+} = await import("./use-sources");
 const { V2ApiError } = await import("@/lib/api/v2-client");
-const { toast } = await import("sonner");
+const { aVault } = await import("@/lib/screens/vaults/vault-fixtures");
 
 const TOKEN = "ops_planted-service-account-token-0123456789";
-const TYPED: PairInput = { provider: "onepassword", token: TOKEN };
 
 const source = (provider: string): VaultSource => ({
   id: `src-${provider}`,
   provider,
-  sessionsCanList: provider === "bitwarden",
   name: null,
   status: "paired",
+  capabilities: { browse: provider === "onepassword", search: false },
+  usedBy: 0,
+  sessionsCanList: false,
   lastConnectedAt: null,
   createdAt: "2026-11-04T10:00:00.000Z",
 });
 
-const refusal = (status: number) =>
+const refusal = (status: number, issue?: string) =>
   new V2ApiError({
     status,
     code: null,
     message: "no",
-    details: [],
+    details: issue ? [{ field: "ref", issue, message: "no" }] : [],
     requestId: "req-1",
   });
 
 const setup = () => {
-  // The app's own retry default is left out on purpose: the hooks set
-  // their own rule, and these tests check it.
   const client = new QueryClient({
     defaultOptions: { queries: { retryDelay: 0 } },
   });
@@ -77,250 +91,198 @@ const setup = () => {
   return { client, wrapper };
 };
 
-/** Everything the client holds, queries and mutations, as one text. */
-const held = (client: QueryClient): string =>
-  JSON.stringify({
-    queries: client
-      .getQueryCache()
-      .getAll()
-      .map((query) => ({ key: query.queryKey, state: query.state })),
-    mutations: client
-      .getMutationCache()
-      .getAll()
-      .map((mutation) => mutation.state),
-  });
-
 const k = () => queryKeys.v2;
 
-/** Seeds this vault's reads, another vault's, and reads of other kinds. */
-const seed = (client: QueryClient) => {
-  client.setQueryData(k().sources.list("v1"), { seeded: 1 });
-  client.setQueryData(k().sources.status("v1", "bitwarden"), { seeded: 1 });
-  client.setQueryData(k().sources.status("v1", "onepassword"), { seeded: 1 });
-  client.setQueryData(k().sources.list("v2"), { seeded: 1 });
-  client.setQueryData(k().sources.status("v2", "bitwarden"), { seeded: 1 });
-  client.setQueryData(k().vaults.list("", null), { seeded: 1 });
-  client.setQueryData(k().orgApps.list(), { seeded: 1 });
-  client.setQueryData(queryKeys.me(), { seeded: 1 });
-};
-
-const stale = (client: QueryClient, key: readonly unknown[]) =>
-  client.getQueryState(key)?.isInvalidated;
-
-const expectThisVaultStale = (client: QueryClient, is: boolean) => {
-  expect(stale(client, k().sources.list("v1"))).toBe(is);
-  expect(stale(client, k().sources.status("v1", "bitwarden"))).toBe(is);
-  expect(stale(client, k().sources.status("v1", "onepassword"))).toBe(is);
-};
-
-const expectOthersFresh = (client: QueryClient) => {
-  expect(stale(client, k().sources.list("v2"))).toBe(false);
-  expect(stale(client, k().sources.status("v2", "bitwarden"))).toBe(false);
-  expect(stale(client, k().vaults.list("", null))).toBe(false);
-  expect(stale(client, k().orgApps.list())).toBe(false);
-  expect(stale(client, queryKeys.me())).toBe(false);
-};
-
 afterEach(() => {
-  api.list.mockReset();
-  for (const fn of Object.values(gateway)) fn.mockReset();
-  vi.mocked(toast.success).mockClear();
-  vi.mocked(toast.error).mockClear();
+  for (const fn of Object.values(api)) fn.mockReset();
+  vaultsApi.get.mockReset();
 });
 
 describe("useSources", () => {
-  it("is pending, then holds the vault's one page under that vault's key", async () => {
+  it("holds the vault's one page under that vault's key", async () => {
     api.list.mockResolvedValue({
       data: [source("bitwarden")],
       nextCursor: null,
     });
     const { client, wrapper } = setup();
     const { result } = renderHook(() => useSources("v1"), { wrapper });
-    expect(result.current.isPending).toBe(true);
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
-    expect(result.current.data).toEqual([source("bitwarden")]);
-    expect(api.list).toHaveBeenCalledTimes(1);
     expect(api.list).toHaveBeenCalledWith("v1");
     expect(client.getQueryData(k().sources.list("v1"))).toEqual([
       source("bitwarden"),
     ]);
-    expect(client.getQueryData(k().sources.list("v2"))).toBeUndefined();
   });
 
-  it("asks nothing while it is held back, and asks once it is let go", async () => {
-    api.list.mockResolvedValue({ data: [], nextCursor: null });
+  it("asks nothing while it is held back", () => {
     const { wrapper } = setup();
-    const { result, rerender } = renderHook(
-      ({ enabled }: { enabled: boolean }) => useSources("v1", { enabled }),
-      { wrapper, initialProps: { enabled: false } },
-    );
-    expect(result.current.fetchStatus).toBe("idle");
+    renderHook(() => useSources("v1", { enabled: false }), { wrapper });
     expect(api.list).not.toHaveBeenCalled();
-    rerender({ enabled: true });
-    await waitFor(() => expect(result.current.isSuccess).toBe(true));
-    expect(api.list).toHaveBeenCalledTimes(1);
-  });
-
-  it("does not ask again after a refusal", async () => {
-    api.list.mockRejectedValue(refusal(403));
-    const { wrapper } = setup();
-    const { result } = renderHook(() => useSources("v1"), { wrapper });
-    await waitFor(() => expect(result.current.isError).toBe(true));
-    expect(api.list).toHaveBeenCalledTimes(1);
-  });
-
-  it("asks once more after a server error", async () => {
-    api.list.mockRejectedValue(refusal(500));
-    const { wrapper } = setup();
-    const { result } = renderHook(() => useSources("v1"), { wrapper });
-    await waitFor(() => expect(result.current.isError).toBe(true));
-    expect(api.list).toHaveBeenCalledTimes(2);
   });
 });
 
-describe("useSourceStatus", () => {
-  it("asks the gateway about its vault and its password manager, under their own key", async () => {
-    gateway.status.mockResolvedValue({ paired: true, reachable: true });
-    const { client, wrapper } = setup();
-    const { result } = renderHook(() => useSourceStatus("v1", "bitwarden"), {
+describe("usePickableSources", () => {
+  it("gives a manager the vault's known sources", async () => {
+    vaultsApi.get.mockResolvedValue(aVault({ id: "v1", canManage: true }));
+    api.list.mockResolvedValue({
+      data: [source("onepassword"), source("hashicorp")],
+      nextCursor: null,
+    });
+    const { wrapper } = setup();
+    const { result } = renderHook(() => usePickableSources("v1"), {
       wrapper,
     });
-    await waitFor(() => expect(result.current.isSuccess).toBe(true));
-    expect(gateway.status).toHaveBeenCalledTimes(1);
-    expect(gateway.status).toHaveBeenCalledWith("v1", "bitwarden");
-    expect(client.getQueryData(k().sources.status("v1", "bitwarden"))).toEqual({
-      paired: true,
-      reachable: true,
-    });
-    expect(
-      client.getQueryData(k().sources.status("v1", "onepassword")),
-    ).toBeUndefined();
-    expect(
-      client.getQueryData(k().sources.status("v2", "bitwarden")),
-    ).toBeUndefined();
+    // A provider this build has no picker for is left out.
+    await waitFor(() =>
+      expect(result.current).toEqual([source("onepassword")]),
+    );
   });
 
-  it("asks nothing while it is held back", async () => {
+  it("gives none, and reads none, to a person who cannot manage the vault", async () => {
+    vaultsApi.get.mockResolvedValue(aVault({ id: "v1", canManage: false }));
+    const { wrapper } = setup();
+    const { result } = renderHook(() => usePickableSources("v1"), {
+      wrapper,
+    });
+    await waitFor(() => expect(vaultsApi.get).toHaveBeenCalled());
+    expect(result.current).toEqual([]);
+    expect(api.list).not.toHaveBeenCalled();
+  });
+
+  it("gives none, and reads nothing, with no vault", () => {
+    const { wrapper } = setup();
+    const { result } = renderHook(() => usePickableSources(undefined), {
+      wrapper,
+    });
+    expect(result.current).toEqual([]);
+    expect(vaultsApi.get).not.toHaveBeenCalled();
+  });
+});
+
+describe("useSourceEntries", () => {
+  it("asks under the parent by the search, and pages on", async () => {
+    const entry = (id: string): SourceEntry => ({
+      id,
+      kind: "item",
+      name: id,
+      detail: "Login",
+      ref: null,
+    });
+    api.entries
+      .mockResolvedValueOnce({ data: [entry("a")], nextCursor: "c2" })
+      .mockResolvedValueOnce({ data: [entry("b")], nextCursor: null });
     const { wrapper } = setup();
     const { result } = renderHook(
-      () => useSourceStatus("v1", "bitwarden", { enabled: false }),
+      () => useSourceEntries("v1", "s1", { parent: "vault-1", search: "op" }),
       { wrapper },
     );
-    expect(result.current.fetchStatus).toBe("idle");
-    expect(gateway.status).not.toHaveBeenCalled();
-  });
-
-  it("does not ask again on its own after a failure", async () => {
-    gateway.status.mockRejectedValue(new GatewaySourceError("unreachable"));
-    const { wrapper } = setup();
-    const { result } = renderHook(() => useSourceStatus("v1", "bitwarden"), {
-      wrapper,
+    await waitFor(() => expect(result.current.hasNextPage).toBe(true));
+    expect(api.entries).toHaveBeenCalledWith("s1", {
+      parent: "vault-1",
+      search: "op",
+      cursor: undefined,
     });
-    await waitFor(() => expect(result.current.isError).toBe(true));
-    expect(gateway.status).toHaveBeenCalledTimes(1);
-  });
-});
-
-describe("usePairSource", () => {
-  it("pairs with its vault and says so", async () => {
-    gateway.pair.mockResolvedValue(undefined);
-    const { wrapper } = setup();
-    const { result } = renderHook(() => usePairSource("v1"), { wrapper });
-    await act(async () => {
-      await result.current.mutateAsync(TYPED);
+    await act(() => result.current.fetchNextPage());
+    expect(api.entries).toHaveBeenLastCalledWith("s1", {
+      parent: "vault-1",
+      search: "op",
+      cursor: "c2",
     });
-    expect(gateway.pair).toHaveBeenCalledTimes(1);
-    expect(gateway.pair).toHaveBeenCalledWith("v1", TYPED);
-    expect(toast.success).toHaveBeenCalledWith("1Password connected");
-    expect(JSON.stringify(vi.mocked(toast.success).mock.calls)).not.toContain(
-      TOKEN,
+    await waitFor(() =>
+      expect(
+        result.current.data?.pages.flatMap((p) => p.data).map((e) => e.id),
+      ).toEqual(["a", "b"]),
     );
   });
 
-  it("marks this vault's reads stale, and no other vault's or kind's", async () => {
-    gateway.pair.mockResolvedValue(undefined);
-    const { client, wrapper } = setup();
-    seed(client);
-    const { result } = renderHook(() => usePairSource("v1"), { wrapper });
-    await act(async () => {
-      await result.current.mutateAsync(TYPED);
-    });
-    expectThisVaultStale(client, true);
-    expectOthersFresh(client);
-  });
-
-  it("keeps what was typed nowhere once the call is let go", async () => {
-    gateway.pair.mockResolvedValue(undefined);
-    const { client, wrapper } = setup();
-    const { result } = renderHook(() => usePairSource("v1"), { wrapper });
-    await act(async () => {
-      await result.current.mutateAsync(TYPED);
-    });
-    // The positive control: while the hook still shows the finished call,
-    // what was typed is there to be found.
-    expect(held(client)).toContain(TOKEN);
-    act(() => result.current.reset());
-    await waitFor(() => expect(held(client)).not.toContain(TOKEN));
-  });
-
-  it("keeps what was typed nowhere once its screen is gone", async () => {
-    gateway.pair.mockResolvedValue(undefined);
-    const { client, wrapper } = setup();
-    const { result, unmount } = renderHook(() => usePairSource("v1"), {
-      wrapper,
-    });
-    await act(async () => {
-      await result.current.mutateAsync(TYPED);
-    });
-    unmount();
-    await waitFor(() => expect(held(client)).not.toContain(TOKEN));
-  });
-
-  it("on a failure: no toast, nothing stale, the error kept", async () => {
-    gateway.pair.mockRejectedValue(new GatewaySourceError("rejected"));
-    const { client, wrapper } = setup();
-    seed(client);
-    const { result } = renderHook(() => usePairSource("v1"), { wrapper });
-    await act(async () => {
-      await result.current.mutateAsync(TYPED).catch(() => undefined);
-    });
+  it("never asks twice on its own, so a person approves once", async () => {
+    api.entries.mockRejectedValue(refusal(503));
+    const { wrapper } = setup();
+    const { result } = renderHook(
+      () => useSourceEntries("v1", "s1", { parent: null, search: "x.com" }),
+      { wrapper },
+    );
     await waitFor(() => expect(result.current.isError).toBe(true));
-    expect(result.current.error).toBeInstanceOf(GatewaySourceError);
-    expect(toast.success).not.toHaveBeenCalled();
-    expect(toast.error).not.toHaveBeenCalled();
-    expectThisVaultStale(client, false);
-    expectOthersFresh(client);
+    expect(api.entries).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks again neither on coming back to the tab nor on going back to a level", async () => {
+    api.entries.mockResolvedValue({ data: [], nextCursor: null });
+    const { wrapper } = setup();
+    const useRead = () =>
+      useSourceEntries("v1", "s1", { parent: null, search: "x.com" });
+    const first = renderHook(useRead, { wrapper });
+    await waitFor(() => expect(first.result.current.isSuccess).toBe(true));
+    // The person was away approving in Bitwarden, and comes back.
+    act(() => {
+      focusManager.setFocused(false);
+      focusManager.setFocused(true);
+    });
+    first.unmount();
+    // A level seen a moment ago, opened again.
+    const again = renderHook(useRead, { wrapper });
+    expect(again.result.current.isSuccess).toBe(true);
+    focusManager.setFocused(undefined);
+    expect(api.entries).toHaveBeenCalledTimes(1);
   });
 });
 
-describe("useUnpairSource", () => {
-  it("unpairs from its vault, says so and marks this vault stale", async () => {
-    gateway.unpair.mockResolvedValue(undefined);
+describe("writes", () => {
+  it("connects, keeps what was typed nowhere, and reads only this vault again", async () => {
+    api.connect.mockResolvedValue(source("onepassword"));
     const { client, wrapper } = setup();
-    seed(client);
-    const { result } = renderHook(() => useUnpairSource("v1"), { wrapper });
-    await act(async () => {
-      await result.current.mutateAsync("bitwarden");
-    });
-    expect(gateway.unpair).toHaveBeenCalledTimes(1);
-    expect(gateway.unpair).toHaveBeenCalledWith("v1", "bitwarden");
-    expect(toast.success).toHaveBeenCalledWith("Bitwarden disconnected");
-    expectThisVaultStale(client, true);
-    expectOthersFresh(client);
+    client.setQueryData(k().sources.list("v1"), []);
+    client.setQueryData(k().sources.list("v2"), []);
+    const { result } = renderHook(() => useConnectSource("v1"), { wrapper });
+    await act(() =>
+      result.current.mutateAsync({
+        provider: "onepassword",
+        serviceAccountToken: TOKEN,
+      }),
+    );
+    expect(client.getQueryState(k().sources.list("v1"))?.isInvalidated).toBe(
+      true,
+    );
+    expect(client.getQueryState(k().sources.list("v2"))?.isInvalidated).toBe(
+      false,
+    );
+    act(() => result.current.reset());
+    await waitFor(() =>
+      expect(
+        JSON.stringify(
+          client
+            .getMutationCache()
+            .getAll()
+            .map((m) => m.state),
+        ),
+      ).not.toContain(TOKEN),
+    );
   });
 
-  it("on a failure: no toast, nothing stale", async () => {
-    gateway.unpair.mockRejectedValue(new GatewaySourceError("failed"));
-    const { client, wrapper } = setup();
-    seed(client);
-    const { result } = renderHook(() => useUnpairSource("v1"), { wrapper });
-    await act(async () => {
-      await result.current.mutateAsync("bitwarden").catch(() => undefined);
+  it("disconnects by the source's id", async () => {
+    api.disconnect.mockResolvedValue(undefined);
+    const { wrapper } = setup();
+    const { result } = renderHook(() => useDisconnectSource("v1"), {
+      wrapper,
     });
-    await waitFor(() => expect(result.current.isError).toBe(true));
-    expect(toast.success).not.toHaveBeenCalled();
-    expect(toast.error).not.toHaveBeenCalled();
-    expectThisVaultStale(client, false);
-    expectOthersFresh(client);
+    await act(() => result.current.mutateAsync(source("bitwarden")));
+    expect(api.disconnect).toHaveBeenCalledWith("src-bitwarden");
+  });
+
+  it.each([
+    [null, "found"],
+    [refusal(422, "not_found"), "not_found"],
+    [refusal(422, "not_header_safe"), "not_header_safe"],
+    [refusal(409, "not_connected"), "not_connected"],
+    [refusal(429), "rate_limited"],
+    [refusal(503), "unavailable"],
+  ] as const)("a check answered %o reads %s", async (error, result) => {
+    if (error) api.check.mockRejectedValue(error);
+    else api.check.mockResolvedValue({ found: true });
+    const { wrapper } = setup();
+    const hook = renderHook(() => useCheckSource("s1"), { wrapper });
+    await expect(hook.result.current.mutateAsync("op://v/i/f")).resolves.toBe(
+      result,
+    );
+    expect(api.check).toHaveBeenCalledWith("s1", "op://v/i/f");
   });
 });

@@ -3,13 +3,14 @@
 import {
   useInfiniteQuery,
   useMutation,
+  useQuery,
   useQueryClient,
   type QueryClient,
 } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { useQueryKeys } from "@/hooks/use-query-keys";
 import type { QueryKeys } from "@/lib/api/keys";
-import { firstPage } from "@/lib/api/pagination";
+import { fetchAllPages, firstPage } from "@/lib/api/pagination";
 import {
   listDevices,
   renameDevice,
@@ -32,6 +33,28 @@ export const useDevices = () => {
     queryFn: ({ pageParam }) => listDevices(pageParam),
     initialPageParam: firstPage(),
     getNextPageParam: (last) => last.nextCursor,
+    retry: retryUnlessRefused,
+  });
+};
+
+/** Every one of the person's devices, page after page, up to 1000. */
+export const listAllDevices = (): Promise<Device[]> =>
+  fetchAllPages((cursor) => listDevices(cursor ?? null, 100), 1000);
+
+/**
+ * Whether one of the person's devices is signed in to this organization:
+ * then `onecli login` was run on a computer of theirs, and My computer
+ * needs only its one command.
+ */
+export const useSignedInDevice = (orgId: string) => {
+  const queryKeys = useQueryKeys();
+  return useQuery({
+    queryKey: queryKeys.v2.devices.signedIn(),
+    queryFn: async () =>
+      (await listAllDevices()).some(
+        (device) =>
+          device.status === "signed_in" && device.organization.id === orgId,
+      ),
     retry: retryUnlessRefused,
   });
 };

@@ -15,13 +15,10 @@ const api = vi.hoisted(() => ({
   getCliConnectOptions: vi.fn<(code?: string) => Promise<CliConnectOptions>>(),
   confirmCliSession:
     vi.fn<(code: string, organizationId: string) => Promise<CliConfirmation>>(),
-  confirmIdentity:
-    vi.fn<(organizationId: string, password: string) => Promise<void>>(),
 }));
 vi.mock("./api", () => api);
 
-const { useCliConnectOptions, useConfirmCliSession, useConfirmIdentity } =
-  await import("./hooks");
+const { useCliConnectOptions, useConfirmCliSession } = await import("./hooks");
 
 const OPTIONS: CliConnectOptions = {
   organizations: [{ id: "org-1", name: "Acme" }],
@@ -41,7 +38,6 @@ const setup = () => {
 afterEach(() => {
   api.getCliConnectOptions.mockReset();
   api.confirmCliSession.mockReset();
-  api.confirmIdentity.mockReset();
 });
 
 describe("the connect screen's read", () => {
@@ -88,17 +84,6 @@ describe("the connect screen's writes", () => {
       result.current.mutateAsync({ code: "the-code", organizationId: "org-1" }),
     ).resolves.toEqual({ firstRunVaultId: "vault-1" });
     expect(api.confirmCliSession.mock.calls).toEqual([["the-code", "org-1"]]);
-  });
-
-  it("confirms it is you with the organization first and the password second", async () => {
-    api.confirmIdentity.mockResolvedValue(undefined);
-    const { wrapper } = setup();
-    const { result } = renderHook(() => useConfirmIdentity(), { wrapper });
-    await result.current.mutateAsync({
-      organizationId: "org-1",
-      password: "a-password",
-    });
-    expect(api.confirmIdentity.mock.calls).toEqual([["org-1", "a-password"]]);
   });
 
   it("gives the screen the refusal as it was thrown", async () => {

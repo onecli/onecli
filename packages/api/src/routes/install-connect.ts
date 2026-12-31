@@ -30,7 +30,9 @@ import { getSelfUrl } from "../providers";
  *
  * `agent.env` is sourced by a shell, so every value put in it is checked
  * against a strict set of characters first: here for what is baked in, and
- * in the script for the token and the folder.
+ * in the script for the token and the folder. Last in it are the git and gh
+ * settings ({@link GIT_CONFIG_LINES}), fixed text a test holds to the same
+ * characters.
  */
 
 export interface ConnectScriptInput {
@@ -65,6 +67,54 @@ const ROOTS_PATH_PATTERN = /^\/[A-Za-z0-9._/-]+$/;
 const API_URL_PATTERN =
   /^https?:\/\/[A-Za-z0-9._-]+(:\d+)?(\/[A-Za-z0-9._/-]*)?$/;
 const ADDRESS_PATTERN = /^[A-Za-z0-9.-]+:\d+$/;
+
+/**
+ * What git and gh need to go through the gateway, written last into
+ * agent.env. The same text and values as the CLI (internal/sessionenv), and
+ * the values the SDKs' session env gives a fresh sandbox.
+ *
+ * - gh refuses to call without a token of its own. `GH_TOKEN` is a
+ *   placeholder the gateway replaces with the session's credential.
+ * - GitHub's SSH addresses become https ones ({@link GIT_REWRITES}): SSH
+ *   never reaches the gateway, and an agent holds no SSH key. Only the
+ *   address changes, so an https remote works as before.
+ */
+export const GH_TOKEN_PLACEHOLDER = "onecli-gateway-placeholder";
+
+/** Each rewrite as git's setting and its value, in order. */
+export const GIT_REWRITES: readonly (readonly [string, string])[] = [
+  ["url.https://github.com/.insteadOf", "git@github.com:"],
+  ["url.https://github.com/.insteadOf", "ssh://git@github.com/"],
+  ["url.https://gist.github.com/.insteadOf", "git@gist.github.com:"],
+  ["url.https://gist.github.com/.insteadOf", "ssh://git@gist.github.com/"],
+];
+
+/**
+ * The lines of agent.env that give git {@link GIT_REWRITES} through its
+ * environment (`GIT_CONFIG_COUNT`, `_KEY_n`, `_VALUE_n`, git 2.31 and
+ * later). A shell may already pass settings this way, such as a
+ * container's `safe.directory`, so the rewrites go after them. A shell
+ * started from one that read the file has them already, and
+ * `ONECLI_GIT_CONFIG_AT` (where they start) tells it to add nothing. A
+ * count that is not 1 to 999 is taken as none.
+ */
+export const GIT_CONFIG_LINES: readonly string[] = [
+  "# git: GitHub's SSH addresses become https (git 2.31 and later), after any",
+  "# GIT_CONFIG_* settings this shell already has. Added once: a shell started",
+  "# from this one already has them.",
+  'if [ -z "${ONECLI_GIT_CONFIG_AT-}" ]; then',
+  "  case ${GIT_CONFIG_COUNT-} in",
+  "    [1-9] | [1-9][0-9] | [1-9][0-9][0-9]) ONECLI_GIT_CONFIG_AT=$GIT_CONFIG_COUNT ;;",
+  "    *) ONECLI_GIT_CONFIG_AT=0 ;;",
+  "  esac",
+  "  export ONECLI_GIT_CONFIG_AT",
+  ...GIT_REWRITES.flatMap(([key, value], i) => [
+    `  export "GIT_CONFIG_KEY_$((ONECLI_GIT_CONFIG_AT + ${i}))=${key}"`,
+    `  export "GIT_CONFIG_VALUE_$((ONECLI_GIT_CONFIG_AT + ${i}))=${value}"`,
+  ]),
+  `  export GIT_CONFIG_COUNT=$((ONECLI_GIT_CONFIG_AT + ${GIT_REWRITES.length}))`,
+  "fi",
+];
 
 /**
  * The script's text. Throws when a value to bake in is not plainly safe
@@ -322,6 +372,10 @@ PROXY="$SCHEME://x:$TOKEN@$ADDRESS"
   say "export PGSSLROOTCERT='$BUNDLE_FILE'"
   say "export AWS_CA_BUNDLE='$BUNDLE_FILE'"
   say "export DENO_CERT='$BUNDLE_FILE'"
+  say "export GH_TOKEN='${GH_TOKEN_PLACEHOLDER}'"
+  cat <<'ONECLI_GIT'
+${GIT_CONFIG_LINES.join("\n")}
+ONECLI_GIT
 } >"$ENV_FILE.new"
 chmod 600 "$ENV_FILE.new"
 mv "$ENV_FILE.new" "$ENV_FILE"

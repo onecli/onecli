@@ -208,6 +208,7 @@ const reset = async () => {
   await db.idempotencyKey.deleteMany({ where: { organizationId: orgs } });
   await db.agentSession.deleteMany({ where: { organizationId: orgs } });
   await db.secret.deleteMany({ where: { organizationId: orgs } });
+  await db.appConnection.deleteMany({ where: { organizationId: orgs } });
   await db.identity.deleteMany({ where: { organizationId: orgs } });
   await db.managingKey.deleteMany({ where: { organizationId: orgs } });
   await db.workspace.deleteMany({ where: { organizationId: orgs } });
@@ -246,10 +247,6 @@ describe.skipIf(!PROOF_URL)("machine routes (real PostgreSQL)", () => {
         },
       },
       {
-        sessionFreshness: {
-          lastConfirmedAt: async () => new Date(Date.now() - 1_000),
-          confirm: async () => "unsupported",
-        },
         hooks: { accessCheck: membershipAccessCheck },
       },
     );
@@ -470,6 +467,7 @@ describe.skipIf(!PROOF_URL)("machine routes (real PostgreSQL)", () => {
       expect(made.json.createdBy).toEqual({
         person: `${OWNER}@example.com`,
         keyName: "terraform",
+        left: false,
       });
       expect(JSON.stringify(made.json)).not.toContain(String(key.json.id));
     });
@@ -742,9 +740,8 @@ describe.skipIf(!PROOF_URL)("machine routes (real PostgreSQL)", () => {
   });
 
   describe("auth keys", () => {
-    it("makes one, shown once, that ends in 90 days unless told", async () => {
+    it("makes one, shown once, with no end", async () => {
       const id = await makeIdentity();
-      const before = Date.now();
       const made = await call(
         as(MANAGER),
         "POST",
@@ -763,19 +760,14 @@ describe.skipIf(!PROOF_URL)("machine routes (real PostgreSQL)", () => {
       expect(String(made.json.key)).toMatch(
         /^oc_auth_[A-Za-z0-9]{12}_[A-Za-z0-9_-]{43}$/,
       );
-      const end = new Date(String(made.json.expiresAt)).getTime();
-      expect(end).toBeGreaterThanOrEqual(before + 90 * DAY);
-      expect(end).toBeLessThanOrEqual(Date.now() + 90 * DAY);
-
-      const short = await call(
-        as(MANAGER),
-        "POST",
-        `/machines/${id}/auth-keys`,
-        { name: "one-day", expiresInDays: 1 },
-      );
-      expect(
-        new Date(String(short.json.expiresAt)).getTime(),
-      ).toBeLessThanOrEqual(Date.now() + DAY);
+      // It stops by itself after 90 days unused (lib/auth-key-life.ts).
+      expect(made.json.expiresAt).toBeNull();
+      await expect(
+        db.identityAuthKey.findUniqueOrThrow({
+          where: { id: String(made.json.id) },
+          select: { expiresAt: true },
+        }),
+      ).resolves.toEqual({ expiresAt: null });
 
       // Never the key again, and never its hash: not in a read, not in the
       // audit log.
@@ -798,28 +790,21 @@ describe.skipIf(!PROOF_URL)("machine routes (real PostgreSQL)", () => {
         metadata: { authKeyId: made.json.id, identityId: id, name: "nightly" },
       });
       const identity = await call(as(OWNER), "GET", `/machines/${id}`);
-      expect(identity.json.authKeyCount).toBe(2);
+      expect(identity.json.authKeyCount).toBe(1);
     });
 
-    it("always ends: no never, and 1 to 365 days", async () => {
+    it("takes no end: a body that names one is refused", async () => {
       const id = await makeIdentity();
-      for (const expiresInDays of [null, 0, 366, 1.5, "90"]) {
+      for (const expiresInDays of [null, 1, 90, 365]) {
         const res = await call(as(OWNER), "POST", `/machines/${id}/auth-keys`, {
           name: "x",
           expiresInDays,
         });
         expect([expiresInDays, res.status]).toEqual([expiresInDays, 422]);
       }
-      const longest = await call(
-        as(OWNER),
-        "POST",
-        `/machines/${id}/auth-keys`,
-        { name: "longest", expiresInDays: 365 },
-      );
-      expect(longest.status).toBe(201);
       expect(
         await db.identityAuthKey.count({ where: { identityId: id } }),
-      ).toBe(1);
+      ).toBe(0);
     });
 
     it("refuses an Idempotency-Key, so no copy of the key is stored", async () => {
@@ -1064,7 +1049,8 @@ describe.skipIf(!PROOF_URL)("machine routes (real PostgreSQL)", () => {
       expect(own.json).toEqual({
         identity: { id, kind: "machine", name: "ci-runner", vaultId: VAULT },
         organization: { id: ORG, name: ORG, slug: `${ORG}-slug` },
-        key: { id: keyId, name: "calling", expiresAt: expect.any(String) },
+        // A machine's key has no end: it stops after 90 days unused.
+        key: { id: keyId, name: "calling", expiresAt: null },
       });
       expect(JSON.stringify(own.json)).not.toContain("@example.com");
     });
@@ -1142,6 +1128,37 @@ describe.skipIf(!PROOF_URL)("machine routes (real PostgreSQL)", () => {
       });
       // And a person or an API key is not an identity.
       expect((await call(as(OWNER), "GET", "/identity")).status).toBe(401);
+    });
+
+    it("a key with no end works while used, and stops after 90 days unused", async () => {
+      const id = await makeIdentity();
+      const used = await makeAuthKey(id, "used");
+      const idle = await makeAuthKey(id, "idle");
+      const never = await makeAuthKey(id, "never used");
+      const ago = (days: number) => new Date(Date.now() - days * DAY);
+      const idleSince = ago(91);
+      const dated = (
+        keyId: string,
+        data: { createdAt?: Date; lastUsedAt?: Date | null; expiresAt?: Date },
+      ) => db.identityAuthKey.update({ where: { id: keyId }, data });
+      await dated(used.id, { createdAt: ago(400), lastUsedAt: ago(89) });
+      await dated(idle.id, { createdAt: ago(400), lastUsedAt: idleSince });
+      await dated(never.id, { createdAt: ago(91), lastUsedAt: null });
+      const status = async (token: string) =>
+        (await call(bearer(token), "GET", "/identity")).status;
+      expect(await status(used.token)).toBe(200);
+      expect(await status(idle.token)).toBe(401);
+      expect(await status(never.token)).toBe(401);
+      // A refused try never brings an idle key back.
+      await expect(
+        db.identityAuthKey.findUniqueOrThrow({
+          where: { id: idle.id },
+          select: { lastUsedAt: true },
+        }),
+      ).resolves.toEqual({ lastUsedAt: idleSince });
+      // A key made before keeps its end, and stops at it.
+      await dated(used.id, { expiresAt: ago(1) });
+      expect(await status(used.token)).toBe(401);
     });
 
     it("a machine's auth key cannot sign out as a device, and the old self-revoke is gone", async () => {
@@ -1324,6 +1341,42 @@ describe.skipIf(!PROOF_URL)("machine routes (real PostgreSQL)", () => {
         200,
       );
     });
+  });
+
+  // The page where an AWS key's permissions are set names its IAM user. The
+  // person who would change it there reads that, and a machine does not.
+  it("reads its vault's services without whose key each one is", async () => {
+    const SERVICE = `${P}aws`;
+    await db.appConnection.create({
+      data: {
+        id: SERVICE,
+        provider: "aws",
+        label: "Production",
+        credentials: "stored-value-7c2d",
+        metadata: { keyId: "AKIA...MPLE", iamUser: "dana" },
+        scope: "workspace",
+        workspaceId: VAULT,
+        organizationId: ORG,
+      },
+    });
+    const path = `/vaults/${VAULT}/services`;
+    const key = await makeAuthKey(await makeIdentity());
+    const read = await call(bearer(key.token), "GET", path);
+    expect(read.status).toBe(200);
+    expect(read.json.data).toMatchObject([
+      { id: SERVICE, name: "Production", keyPermissions: null },
+    ]);
+    expect(JSON.stringify(read.json)).not.toContain("dana");
+    // Control: a person reads the page.
+    const person = await call(as(MEMBER), "GET", path);
+    expect(person.json.data).toMatchObject([
+      {
+        id: SERVICE,
+        keyPermissions: {
+          page: expect.stringContaining("/users/details/dana"),
+        },
+      },
+    ]);
   });
 
   describe("a start that crosses a write on its identity", () => {

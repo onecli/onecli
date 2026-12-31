@@ -107,6 +107,7 @@ impl World {
                 session_id: Some(session.clone()),
                 session_name: None,
                 session_token: token,
+                unclaimed_until_ms: None,
             }),
             policy_host: HOST.to_string(),
             path: PATH.to_string(),
@@ -114,6 +115,9 @@ impl World {
             is_llm_host: false,
             winning_connection_id: None,
             injected_secret_ids: vec![key.clone()],
+            access_limit: None,
+            host: HOST.to_string(),
+            headers: hyper::HeaderMap::new(),
         };
         Self {
             org: org_id,
@@ -371,10 +375,13 @@ async fn open_call_check_pg_and_a_held_request_differ_only_on_ask() {
         policy_host: HOST,
         method: "GET",
         path: PATH,
+        body: policy::ConditionBody::None,
         has_injections: true,
         is_llm_host: false,
         winning_connection_id: None,
         injected_secret_ids: &carried,
+        approved_with: &[],
+        limited: crate::connect::HeldLimit::default(),
     };
     assert_eq!(release_check(&engine, &held).await, Release::Go);
     assert_eq!(world.check(&engine).await, Allowed::No);

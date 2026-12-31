@@ -95,6 +95,26 @@ where
     Box::pin(futures_util::stream::once(async move { Ok(head) }).chain(stream))
 }
 
+/// An upstream response whose body's `head` was read to judge it, whole
+/// again: its status line and headers, then `head` and the rest of
+/// `stream`, byte for byte.
+pub fn response_with_head<S>(
+    status: hyper::StatusCode,
+    version: hyper::Version,
+    headers: HeaderMap,
+    head: Vec<u8>,
+    stream: S,
+) -> reqwest::Response
+where
+    S: Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
+{
+    let mut rebuilt = hyper::Response::new(reqwest::Body::wrap_stream(with_head(head, stream)));
+    *rebuilt.status_mut() = status;
+    *rebuilt.version_mut() = version;
+    *rebuilt.headers_mut() = headers;
+    reqwest::Response::from(rebuilt)
+}
+
 /// `body` as the upstream meant it, at most `limit` bytes. Providers gzip
 /// even a 200-byte error whenever the client accepts it (curl `--compressed`,
 /// Node `fetch`, Python `requests` and Go's client all do), and the gateway

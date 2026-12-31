@@ -1190,7 +1190,7 @@ describe.skipIf(!PROOF_URL)(
         "source src_team",
       ];
 
-      it("is what its vault's newest published allow rules hand the vault, what is shared with it, and its password managers", async () => {
+      it("is what its vault's newest published allow rules hand the vault, what is shared with it, and its secret managers", async () => {
         await migrated(async (tx) => {
           const all = await access(tx);
 

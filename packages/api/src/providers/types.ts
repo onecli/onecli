@@ -82,6 +82,11 @@ export interface SessionUser {
    * identity trust must scan this array. Empty/unset for native sign-ins.
    */
   identityProviders?: string[];
+  /**
+   * When the person signed in (an ID token's `auth_time`). Unset when the
+   * provider does not know.
+   */
+  authenticatedAt?: Date | null;
 }
 
 export interface SessionProvider {
@@ -120,12 +125,12 @@ export type SessionEnforcer = (
 export type SessionThrottle = import("hono").MiddlewareHandler;
 
 /**
- * Edition throttle in front of the `/v2/agent-session-requests` calls that need no
- * sign-in (start a request, collect its token). A refusal (429) comes
- * before the handler opens a transaction. The hosted build injects the
- * per-address Redis limiter. With no hook there is none.
+ * Edition throttle in front of the `/v2/signups` calls that need no sign-in
+ * (start a sign-up, look one up by its link). A refusal (429) comes before
+ * the handler opens a transaction. The hosted build injects the per-address
+ * Redis limiter. With no hook there is none.
  */
-export type AgentSessionRequestThrottle = import("hono").MiddlewareHandler;
+export type SignupThrottle = import("hono").MiddlewareHandler;
 
 /**
  * Edition limit on failed tries of an identity's key (`oc_auth_` or
@@ -191,6 +196,7 @@ export interface OAuthOrgHandlers {
       scopes?: string[];
       metadata?: Record<string, unknown>;
       label?: string;
+      another?: boolean;
     },
     connectionId?: string,
     fields?: Record<string, string>,

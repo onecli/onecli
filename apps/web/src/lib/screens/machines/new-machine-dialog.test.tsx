@@ -134,7 +134,7 @@ describe("New machine", () => {
     // The key is made for the identity the first call answered with, with
     // the default 90 days.
     expect(api.createAuthKey.mock.calls).toEqual([
-      ["mch1", { name: "First key", expiresInDays: 90 }],
+      ["mch1", { name: "First key" }],
     ]);
     expect(api.create.mock.invocationCallOrder[0]).toBeLessThan(
       api.createAuthKey.mock.invocationCallOrder[0] ?? 0,
@@ -206,20 +206,15 @@ describe("New machine", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 
-  it("sends the chosen expiry, and no description when the field is left empty", async () => {
+  it("asks for no end date: the first key has none, and no description when the field is left empty", async () => {
     show();
     await fill();
-    await userEvent.click(
-      screen.getByRole("combobox", { name: "Its first auth key expires" }),
-    );
-    await userEvent.click(
-      await screen.findByRole("option", { name: "30 days" }),
-    );
+    expect(screen.queryByRole("combobox")).toBeNull();
     await submit();
     await screen.findByRole("textbox", { name: "The auth key" });
     expect(api.create.mock.calls[0]?.[1]).toEqual({ name: "ci-runner" });
     expect(api.createAuthKey.mock.calls).toEqual([
-      ["mch1", { name: "First key", expiresInDays: 30 }],
+      ["mch1", { name: "First key" }],
     ]);
   });
 
@@ -269,8 +264,8 @@ describe("New machine", () => {
       // One identity, two tries at its key.
       expect(api.create).toHaveBeenCalledTimes(1);
       expect(api.createAuthKey.mock.calls).toEqual([
-        ["mch1", { name: "First key", expiresInDays: 90 }],
-        ["mch1", { name: "First key", expiresInDays: 90 }],
+        ["mch1", { name: "First key" }],
+        ["mch1", { name: "First key" }],
       ]);
     });
 

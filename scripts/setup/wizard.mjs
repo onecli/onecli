@@ -27,6 +27,7 @@ import { hostForUrl, localProbeHost } from "./hosts.mjs";
 import {
   externalUrlProblem,
   provisionEnv,
+  refuseOpenQuotes,
   resolveDisplayUrls,
 } from "./steps.mjs";
 import {
@@ -167,6 +168,8 @@ export const runWizard = async (opts) => {
     reviewing = action === "review" || action === "reset";
     upgrading = action === "upgrade";
   }
+  // After the fork, so Reset can still archive a file nothing else can read.
+  refuseOpenQuotes(env);
 
   // The running project may belong to a DIFFERENT install. Every front door
   // drives the compose project `onecli`, but from different files with

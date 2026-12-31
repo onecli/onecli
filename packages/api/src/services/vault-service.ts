@@ -54,6 +54,11 @@ export interface VaultView {
   /** Live agent sessions on the vault. */
   sessionCount: number;
   serviceCount: number;
+  /** One of its apps must be signed in to again: agent sessions cannot use
+   *  that service until a person reconnects it. */
+  needsAttention: boolean;
+  /** When the newest of those apps was refused. null: none is. */
+  needsAttentionSince: Date | null;
   /** The newest gateway request on the vault, or use of one of its services
    *  not deleted. null: never used. */
   lastUsedAt: Date | null;
@@ -62,6 +67,8 @@ export interface VaultView {
    *  `memberCount` is the whole number. */
   members: VaultMember[];
   memberCount: number;
+  /** The caller made this vault. Always false for an identity. */
+  createdByYou: boolean;
 }
 
 export type VaultMember = VaultMemberView;
@@ -105,6 +112,7 @@ const vaultSelect = (now: Date) =>
     slug: true,
     color: true,
     createdAt: true,
+    createdByUserId: true,
     logo: { select: { key: true } },
     _count: { select: { agentSessions: { where: liveSessionWhere(now) } } },
   }) satisfies Prisma.WorkspaceSelect;
@@ -119,6 +127,9 @@ type VaultRow = Prisma.WorkspaceGetPayload<{
  */
 interface ServiceTally {
   count: number;
+  /** When the newest of its apps that must be signed in to again was
+   *  refused. null: none must. */
+  needsAttentionSince: Date | null;
   lastUsedAt: Date | null;
 }
 
@@ -149,7 +160,7 @@ const serviceCounts = async (
         workspace: { organizationId },
       },
       _count: { _all: true },
-      _max: { lastUsedAt: true },
+      _max: { lastUsedAt: true, reauthRequiredAt: true },
     }),
   ]);
   for (const row of [...secrets, ...connections]) {
@@ -160,7 +171,13 @@ const serviceCounts = async (
     counts.set(row.workspaceId, {
       count: (had?.count ?? 0) + row._count._all,
       lastUsedAt: later(used, last),
+      needsAttentionSince: null,
     });
+  }
+  // A key has no sign-in, so only the apps say this.
+  for (const { workspaceId, _max } of connections) {
+    const had = workspaceId ? counts.get(workspaceId) : undefined;
+    if (had) had.needsAttentionSince = _max.reauthRequiredAt;
   }
   // A request through the gateway uses the vault even when it names no
   // service. One index seek per vault on (vault_id, created_at).
@@ -179,6 +196,7 @@ const serviceCounts = async (
     counts.set(id, {
       count: had?.count ?? 0,
       lastUsedAt: later(at, had?.lastUsedAt ?? null),
+      needsAttentionSince: had?.needsAttentionSince ?? null,
     });
   }
   return counts;
@@ -228,7 +246,12 @@ export const shownVaultName = (row: {
   slug: string | null;
 }): string => row.name ?? row.slug ?? row.id;
 
+/** The person who called, or null for an identity. */
+const personOf = (caller: VaultReader): string | null =>
+  isCallingIdentity(caller) ? null : caller.userId;
+
 const toView = (
+  caller: VaultReader,
   row: VaultRow,
   services: Map<string, ServiceTally>,
   members: Map<string, MemberTally>,
@@ -240,10 +263,14 @@ const toView = (
   color: vaultColorOf(row.color),
   sessionCount: row._count.agentSessions,
   serviceCount: services.get(row.id)?.count ?? 0,
+  needsAttention: Boolean(services.get(row.id)?.needsAttentionSince),
+  needsAttentionSince: services.get(row.id)?.needsAttentionSince ?? null,
   lastUsedAt: services.get(row.id)?.lastUsedAt ?? null,
   createdAt: row.createdAt,
   members: members.get(row.id)?.members ?? [],
   memberCount: members.get(row.id)?.count ?? 0,
+  createdByYou:
+    row.createdByUserId !== null && row.createdByUserId === personOf(caller),
 });
 
 /**
@@ -294,6 +321,25 @@ export const usableVaultsWhere = async (
   return pinned
     ? { AND: [visible, { id: pinned, organizationId: caller.organizationId }] }
     : { AND: [visible, { organizationId: caller.organizationId }] };
+};
+
+/**
+ * Which of these vaults the caller can use now, in no order: the fence of
+ * every vault read (`usableVaultsWhere`), asked about a few ids. A vault of
+ * another organization, or one the caller cannot use, is left out.
+ */
+export const usableVaultsAmong = async (
+  caller: VaultReader,
+  vaultIds: readonly string[],
+): Promise<string[]> => {
+  if (vaultIds.length === 0) return [];
+  const vaults = await db.workspace.findMany({
+    where: {
+      AND: [await usableVaultsWhere(caller), { id: { in: [...vaultIds] } }],
+    },
+    select: { id: true },
+  });
+  return vaults.map((vault) => vault.id);
 };
 
 /**
@@ -392,7 +438,7 @@ export const listVaults = async (
     serviceCounts(caller.organizationId, ids),
     membersShownTo(caller, ids),
   ]);
-  return rows.map((row) => toView(row, services, members));
+  return rows.map((row) => toView(caller, row, services, members));
 };
 
 const vaultNotFound = () => new ServiceError("NOT_FOUND", "Vault not found.");
@@ -448,7 +494,7 @@ export const getVault = async (
     serviceCounts(caller.organizationId, [row.id]),
     membersShownTo(caller, [row.id]),
   ]);
-  return toView(row, services, members);
+  return toView(caller, row, services, members);
 };
 
 // ── Vault writes ─────────────────────────────────────────────────────────

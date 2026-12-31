@@ -57,16 +57,31 @@ impl IntoResponse for AuthError {
 
 // ── Cached env reads ─────────────────────────────────────────────────────
 
+/// The secret session cookies are checked with: the first of
+/// `BETTER_AUTH_SECRET`, `AUTH_SECRET` that holds anything but whitespace,
+/// exactly as set (it keys the HMAC, so it is never trimmed). A blank one is
+/// skipped, not taken: an env file can hold an empty `BETTER_AUTH_SECRET=`
+/// line, and a compose file can pass `${BETTER_AUTH_SECRET:-}` through empty.
+/// The API signs with the value it picks by the same rule
+/// (`sessionSecret` in packages/api/src/lib/session-secret.ts), so a change
+/// here is a change there.
 fn better_auth_secret() -> Option<&'static str> {
     static SECRET: OnceLock<Option<String>> = OnceLock::new();
     SECRET
         .get_or_init(|| {
-            std::env::var("BETTER_AUTH_SECRET")
-                .ok()
-                .or_else(|| std::env::var("AUTH_SECRET").ok())
-                .filter(|s| !s.trim().is_empty())
+            pick_session_secret(
+                std::env::var("BETTER_AUTH_SECRET").ok(),
+                std::env::var("AUTH_SECRET").ok(),
+            )
         })
         .as_deref()
+}
+
+fn pick_session_secret(better_auth: Option<String>, auth: Option<String>) -> Option<String> {
+    [better_auth, auth]
+        .into_iter()
+        .flatten()
+        .find(|s| !s.trim().is_empty())
 }
 
 /// The role-recheck seam. The composition root installs a resolver when the
@@ -1222,6 +1237,40 @@ mod tests {
                 "cookie name {name}"
             );
         }
+    }
+
+    #[test]
+    fn the_session_secret_is_picked_by_the_rule_the_api_signs_with() {
+        // The twin of `sessionSecret` in packages/api/src/lib/session-secret.ts:
+        // the API signs session cookies with what it picks, and this side
+        // checks them with what it picks, so the two must agree case by case.
+        let s = |v: &str| Some(v.to_string());
+        let primary = "primary-session-secret";
+        let fallback = "fallback-session-secret";
+
+        // BETTER_AUTH_SECRET first.
+        assert_eq!(
+            pick_session_secret(s(primary), s(fallback)).as_deref(),
+            Some(primary)
+        );
+        // AUTH_SECRET when BETTER_AUTH_SECRET is unset, empty or only spaces:
+        // an env file can hold an empty `BETTER_AUTH_SECRET=` line.
+        for better_auth in [None, s(""), s("   ")] {
+            assert_eq!(
+                pick_session_secret(better_auth.clone(), s(fallback)).as_deref(),
+                Some(fallback),
+                "BETTER_AUTH_SECRET = {better_auth:?}"
+            );
+        }
+        // Nothing when neither holds anything but spaces.
+        assert_eq!(pick_session_secret(s(" "), None), None);
+        assert_eq!(pick_session_secret(None, s("")), None);
+        assert_eq!(pick_session_secret(None, None), None);
+        // The value exactly as set: these are the bytes the HMAC is keyed with.
+        assert_eq!(
+            pick_session_secret(s(" spaced "), None).as_deref(),
+            Some(" spaced ")
+        );
     }
 
     #[test]

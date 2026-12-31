@@ -48,8 +48,10 @@ import {
 import { buildFragmentBridgeHtml } from "../lib/fragment-bridge";
 import { flushGatewayCache } from "../lib/gateway-invalidate";
 import {
-  extractLabel,
-  findDuplicateConnection,
+  findSameAccount,
+  newAccountLabel,
+  settleFormAccount,
+  withBoundHost,
 } from "../lib/connection-display";
 import {
   listConnections,
@@ -57,7 +59,15 @@ import {
   reconnectConnection,
   linkConnectionToAppConfig,
   listConnectionsByProvider,
+  connectionHoldsKeyId,
 } from "../services/connection-service";
+import {
+  EXCHANGE_FAILED,
+  NOT_CONFIGURED,
+  SAVE_FAILED,
+  serviceConnectReport,
+} from "../services/service-connect-report";
+import { consentFailure } from "../providers/hooks/product-events";
 import { connectGitHubInstallation } from "../services/github-installation-connect-service";
 import { disconnectOwnedConnection, patchOwnedConnection } from "./connections";
 import { getConnectionHooks } from "../providers";
@@ -84,12 +94,46 @@ import {
   removeBlocklistRule,
 } from "../services/app-blocklist-service";
 import { logger } from "../lib/logger";
-import { setPartialGrantParams } from "../apps/missing-permissions";
+import { setPartialGrantParams } from "../apps/tool-grants";
+import {
+  askingSessionId,
+  connectErrorQuery,
+  retryFrom,
+} from "../apps/connect-error";
+import { signInAccount } from "../services/connection-account";
 import { registerGitHubAppShareRoutes } from "./github-app-share";
 
 const docsBaseURL = "https://onecli.sh/docs/guides/credential-stubs";
 
 const toggleSchema = z.object({ enabled: z.boolean() });
+
+/**
+ * What the page a connect ends on is told of the account it landed on: its
+ * id, its vault, and the agent session whose link opened the connect, when
+ * one did. A new account is `connected`, which the dashboard reads as "a
+ * service was added". One that was there and signed in again is
+ * `connectionId`, the page's name for an account that exists, and is told
+ * only for a session that asked: nobody else is waiting to hear of it.
+ * `same`: the person was adding an account and chose one the vault has. The
+ * page always says so, and offers to choose another.
+ */
+const setAccountParams = (
+  params: URLSearchParams,
+  account: {
+    id: string;
+    created: boolean;
+    vaultId: string;
+    agentSessionId: unknown;
+    same?: boolean;
+  },
+): void => {
+  const sessionId = askingSessionId(account.agentSessionId);
+  if (!account.created && !sessionId && !account.same) return;
+  if (account.same) params.set("same", "1");
+  params.set(account.created ? "connected" : "connectionId", account.id);
+  params.set("vaultId", account.vaultId);
+  if (sessionId) params.set("session", sessionId);
+};
 
 // Saving, removing, or toggling a workspace's OAuth client config overrides
 // the org's client for every app of that vendor in the workspace (and
@@ -445,6 +489,11 @@ export const appRoutes = () => {
         auth.organizationId,
       );
       if (!resolved) {
+        serviceConnectReport({
+          userId: auth.userId,
+          vaultId: workspaceId,
+          service: { app: provider },
+        }).failed(NOT_CONFIGURED);
         return c.json(
           {
             error: `${appDef.name} is not configured. Missing required credentials.`,
@@ -454,6 +503,10 @@ export const appRoutes = () => {
       }
 
       const { values: creds } = resolved;
+      // The agent session a connect link named: only carried to the page the
+      // connect ends on, where the person decides. Nothing here, and nothing
+      // in the callback, gives that session anything.
+      const agentSessionId = askingSessionId(c.req.query("session"));
       // A vendor-shared client (e.g. the org's Google client) uses the vendor's
       // single redirect URI; platform and per-app clients keep the per-app one.
       const redirectPath = redirectPathFor(provider, resolved.configKey);
@@ -465,6 +518,8 @@ export const appRoutes = () => {
         workspaceId,
         provider,
         nonce: generateNonce(),
+        // The callback tells what this sign-in connected from what was there.
+        startedAt: Date.now(),
         origin: getAppOrigin(c.req.raw),
         // The token exchange must send the exact redirect_uri used here.
         redirectPath,
@@ -477,10 +532,16 @@ export const appRoutes = () => {
         // attributed in the audit log. Signed with the rest of the state, so
         // not forgeable.
         ...(auth.userId ? { userId: auth.userId } : {}),
+        ...(agentSessionId ? { agentSessionId } : {}),
       });
 
       const redirectUri = `${getApiCallbackOrigin(c.req.raw)}${redirectPath}`;
       const scopes = authorizeScopesFor(appDef, resolved.configKey);
+      const account = await signInAccount(
+        { workspaceId, organizationId: auth.organizationId },
+        provider,
+        connectionId,
+      );
 
       const authUrl = await appDef.connectionMethod.buildAuthUrl({
         appCredentials: creds,
@@ -488,6 +549,7 @@ export const appRoutes = () => {
         scopes,
         state,
         ...(accessLevel.value ? { accessLevel: accessLevel.value } : {}),
+        ...account,
       });
 
       setCookie(
@@ -515,15 +577,15 @@ export const appRoutes = () => {
 
     // The state is resolved before anything else can redirect or render. The
     // cookie (SameSite=Lax, so the provider's top-level GET still carries it)
-    // is why the fragment-bridge branch below can rely on it even though its
-    // provider returns everything else in the URL fragment. That branch
-    // renders the origin inside a <script>, so it is the last place that should
-    // be trusting request headers.
+    // is why a provider that returns everything else in the URL fragment can
+    // rely on it: the fragment-bridge page below comes back here without it.
     // Only a state this request would actually accept gets to choose the
     // destination — never one we are about to reject as belonging to another
     // provider.
-    const signedOrigin =
-      state?.provider === provider ? state.origin : undefined;
+    const accepted = state?.provider === provider ? state : null;
+    const signedOrigin = accepted?.origin;
+    // What "try again" in the window needs, from the same state.
+    const retry = accepted && retryFrom(accepted);
 
     // Two different questions, and conflating them is what broke this before.
     // `apiOrigin` is this deployment's api-server origin — it must build the
@@ -534,18 +596,23 @@ export const appRoutes = () => {
     // unauthenticated request's headers. A state minted before that field
     // existed leaves it undefined and resolves exactly as it did before.
     const appOrigin = getAppOrigin(c.req.raw, signedOrigin);
+    const errorRedirect = (msg: string) =>
+      c.redirect(
+        `${appOrigin}/app-connect/${provider}?${connectErrorQuery(msg, retry, c.req.query("error"))}`,
+      );
 
+    // The first visit of a provider that answers in the fragment. The page
+    // comes back with the token or an error, and never a second time.
     const appDef = getApp(provider);
     if (
       appDef?.connectionMethod.type === "oauth" &&
       appDef.connectionMethod.fragmentCallback &&
-      !c.req.query(appDef.connectionMethod.fragmentCallback.paramName)
+      !c.req.query(appDef.connectionMethod.fragmentCallback.paramName) &&
+      !c.req.query("error")
     ) {
-      const errorUrl = `${appOrigin}/app-connect/${provider}?status=error&message=${encodeURIComponent("No token received")}`;
       return c.html(
         buildFragmentBridgeHtml(
           appDef.connectionMethod.fragmentCallback.paramName,
-          errorUrl,
         ),
       );
     }
@@ -555,11 +622,6 @@ export const appRoutes = () => {
       provider,
     );
     if (orgResponse) return orgResponse;
-
-    const errorRedirect = (msg: string) =>
-      c.redirect(
-        `${appOrigin}/app-connect/${provider}?status=error&message=${encodeURIComponent(msg)}`,
-      );
 
     try {
       const appDef = getApp(provider);
@@ -599,28 +661,46 @@ export const appRoutes = () => {
       // Microsoft can send duplicate callbacks -- the first with a valid code
       // (which succeeds) and the second with error=server_error. If a
       // connection was created moments ago during this same OAuth flow,
-      // treat the error callback as a no-op and redirect to success.
+      // treat the error callback as a no-op and redirect to success. One
+      // created before this flow began is another account: a person who adds
+      // a second and cancels is not told that the first is what they added.
       if (c.req.query("error")) {
-        const recentCutoff = new Date(Date.now() - 30_000);
+        const createdSince = Math.max(
+          Date.now() - 30_000,
+          typeof state.startedAt === "number" ? state.startedAt : 0,
+        );
         const existing = await listConnectionsByProvider(
           { workspaceId: state.workspaceId },
           provider,
         );
         const justCreated = existing.find(
           (conn) =>
-            conn.status === "connected" && conn.connectedAt >= recentCutoff,
+            conn.status === "connected" &&
+            conn.connectedAt.getTime() >= createdSince,
         );
         if (justCreated) {
           const successParams = new URLSearchParams({ status: "success" });
           // The same params as the primary success path: this IS the success
           // redirect for the connection the first callback created.
-          successParams.set("connected", justCreated.id);
-          successParams.set("vaultId", state.workspaceId);
+          setAccountParams(successParams, {
+            id: justCreated.id,
+            created: true,
+            vaultId: state.workspaceId,
+            agentSessionId: state.agentSessionId,
+          });
           return c.redirect(
             `${appOrigin}/app-connect/${provider}?${successParams}`,
           );
         }
       }
+
+      // The person comes from the signed state: this request has no sign-in.
+      const actorId = typeof state.userId === "string" ? state.userId : null;
+      const report = serviceConnectReport({
+        userId: actorId,
+        vaultId: state.workspaceId,
+        service: { app: provider },
+      });
 
       const resolved = await resolveAppCredentials(
         state.workspaceId,
@@ -628,6 +708,7 @@ export const appRoutes = () => {
         stateOrgId,
       );
       if (!resolved) {
+        report.failed(NOT_CONFIGURED);
         return errorRedirect(`${appDef.name} is not configured`);
       }
 
@@ -651,10 +732,19 @@ export const appRoutes = () => {
         stateCookie: getCookie(c, OAUTH_STATE_COOKIE),
       };
 
+      // A provider that answered with an error gave no code, so the exchange
+      // below throws: the failure is the provider's answer, not the exchange.
+      const providerError = c.req.query("error");
+      const exchangeFailure = providerError
+        ? consentFailure(providerError)
+        : EXCHANGE_FAILED;
+      const method = appDef.connectionMethod;
+
       // One more provider round trip before anything is stored: the next leg
       // returns to this same callback path, bound to this browser's cookie.
-      const continuation =
-        await appDef.connectionMethod.continueCallback?.(exchangeParams);
+      const continuation = await report.during(exchangeFailure, () =>
+        method.continueCallback?.(exchangeParams),
+      );
       if (continuation) {
         setCookie(
           c,
@@ -665,88 +755,98 @@ export const appRoutes = () => {
         return c.redirect(continuation.continueAt);
       }
 
-      const { credentials, scopes, metadata } =
-        await appDef.connectionMethod.exchangeCode(exchangeParams);
+      const { credentials, scopes, metadata } = await report.during(
+        exchangeFailure,
+        () => method.exchangeCode(exchangeParams),
+      );
 
       let reconnectId = state.connectionId as string | undefined;
 
+      // A new sign-in with an account the vault has, and that works: no
+      // second copy, and the page it ends on says so.
+      let same = false;
+      let label: string | undefined;
+
       if (!reconnectId && provider !== "github-app") {
-        const identity = extractLabel(metadata)?.toLowerCase().trim();
-        if (identity) {
-          const existing = await listConnectionsByProvider(
-            { workspaceId: state.workspaceId },
-            provider,
-          );
-          const duplicate = existing.find(
-            (conn) => conn.label?.toLowerCase().trim() === identity,
-          );
-          if (duplicate) reconnectId = duplicate.id;
+        const existing = await listConnectionsByProvider(
+          { workspaceId: state.workspaceId },
+          provider,
+        );
+        const account = withBoundHost(provider, credentials, metadata);
+        const duplicate = findSameAccount(existing, account);
+        label = newAccountLabel(existing, account);
+        if (duplicate) {
+          reconnectId = duplicate.id;
+          same =
+            duplicate.status === "connected" && !duplicate.reauthRequiredAt;
         }
       }
 
-      // The freshly-CREATED connection id rides the success redirect, so the
-      // connect window can tell the dashboard which service was added. A
-      // consent that landed on an existing connection adds none. Either way
-      // no agent session changes: a person adds a service to a session.
-      let createdId: string | null = null;
-      // The connection this consent landed on, created or re-authenticated.
+      // The connection this consent landed on, and whether it made it: the
+      // connect window tells the dashboard of a new one only. Either way no
+      // agent session changes: a person adds a service to a session.
       let connectionId: string;
-      // The actor: the callback is unauthenticated, so it comes from the
-      // signed state.
-      const actorId = typeof state.userId === "string" ? state.userId : null;
+      let created = false;
 
       if (provider === "github-app") {
-        const result = await connectGitHubInstallation({
-          scope: { workspaceId: state.workspaceId },
-          organizationId: stateOrgId,
-          credentials,
-          options: {
-            scopes,
-            metadata,
-            appConfigId: resolved.appConfigId,
-            userId: actorId,
-          },
-          reconnectId,
-          beforeCreate: () => getConnectionHooks().beforeCreate(stateOrgId),
-        });
+        const scope = { workspaceId: state.workspaceId };
+        const result = await report.during(SAVE_FAILED, () =>
+          connectGitHubInstallation({
+            scope,
+            organizationId: stateOrgId,
+            credentials,
+            options: {
+              scopes,
+              metadata,
+              appConfigId: resolved.appConfigId,
+              userId: actorId,
+            },
+            reconnectId,
+            beforeCreate: () => getConnectionHooks().beforeCreate(stateOrgId),
+          }),
+        );
         if (result.status === "updated") {
+          report.reconnected();
           deleteCookie(c, OAUTH_STATE_COOKIE, { path: redirectPath });
           return c.redirect(
             `${appOrigin}/app-connect/${provider}?status=updated`,
           );
         }
         connectionId = result.connection.id;
-        if (result.status === "created") createdId = connectionId;
+        created = result.status === "created";
       } else if (reconnectId) {
-        const updated = await reconnectConnection(
-          { workspaceId: state.workspaceId },
-          reconnectId,
-          credentials,
-          {
-            scopes,
-            metadata,
-            appConfigId: resolved.appConfigId,
-          },
+        const updated = await report.during(SAVE_FAILED, () =>
+          reconnectConnection(
+            { workspaceId: state.workspaceId },
+            reconnectId,
+            credentials,
+            {
+              scopes,
+              metadata,
+              appConfigId: resolved.appConfigId,
+            },
+          ),
         );
         connectionId = updated.id;
       } else {
-        await getConnectionHooks().beforeCreate(stateOrgId);
-        const fresh = await createConnection(
-          { workspaceId: state.workspaceId },
-          provider,
-          credentials,
-          {
+        const scope = { workspaceId: state.workspaceId };
+        const fresh = await report.during(SAVE_FAILED, async () => {
+          await getConnectionHooks().beforeCreate(stateOrgId);
+          return createConnection(scope, provider, credentials, {
             scopes,
             metadata,
+            label,
             appConfigId: resolved.appConfigId,
             userId: actorId,
-          },
-        );
-        createdId = fresh.id;
+          });
+        });
         // A new connection is in the vault, and in no agent session until a
         // person adds it to one.
         connectionId = fresh.id;
+        created = true;
       }
+      if (created) report.connected();
+      else report.reconnected();
 
       if (appDef.blocklist?.length) {
         await initBlocklistDefaults(
@@ -759,13 +859,13 @@ export const appRoutes = () => {
       flushGatewayCache({ workspaceId: state.workspaceId });
 
       const successParams = new URLSearchParams({ status: "success" });
-      // `connected` (NOT `connectionId`: that param means "re-authenticate
-      // this connection" on the connect page) and the vault, so the window
-      // can tell the dashboard which service was added, and where.
-      if (createdId) {
-        successParams.set("connected", createdId);
-        successParams.set("vaultId", state.workspaceId);
-      }
+      setAccountParams(successParams, {
+        id: connectionId,
+        created,
+        vaultId: state.workspaceId,
+        agentSessionId: state.agentSessionId,
+        same,
+      });
       // Permissions the user unticked on the consent screen: the popup warns
       // and offers to try again on this same connection.
       setPartialGrantParams(successParams, provider, scopes, {
@@ -874,7 +974,9 @@ export const appRoutes = () => {
       // org has to be fenced HERE, because the interceptor's own membership
       // gate runs later, after the resolve. (The interceptor still applies the
       // role check; this is only the "may you touch this org at all" arm.)
-      const headerOrgId = c.req.header("x-organization-id");
+      // The dashboard sends the header EMPTY on a vault's connect, to say it
+      // names no org: that is the vault's own org, not an org called "".
+      const headerOrgId = c.req.header("x-organization-id") || undefined;
       if (
         headerOrgId &&
         headerOrgId !== auth.organizationId &&
@@ -883,6 +985,12 @@ export const appRoutes = () => {
         return c.json({ error: "Not a member of this organization" }, 403);
       }
 
+      // An organization's connect reports its own save (`orgConnect`).
+      const report = serviceConnectReport({
+        userId: auth.userId,
+        vaultId: headerOrgId ? null : (auth.workspaceId ?? null),
+        service: { app: provider },
+      });
       const resolved = await resolveConnectCredentials(
         provider,
         appDef,
@@ -890,6 +998,7 @@ export const appRoutes = () => {
         headerOrgId ?? auth.organizationId,
       );
       if (!resolved.ok) {
+        if (resolved.failure) report.failed(resolved.failure);
         return c.json({ error: resolved.error }, 400);
       }
       const { credentials, scopes, metadata, activeMethod, fields } = resolved;
@@ -899,13 +1008,14 @@ export const appRoutes = () => {
         metadata,
         label: body?.label?.trim() || undefined,
       };
+      const another = body?.another === true;
 
       const orgResponse = await getOAuthOrg().tryHandleOrgConnect(
         auth,
         c.req.raw,
         provider,
         credentials,
-        connectionOpts,
+        { ...connectionOpts, another },
         body?.connectionId,
         fields,
       );
@@ -941,44 +1051,48 @@ export const appRoutes = () => {
       // agent session changes on either path.
       let created: { id: string; label: string | null } | null = null;
 
-      if (body?.connectionId) {
-        connection = await reconnectConnection(
-          { workspaceId },
-          body.connectionId,
-          credentials,
-          workspaceConnectionOpts,
+      const reconnect = async (id: string) => {
+        const stored = await report.during(SAVE_FAILED, () =>
+          reconnectConnection(
+            { workspaceId },
+            id,
+            credentials,
+            workspaceConnectionOpts,
+          ),
         );
+        report.reconnected();
+        return stored;
+      };
+      if (body?.connectionId) {
+        connection = await reconnect(body.connectionId);
       } else {
         const existing = await listConnectionsByProvider(
           { workspaceId },
           provider,
         );
-        const effectiveLabel =
-          connectionOpts.label || extractLabel(metadata) || null;
-
-        const duplicate = findDuplicateConnection(
-          existing,
-          effectiveLabel,
-          metadata,
-        );
+        const { duplicate, label } = await settleFormAccount(existing, {
+          typed: connectionOpts.label,
+          metadata: withBoundHost(provider, credentials, metadata),
+          appName: appDef.name,
+          another,
+          holdsSameKey: (candidate, keyId) =>
+            connectionHoldsKeyId({ workspaceId }, candidate.id, keyId),
+        });
 
         if (duplicate) {
-          connection = await reconnectConnection(
-            { workspaceId },
-            duplicate.id,
-            credentials,
-            workspaceConnectionOpts,
-          );
+          connection = await reconnect(duplicate.id);
           // Connecting an account that is already here: its permissions and
           // the sessions that have it stay as they are.
         } else {
-          await getConnectionHooks().beforeCreate(auth.organizationId);
-          const fresh = await createConnection(
-            { workspaceId },
-            provider,
-            credentials,
-            { ...workspaceConnectionOpts, userId: auth.userId },
-          );
+          const fresh = await report.during(SAVE_FAILED, async () => {
+            await getConnectionHooks().beforeCreate(auth.organizationId);
+            return createConnection({ workspaceId }, provider, credentials, {
+              ...workspaceConnectionOpts,
+              label,
+              userId: auth.userId,
+            });
+          });
+          report.connected();
           connection = fresh;
           created = { id: fresh.id, label: fresh.label };
         }

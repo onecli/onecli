@@ -24,12 +24,17 @@ import {
  * An auth key's own text is in one answer only, the one that makes it
  * (`CreatedAuthKey.key`). No read returns it, and nothing here stores it.
  */
+/** `createdBy.left`: the person who connected it is no longer an active
+ *  member. */
 export type Machine = z.infer<typeof machineSchema>;
+/** `expiresAt` null: no end. The key stops by itself after 90 days
+ *  unused. */
 export type AuthKey = z.infer<typeof authKeySchema>;
 export type CreatedAuthKey = z.infer<typeof createdAuthKeySchema>;
 export type NewMachine = z.input<typeof createMachineBodySchema>;
 /** A new name, a new description, a pause or a turn on: any of them. */
 export type MachineChange = z.input<typeof updateMachineBodySchema>;
+/** A key is named, and has no end. */
 export type NewAuthKey = z.input<typeof createAuthKeyBodySchema>;
 
 /** The page size the lists ask for: the API's own default. */

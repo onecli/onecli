@@ -38,6 +38,12 @@ export class V2ApiError extends Error {
   }
 }
 
+/** What to show for a refused call: the API's own words when it sent any. */
+export const refusalText = (error: unknown): string =>
+  error instanceof V2ApiError && error.code !== null
+    ? error.message
+    : "Something went wrong. Try again.";
+
 /** One page of a `/v2` list. */
 export interface V2Page<T> {
   data: T[];

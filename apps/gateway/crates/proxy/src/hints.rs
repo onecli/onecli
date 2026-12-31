@@ -36,7 +36,7 @@ const ATLASSIAN_TENANT_MESSAGE: &str =
               To discover your cloudId, call: \
               GET https://api.atlassian.com/oauth/token/accessible-resources\n\n\
               Your credentials are already configured for api.atlassian.com \
-              through the OneCLI gateway — just update the URL and retry.";
+              through the OneCLI gateway: just update the URL and retry.";
 
 static RESPONSE_HINTS: &[ResponseHint] = &[
     ResponseHint {

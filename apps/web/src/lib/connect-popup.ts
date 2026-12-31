@@ -11,11 +11,19 @@
  * with `useAppMessages`.
  */
 
+import { appConnectPath } from "@/lib/navigation";
+
 export interface ConnectPopupOptions {
   /** Re-authenticate this existing connection instead of creating one. */
   connectionId?: string;
   vaultId?: string;
   orgId?: string;
+  /** The connection was made with a pasted key: an app that also signs in
+   *  opens on its key form. Nothing changes for any other app. */
+  method?: "api_key";
+  /** One more of an app: a pasted key is kept beside the one that is there,
+   *  never taken for it. Not for a reconnect. */
+  another?: boolean;
   /** Popup height — credentials-import forms need the taller 820. */
   height?: number;
 }
@@ -55,16 +63,17 @@ export const openConnectPopup = (
   provider: string,
   options?: ConnectPopupOptions,
 ): WindowProxy | null => {
-  const params = new URLSearchParams();
-  if (options?.connectionId) params.set("connectionId", options.connectionId);
-  if (options?.vaultId) params.set("vaultId", options.vaultId);
-  if (options?.orgId) params.set("orgId", options.orgId);
-  const qs = params.toString();
   // The GitHub App's install / Configure pages are desktop layouts. (The
   // OAuth "github" app's consent page fits the default size.)
   const github = provider === "github-app";
   return openCenteredPopup(
-    `/app-connect/${encodeURIComponent(provider)}${qs ? `?${qs}` : ""}`,
+    appConnectPath(provider, {
+      connectionId: options?.connectionId,
+      vaultId: options?.vaultId,
+      orgId: options?.orgId,
+      method: options?.method,
+      another: options?.another,
+    }),
     `connect-${provider}-${options?.connectionId ?? "new"}`,
     options?.height ?? (github ? GITHUB_POPUP.height : undefined),
     github ? GITHUB_POPUP.width : undefined,

@@ -6,6 +6,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { useState } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { queryKeysFor } from "@/lib/api/keys";
 import type { V2Page } from "@/lib/api/v2-client";
 import type { App } from "@/lib/api/v2-apps";
 import type {
@@ -16,6 +17,10 @@ import type {
 } from "@/lib/api/v2-services";
 import type { Vault } from "@/lib/api/v2-vaults";
 import type { AddServiceStart } from "./add-service-words";
+import {
+  aSummary,
+  permissionsAt,
+} from "@/lib/screens/services/service-fixtures";
 
 const hasPrivate = existsSync(
   path.resolve(import.meta.dirname, "../../../private"),
@@ -24,6 +29,7 @@ const hasPrivate = existsSync(
 vi.mock("sonner", () => ({
   toast: { success: vi.fn(), error: vi.fn() },
 }));
+import { toast } from "sonner";
 
 const vaultsApi = vi.hoisted(() => ({
   pick: vi.fn<(q: string) => Promise<V2Page<Vault>>>(),
@@ -90,12 +96,14 @@ const vault = (id: string, name: string): Vault =>
 const KEY: Service = {
   id: "svc7",
   vaultId: "v1",
+  source: null,
+  keyPermissions: null,
   kind: "api_key",
   name: "Stripe test key",
   app: null,
   hosts: ["api.stripe.com"],
   state: "ready",
-  permissionSummary: { service: "allow", allow: 0, ask: 0, never: 0 },
+  permissionSummary: aSummary(),
   allowPlainHttp: false,
   createdAt: "2026-11-02T10:00:00.000Z",
   rotatedAt: "2026-11-02T10:00:00.000Z",
@@ -208,6 +216,8 @@ const closed = () =>
   waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
 
 afterEach(() => {
+  vi.mocked(toast.success).mockClear();
+  vi.mocked(toast.error).mockClear();
   vaultsApi.pick.mockReset();
   appsApi.list.mockReset();
   for (const fn of Object.values(servicesApi)) fn.mockReset();
@@ -220,11 +230,11 @@ const ready = () => {
     data: [vault("v1", "Engineering"), vault("v2", "Staging")],
     nextCursor: null,
   });
-  servicesApi.permissions.mockResolvedValue({ service: "allow", tools: [] });
+  servicesApi.permissions.mockResolvedValue(permissionsAt("allow"));
 };
 
 describe("Add service: the dialog", () => {
-  it("is named, starts on the vault it was opened from, and offers three kinds", async () => {
+  it("is named, starts on the vault it was opened from, and opens on All services of four tabs, in words alone", async () => {
     ready();
     const { dialog } = await show();
     expect(screen.getByRole("dialog")).toHaveAccessibleName("Add to a vault");
@@ -232,19 +242,23 @@ describe("Add service: the dialog", () => {
       dialog.getByRole("combobox", { name: "Add to a vault" }),
     ).toHaveTextContent("Engineering");
     expect(dialog.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
-      "Connected app",
+      "All services",
       "API key",
       "LLM key",
+      "Database",
     ]);
-    expect(dialog.getByRole("tab", { name: "Connected app" })).toHaveAttribute(
+    expect(dialog.getByRole("tab", { name: "All services" })).toHaveAttribute(
       "aria-selected",
       "true",
     );
+    // No tab has a mark beside its words.
+    for (const tab of dialog.getAllByRole("tab"))
+      expect(tab.querySelector("svg")).toBeNull();
   });
 
   it("adds to the vault picked in the title, not the one it opened from", async () => {
     ready();
-    // No app is looked at here: the first tab's sixteen tiles cost about a
+    // No app is looked at here: the first tab's page of tiles cost about a
     // second to draw, so this case opens on an empty list.
     appsApi.list.mockResolvedValue({ data: [], nextCursor: null });
     servicesApi.create.mockResolvedValue({ ...KEY, vaultId: "v2" });
@@ -260,26 +274,124 @@ describe("Add service: the dialog", () => {
   });
 });
 
-describe("Add service: the apps", () => {
-  it("shows sixteen apps and a pager, and the request tile only on the last page", async () => {
+describe("Add service: All services", () => {
+  /** The tiles' names, in the order drawn. */
+  const names = (dialog: Awaited<ReturnType<typeof show>>["dialog"]) =>
+    dialog
+      .getAllByRole("listitem")
+      .map((item) => item.querySelector("[title]")?.getAttribute("title"));
+
+  it("lists the LLM providers, the apps and the databases together, the providers first", async () => {
     ready();
     const { user, dialog } = await show();
-    // GitHub is a popular app: it leads, before the alphabetical rest.
+    await dialog.findByText("App 01");
+    expect(
+      dialog.getByRole("searchbox", { name: "Find a service" }),
+    ).toHaveAttribute("placeholder", "Search services");
+    // 18 apps, a database and two providers, after the request tile.
+    expect(dialog.getByText("1 to 15 of 21 services")).toBeInTheDocument();
+    expect(dialog.getAllByRole("listitem")[0]).toHaveTextContent(
+      "Request an app",
+    );
+    expect(names(dialog).slice(1, 4)).toEqual([
+      "Anthropic",
+      "OpenAI",
+      "GitHub",
+    ]);
+    // The database is here too, found by its name.
+    await user.type(
+      dialog.getByRole("searchbox", { name: "Find a service" }),
+      "postgre",
+    );
+    expect(
+      dialog.getByRole("button", { name: /PostgreSQL.*Database/ }),
+    ).toBeInTheDocument();
+    expect(dialog.getByText("1 of 1 service")).toBeInTheDocument();
+  });
+
+  it("a provider's tile opens the LLM key tab, and connects nothing", async () => {
+    ready();
+    const opened = opensWindow(fakeWindow());
+    const { user, dialog } = await show();
+    await user.click(await dialog.findByRole("button", { name: "Anthropic" }));
+    expect(dialog.getByRole("tab", { name: "LLM key" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(
+      within(screen.getByRole("tabpanel", { name: "LLM key" })).getByRole(
+        "region",
+        { name: "Anthropic" },
+      ),
+    ).toBeInTheDocument();
+    // A double click is the same press: no window, no connect step.
+    await openTab(user, "All services");
+    await user.dblClick(await dialog.findByRole("button", { name: "OpenAI" }));
+    expect(dialog.getByRole("tab", { name: "LLM key" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(opened).not.toHaveBeenCalled();
+    opened.mockRestore();
+  });
+
+  it("an app is picked and connected on All services, and is no pick of the Database tab", async () => {
+    ready();
+    const opened = opensWindow(fakeWindow());
+    const { user, dialog } = await show();
+    const connect = () => dialog.getByRole("button", { name: "Connect" });
+    await dialog.findByText("App 01");
+    expect(connect()).toBeDisabled();
+    await user.click(dialog.getByRole("button", { name: "App 02" }));
+    expect(connect()).toBeEnabled();
+    // The Database tab has no app picked.
+    const databases = await openTab(user, "Database");
+    expect(databases.getByRole("button", { name: "Connect" })).toBeDisabled();
+    await openTab(user, "All services");
+    await user.click(connect());
+    expect(
+      new URL(String(opened.mock.calls[0]?.[0]), "http://x").pathname,
+    ).toBe("/app-connect/app-2");
+    opened.mockRestore();
+  });
+
+  it("the providers are not on the Database tab", async () => {
+    ready();
+    const { user } = await show();
+    const panel = await openTab(user, "Database");
+    await panel.findAllByRole("listitem");
+    expect(panel.queryByRole("button", { name: "Anthropic" })).toBeNull();
+    expect(panel.queryByRole("button", { name: "OpenAI" })).toBeNull();
+  });
+});
+
+describe("Add service: the tiles", () => {
+  it("shows fifteen tiles and a pager, after the request tile that leads every page", async () => {
+    ready();
+    const { user, dialog } = await show();
+    // GitHub is a leading app: it comes before the alphabetical rest, after
+    // the two providers.
     expect(await dialog.findByText("GitHub")).toBeInTheDocument();
-    expect(dialog.getAllByRole("listitem")[0]).toHaveTextContent("GitHub");
+    expect(dialog.getAllByRole("listitem")[0]).toHaveTextContent(
+      "Request an app",
+    );
+    expect(dialog.getAllByRole("listitem")[3]).toHaveTextContent("GitHub");
     expect(dialog.getAllByRole("listitem")).toHaveLength(16);
-    expect(dialog.getByText("1\u201316 of 19 apps")).toBeInTheDocument();
-    expect(dialog.queryByText("Request an app")).not.toBeInTheDocument();
+    expect(dialog.getByText("1 to 15 of 21 services")).toBeInTheDocument();
     expect(
-      dialog.getByRole("button", { name: "Previous page of apps" }),
+      dialog.getByRole("button", { name: "Previous page of services" }),
     ).toBeDisabled();
-    await user.click(dialog.getByRole("button", { name: "Next page of apps" }));
-    expect(dialog.getByText("17\u201319 of 19 apps")).toBeInTheDocument();
-    // Three apps and the request tile.
-    expect(dialog.getAllByRole("listitem")).toHaveLength(4);
-    expect(dialog.getByText("Request an app")).toBeInTheDocument();
+    await user.click(
+      dialog.getByRole("button", { name: "Next page of services" }),
+    );
+    expect(dialog.getByText("16 to 21 of 21 services")).toBeInTheDocument();
+    // The request tile and the last six.
+    expect(dialog.getAllByRole("listitem")).toHaveLength(7);
+    expect(dialog.getAllByRole("listitem")[0]).toHaveTextContent(
+      "Request an app",
+    );
     expect(
-      dialog.getByRole("button", { name: "Next page of apps" }),
+      dialog.getByRole("button", { name: "Next page of services" }),
     ).toBeDisabled();
   });
 
@@ -295,7 +407,7 @@ describe("Add service: the apps", () => {
     }));
     const { user, dialog } = await show();
     const search = await dialog.findByRole("searchbox", {
-      name: "Find an app",
+      name: "Find a service",
     });
     await user.type(search, "git");
     expect(await dialog.findByText("GitHub")).toBeInTheDocument();
@@ -313,19 +425,23 @@ describe("Add service: the apps", () => {
     ready();
     const { user, dialog } = await show();
     await dialog.findByText("App 01");
-    await user.click(dialog.getByRole("button", { name: "Next page of apps" }));
-    const search = dialog.getByRole("searchbox", { name: "Find an app" });
-    await user.type(search, "postgre");
-    expect(dialog.getByText("1\u20131 of 1 app")).toBeInTheDocument();
-    expect(dialog.getByText("PostgreSQL")).toBeInTheDocument();
+    await user.click(
+      dialog.getByRole("button", { name: "Next page of services" }),
+    );
+    const search = dialog.getByRole("searchbox", { name: "Find a service" });
+    await user.type(search, "githu");
+    expect(dialog.getByText("1 of 1 service")).toBeInTheDocument();
+    expect(dialog.getByText("GitHub")).toBeInTheDocument();
     expect(dialog.queryByText("App 01")).not.toBeInTheDocument();
 
     await user.clear(search);
     // The search was made on page 2. It starts over from the first page.
-    expect(dialog.getByText("1\u201316 of 19 apps")).toBeInTheDocument();
+    expect(dialog.getByText("1 to 15 of 21 services")).toBeInTheDocument();
     await user.type(search, "Zendesk");
-    expect(dialog.getByText("No app matches. Request it:")).toBeInTheDocument();
-    expect(dialog.getByText("No apps")).toBeInTheDocument();
+    expect(
+      dialog.getByText("No service matches. Request it:"),
+    ).toBeInTheDocument();
+    expect(dialog.getByText("No services")).toBeInTheDocument();
     const request = dialog.getByRole("link", { name: /Request an app/ });
     const url = new URL(request.getAttribute("href") ?? "");
     expect(url.origin).toBe("https://github.com");
@@ -333,21 +449,67 @@ describe("Add service: the apps", () => {
     expect(request).toHaveAttribute("rel", "noopener noreferrer");
   });
 
-  it("marks a database, and an app that needs setup is words, not a button", async () => {
+  it("an app that needs setup is words, not a button", async () => {
     ready();
-    const { user, dialog } = await show();
-    // GitHub leads the first page (popular); PostgreSQL is on the second.
+    const { dialog } = await show();
     await dialog.findByText("GitHub");
     expect(
       dialog.queryByRole("button", { name: /GitHub/ }),
     ).not.toBeInTheDocument();
     const github = dialog.getByText("GitHub").closest("li");
-    await user.click(dialog.getByRole("button", { name: "Next page of apps" }));
-    expect(
-      dialog.getByRole("button", { name: /PostgreSQL.*Database/ }),
-    ).toBeInTheDocument();
     // Said in words, not by its dim color alone.
     expect(github).toHaveTextContent("Needs setup");
+  });
+
+  it("lists the databases alone on their tab, in their own words", async () => {
+    ready();
+    const win = fakeWindow();
+    const opened = opensWindow(win);
+    const { user, dialog } = await show();
+    await dialog.findByText("App 01");
+
+    const panel = await openTab(user, "Database");
+    expect(
+      panel.getByRole("searchbox", { name: "Find a database" }),
+    ).toHaveAttribute("placeholder", "Search databases");
+    // The request tile and the one database: no app is listed here.
+    expect(panel.getAllByRole("listitem")).toHaveLength(2);
+    expect(panel.getByText("1 of 1 database")).toBeInTheDocument();
+    expect(panel.queryByText("App 01")).not.toBeInTheDocument();
+    const connect = panel.getByRole("button", { name: "Connect" });
+    expect(connect).toBeDisabled();
+    await user.click(panel.getByRole("button", { name: /PostgreSQL/ }));
+    expect(connect).toBeEnabled();
+
+    // Its tile is on All services too: it is the pick there as well.
+    const all = await openTab(user, "All services");
+    expect(all.getByRole("button", { name: "Connect" })).toBeEnabled();
+
+    await user.click(
+      (await openTab(user, "Database")).getByRole("button", {
+        name: "Connect",
+      }),
+    );
+    expect(
+      new URL(String(opened.mock.calls[0]?.[0]), "http://x").pathname,
+    ).toBe("/app-connect/postgres");
+    opened.mockRestore();
+  });
+
+  it("a link that names a database opens its tab, with it picked", async () => {
+    ready();
+    const { dialog } = await show({ app: "postgres" });
+    expect(
+      await dialog.findByRole("button", { name: /PostgreSQL/, pressed: true }),
+    ).toBeInTheDocument();
+    expect(dialog.getByRole("tab", { name: "Database" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(
+      dialog.getByRole("searchbox", { name: "Find a database" }),
+    ).toHaveValue("PostgreSQL");
+    expect(dialog.getByRole("button", { name: "Connect" })).toBeEnabled();
   });
 
   // A server error is tried once more before the screen says so.
@@ -359,13 +521,25 @@ describe("Add service: the apps", () => {
     appsApi.list.mockResolvedValue({ data: APPS, nextCursor: null });
     const { user, dialog } = await show();
     expect(
-      await dialog.findByText("Could not load the apps"),
+      await dialog.findByText("Could not load the services"),
     ).toBeInTheDocument();
     expect(appsApi.list).toHaveBeenCalledTimes(2);
     expect(dialog.getByText("req-7")).toBeInTheDocument();
     expect(dialog.queryByText(API_SENTENCE)).not.toBeInTheDocument();
     await user.click(dialog.getByRole("button", { name: /Try again/ }));
     expect(await dialog.findByText("App 01")).toBeInTheDocument();
+  });
+
+  it("a double click on a tile is the pick and Connect in one", async () => {
+    ready();
+    const opened = opensWindow(fakeWindow());
+    const { user, dialog } = await show();
+    await user.dblClick(await dialog.findByRole("button", { name: "App 02" }));
+    // One window, opened in the click itself.
+    expect(opened).toHaveBeenCalledTimes(1);
+    expect(
+      dialog.getByRole("heading", { name: "Connect App 02 to Engineering" }),
+    ).toBeInTheDocument();
   });
 
   it("Connect opens the window at once, and the step waits on it with no way back until it is done", async () => {
@@ -397,20 +571,20 @@ describe("Add service: the apps", () => {
       dialog.getByText(/Finish in the window that opened/),
     ).toBeInTheDocument();
     expect(dialog.getByRole("button", { name: /Connecting/ })).toBeDisabled();
+    // Nothing to press but the way to the window: no way back, no retry.
     expect(
-      dialog.getByRole("button", { name: "Back to the apps" }),
-    ).toBeDisabled();
+      dialog.queryByRole("button", { name: "Back to the apps" }),
+    ).not.toBeInTheDocument();
+    expect(
+      dialog.queryByRole("button", { name: "Try again" }),
+    ).not.toBeInTheDocument();
     await user.click(dialog.getByRole("button", { name: "Show the window" }));
     expect(win.focus).toHaveBeenCalledTimes(1);
     expect(servicesApi.create).not.toHaveBeenCalled();
 
-    // Once the window is closed, the way back is open again.
+    // Once the window is closed, the person is back on their services.
     win.closed = true;
-    expect(
-      await dialog.findByText(/The window was closed before/),
-    ).toBeInTheDocument();
-    await user.click(dialog.getByRole("button", { name: "Back to the apps" }));
-    expect(dialog.getByText("App 01")).toBeInTheDocument();
+    await closed();
     opened.mockRestore();
   });
 });
@@ -425,9 +599,11 @@ describe("Add service: opened from a link", () => {
     );
     const panel = within(dialog.getByRole("tabpanel", { name: "API key" }));
     expect(panel.getByLabelText("API host")).toHaveValue("api.stripe.com");
-    // Only the host is filled in: the rest is the person's to type.
+    // Only the host is filled in: the rest is the person's to type, and no
+    // example can replace the host.
     expect(panel.getByLabelText("Name")).toHaveValue("");
     expect(panel.getByLabelText("API key or secret")).toHaveValue("");
+    expect(panel.queryByText("Start from an example")).toBeNull();
     expect(servicesApi.create).not.toHaveBeenCalled();
   });
 
@@ -436,16 +612,16 @@ describe("Add service: opened from a link", () => {
     const win = fakeWindow();
     const opened = opensWindow(win);
     const { user, dialog } = await show({ app: "app-2" });
-    expect(dialog.getByRole("tab", { name: "Connected app" })).toHaveAttribute(
+    expect(dialog.getByRole("tab", { name: "All services" })).toHaveAttribute(
       "aria-selected",
       "true",
     );
     expect(
       await dialog.findByRole("button", { name: "App 02", pressed: true }),
     ).toBeInTheDocument();
-    expect(dialog.getByRole("searchbox", { name: "Find an app" })).toHaveValue(
-      "App 02",
-    );
+    expect(
+      dialog.getByRole("searchbox", { name: "Find a service" }),
+    ).toHaveValue("App 02");
     expect(dialog.getAllByRole("button", { pressed: true })).toHaveLength(1);
     // Nothing opens until the person presses Connect.
     expect(opened).not.toHaveBeenCalled();
@@ -477,9 +653,9 @@ describe("Add service: opened from a link", () => {
     expect(
       await dialog.findByRole("button", { name: "App 01" }),
     ).toBeInTheDocument();
-    expect(dialog.getByRole("searchbox", { name: "Find an app" })).toHaveValue(
-      "",
-    );
+    expect(
+      dialog.getByRole("searchbox", { name: "Find a service" }),
+    ).toHaveValue("");
     expect(dialog.queryAllByRole("button", { pressed: true })).toHaveLength(0);
     expect(dialog.getByRole("button", { name: "Connect" })).toBeDisabled();
     expect(opened).not.toHaveBeenCalled();
@@ -491,9 +667,9 @@ describe("Add service: opened from a link", () => {
     const { dialog } = await show({ app: "github" });
     expect(await dialog.findByText("GitHub")).toBeInTheDocument();
     expect(dialog.getByText(/Needs setup/)).toBeInTheDocument();
-    expect(dialog.getByRole("searchbox", { name: "Find an app" })).toHaveValue(
-      "GitHub",
-    );
+    expect(
+      dialog.getByRole("searchbox", { name: "Find a service" }),
+    ).toHaveValue("GitHub");
     // Its tile is words, with nothing to press, so Connect has nothing to
     // connect.
     expect(dialog.queryByRole("button", { name: /GitHub/ })).toBeNull();
@@ -531,12 +707,14 @@ const connectedMessage = (provider: string, connectionId?: string) =>
 const APP_SERVICE: Service = {
   id: "conn-9",
   vaultId: "v1",
+  source: null,
+  keyPermissions: null,
   kind: "app",
   name: "App 02",
   app: "app-2",
   hosts: ["api.app2.example"],
   state: "ready",
-  permissionSummary: { service: "ask", allow: 2, ask: 1, never: 0 },
+  permissionSummary: aSummary({ service: "ask", allow: 2, ask: 1, never: 0 }),
   allowPlainHttp: false,
   createdAt: "2026-11-25T10:00:00.000Z",
   rotatedAt: "2026-11-25T10:00:00.000Z",
@@ -570,6 +748,8 @@ describe("Add service: connecting an app", () => {
     expect(url.pathname).toBe("/app-connect/app-2");
     expect(url.searchParams.get("vaultId")).toBe("v1");
     expect(url.searchParams.get("orgId")).toBeNull();
+    // A pasted key is one more, never a new value for the one that is there.
+    expect(url.searchParams.get("another")).toBe("1");
     expect(dialog.getByRole("status")).toHaveTextContent(
       /^Finish in the window that opened\. This dialog closes when App 02 is connected\.$/,
     );
@@ -582,6 +762,26 @@ describe("Add service: connecting an app", () => {
     await closed();
     expect(servicesApi.get).toHaveBeenCalledWith("conn-9");
     expect(servicesApi.create).not.toHaveBeenCalled();
+    opened.mockRestore();
+  });
+
+  // After a partial sign-in the window stays open and offers the sign-in
+  // once more, when this dialog has closed on the first answer.
+  it("reads the permissions again on a later answer of the same window, with no second toast", async () => {
+    ready();
+    const opened = opensWindow(fakeWindow());
+    servicesApi.get.mockResolvedValue(APP_SERVICE);
+    const { client, user, dialog } = await show();
+    await pickApp(user, dialog);
+    connectedMessage("app-2", "conn-9");
+    await closed();
+    const permissions = queryKeysFor({}).v2.permissions.detail("conn-9");
+    client.setQueryData(permissions, {});
+    expect(client.getQueryState(permissions)?.isInvalidated).toBe(false);
+
+    connectedMessage("app-2");
+    expect(client.getQueryState(permissions)?.isInvalidated).toBe(true);
+    expect(toast.success).toHaveBeenCalledTimes(1);
     opened.mockRestore();
   });
 
@@ -599,14 +799,12 @@ describe("Add service: connecting an app", () => {
     expect(url.searchParams.get("vaultId")).toBe("v2");
 
     connectedMessage("app-2", "conn-9");
-    expect(
-      await dialog.findByText(
-        "App 02 was not added to Staging. Try again from here.",
-      ),
-    ).toBeInTheDocument();
-    // Not taken: the dialog stays open, with a way to try again.
-    expect(screen.getByRole("dialog")).toBeInTheDocument();
-    expect(dialog.getByRole("button", { name: "Try again" })).toBeEnabled();
+    // Not taken: nothing was added, so the dialog closes and says so.
+    await closed();
+    expect(toast.error).toHaveBeenCalledWith(
+      "App 02 was not added to Staging.",
+    );
+    expect(toast.success).not.toHaveBeenCalled();
     opened.mockRestore();
   });
 
@@ -634,26 +832,24 @@ describe("Add service: connecting an app", () => {
       app: "app-2",
     });
     connectedMessage("app-2", KEY.id);
-    expect(
-      await dialog.findByText(
-        "App 02 was not added to Engineering. Try again from here.",
-      ),
-    ).toBeInTheDocument();
+    await closed();
+    expect(toast.error).toHaveBeenLastCalledWith(
+      "App 02 was not added to Engineering.",
+    );
 
     // The id of another app's connection in the picked vault: not taken.
-    await user.click(dialog.getByRole("button", { name: "Try again" }));
+    await user.click(screen.getByRole("button", { name: "Open it" }));
+    const again = within(await screen.findByRole("dialog"));
+    await pickApp(user, again);
     servicesApi.get.mockResolvedValueOnce({
       ...APP_SERVICE,
       id: "conn-github",
       app: "github",
     });
     connectedMessage("app-2", "conn-github");
-    expect(
-      await dialog.findByText(
-        "App 02 was not added to Engineering. Try again from here.",
-      ),
-    ).toBeInTheDocument();
-    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    await closed();
+    expect(toast.error).toHaveBeenCalledTimes(2);
+    expect(toast.success).not.toHaveBeenCalled();
     expect(servicesApi.get.mock.calls.map(([id]) => id)).toEqual([
       KEY.id,
       "conn-github",
@@ -661,47 +857,48 @@ describe("Add service: connecting an app", () => {
     opened.mockRestore();
   });
 
-  it("a closed window leaves the dialog where it was, with Try again", async () => {
+  it("a closed window takes the person back to their services, with no screen and no word", async () => {
     ready();
     const win = fakeWindow();
     const opened = opensWindow(win);
     const { user, dialog } = await show();
     await pickApp(user, dialog);
     win.closed = true;
-    expect(
-      await dialog.findByText(
-        "The window was closed before App 02 was connected. Nothing was added.",
-      ),
-    ).toBeInTheDocument();
+    await closed();
+    // They closed it themselves: nothing to explain, nothing was read.
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(toast.success).not.toHaveBeenCalled();
     expect(servicesApi.get).not.toHaveBeenCalled();
-    expect(
-      dialog.getByRole("heading", { name: "Connect App 02 to Engineering" }),
-    ).toBeInTheDocument();
-    win.closed = false;
-    await user.click(dialog.getByRole("button", { name: "Try again" }));
-    expect(opened).toHaveBeenCalledTimes(2);
+    expect(opened).toHaveBeenCalledTimes(1);
+    // The next opening starts on the apps again, not on the stopped step.
+    await user.click(screen.getByRole("button", { name: "Open it" }));
+    const again = within(await screen.findByRole("dialog"));
+    expect(await again.findByRole("button", { name: "App 02" })).toBeEnabled();
     opened.mockRestore();
   });
 
-  it("an account already in the vault is not taken for a new one", async () => {
+  it("an account already in the vault is not taken for a new one, and its permissions are read again", async () => {
     ready();
     const opened = opensWindow(fakeWindow());
-    const { user, dialog } = await show();
+    const { client, user, dialog } = await show();
     await pickApp(user, dialog);
+    const permissions = queryKeysFor({}).v2.permissions.detail("conn-9");
+    client.setQueryData(permissions, {});
 
     // The window names only a connection it created.
     connectedMessage("app-2");
-    expect(
-      await dialog.findByText(
-        "This App 02 account was already in Engineering. It was updated, and nothing new was added.",
-      ),
-    ).toBeInTheDocument();
+    await closed();
+    // The sign-in may have added some.
+    expect(client.getQueryState(permissions)?.isInvalidated).toBe(true);
+    expect(toast.success).toHaveBeenCalledWith(
+      "This App 02 account was already in Engineering. It was updated.",
+    );
+    expect(toast.error).not.toHaveBeenCalled();
     expect(servicesApi.get).not.toHaveBeenCalled();
-    expect(dialog.getByRole("button", { name: "Try again" })).toBeEnabled();
     opened.mockRestore();
   });
 
-  it("a blocked window, a failed read, and another app's message each leave the dialog where it was", async () => {
+  it("a blocked window leaves the apps where they are, and a failed read closes with its reason", async () => {
     ready();
     const win = fakeWindow();
     const opened = vi.spyOn(window, "open").mockReturnValueOnce(null);
@@ -709,32 +906,30 @@ describe("Add service: connecting an app", () => {
     const { user, dialog } = await show();
     await pickApp(user, dialog);
     expect(opened).toHaveBeenCalledTimes(1);
-    expect(
-      dialog.getByText(/The browser blocked the connect window/),
-    ).toBeInTheDocument();
+    // Blocked: said in a toast, and the apps are still there to press
+    // Connect again once pop-ups are allowed.
+    expect(toast.error).toHaveBeenCalledWith(
+      "The browser blocked the connect window. Allow pop-ups for this site, then try again.",
+    );
     expect(
       dialog.queryByText(/Finish in the window that opened/),
     ).not.toBeInTheDocument();
-    // Blocked: nothing to wait on, so the way back is open.
-    expect(
-      dialog.getByRole("button", { name: "Back to the apps" }),
-    ).toBeEnabled();
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
 
     opened.mockReturnValue(asWindow(win));
-    await user.click(dialog.getByRole("button", { name: "Try again" }));
+    await user.click(dialog.getByRole("button", { name: "Connect" }));
+    expect(opened).toHaveBeenCalledTimes(2);
     // Another app's window is not this one's answer: the step waits on,
     // and the ids read, listed at the end, hold no "conn-1".
     connectedMessage("app-3", "conn-1");
     expect(dialog.getByRole("button", { name: /Connecting/ })).toBeDisabled();
 
     connectedMessage("app-2", "conn-9");
-    expect(
-      await dialog.findByText(
-        "Could not connect App 02. Nothing was added to Engineering. Try again.",
-      ),
-    ).toBeInTheDocument();
-    expect(dialog.queryByText(API_SENTENCE)).not.toBeInTheDocument();
-    expect(dialog.getByRole("button", { name: "Try again" })).toBeEnabled();
+    await closed();
+    expect(toast.error).toHaveBeenLastCalledWith(
+      "Could not connect App 02. Nothing was added to Engineering.",
+    );
+    expect(screen.queryByText(API_SENTENCE)).not.toBeInTheDocument();
     // The one id read is this app's, and its failed read is tried once more.
     expect(servicesApi.get.mock.calls.map(([id]) => id)).toEqual([
       "conn-9",

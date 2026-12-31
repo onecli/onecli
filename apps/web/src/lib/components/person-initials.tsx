@@ -1,6 +1,7 @@
 import { Avatar, AvatarFallback } from "@onecli/ui/components/avatar";
 import { getInitials } from "@/lib/user-display";
 import { pictureProps } from "./picture-props";
+import { PictureTip } from "./picture-tip";
 
 export interface PersonInitialsProps {
   name: string | null;
@@ -24,9 +25,11 @@ export const PersonInitials = ({
   label,
   className,
 }: PersonInitialsProps) => (
-  <Avatar {...pictureProps(label)} className={className}>
-    <AvatarFallback className="bg-brand text-brand-foreground text-[11px] font-semibold">
-      {getInitials(name, email)}
-    </AvatarFallback>
-  </Avatar>
+  <PictureTip label={label}>
+    <Avatar {...pictureProps(label)} className={className}>
+      <AvatarFallback className="bg-brand text-brand-foreground text-[11px] font-semibold">
+        {getInitials(name, email)}
+      </AvatarFallback>
+    </Avatar>
+  </PictureTip>
 );

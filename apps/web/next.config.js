@@ -46,7 +46,7 @@ const appVersion = resolveAppVersion();
 // under the dev server, so production builds bake no rewrites at all.
 const isDev = process.env.NODE_ENV === "development";
 
-// Where the dev server proxies `/v1`, `/v2`, better-auth and the gateway to. These are
+// Where the dev server proxies the api's paths and the gateway to. These are
 // the services' addresses on the local network — deliberately NOT the public
 // `API_URL`/`GATEWAY_API_URL`: a dev who points those at a tunnel would send
 // the proxy hop back out through the tunnel it came from (web → tunnel → web,
@@ -58,9 +58,41 @@ const devGatewayUrl = (
   process.env.GATEWAY_INTERNAL_URL ?? "http://localhost:10255"
 ).replace(/\/+$/, "");
 
+// The api's paths the dev server proxies, as rewrite sources: its prefixes
+// and its two well-known OAuth paths (packages/api/src/lib/api-surface.ts),
+// and better-auth's `/auth`. Next loads this file with plain Node, so it
+// cannot import that .ts module. next-config-bake.test.ts pins the two equal.
+const DEV_API_SOURCES = [
+  "/v1/:path*",
+  "/v2/:path*",
+  "/mcp/:path*",
+  "/auth/:path*",
+  "/.well-known/oauth-authorization-server",
+  "/.well-known/oauth-protected-resource/:path*",
+];
+
+// The dev server refuses its live-reload socket to a page on any host but
+// localhost, and React waits for that socket: opened through a tunnel, on a LAN
+// address or at 127.0.0.1, the dashboard is drawn but never starts. So the host
+// people open is let in too, in dev only. The rule is the shared resolver's
+// (packages/api/src/lib/public-origins.ts), a .ts module this file cannot
+// import. next-config-bake.test.ts pins the two equal.
+const devAllowedHosts = () => {
+  const address = [
+    process.env.ONECLI_EXTERNAL_URL,
+    process.env.APP_URL,
+    process.env.NEXT_PUBLIC_APP_URL,
+  ].find((value) => value?.trim());
+  if (!isDev || !address || !URL.canParse(address)) return [];
+  const { hostname } = new URL(address);
+  // "tunnel.example.com:8443" parses too, as a scheme with no host.
+  return hostname ? [hostname] : [];
+};
+
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   output: "standalone",
+  allowedDevOrigins: devAllowedHosts(),
   poweredByHeader: false,
   // ONECLI_COMPRESS off: the edge in front compresses. Self-host prod:
   // Next.js compresses.
@@ -135,8 +167,9 @@ const nextConfig = {
   // prefix of our own invention — the gateway's browser routes live under
   // `/v1/*` too, so they'd collide with the api-server's without one. Dev-only
   // but edition-agnostic: a production deployment has its own edge routing,
-  // but cloud DEV behind one tunnel needs the same single origin. For that
-  // cloud-dev tunnel, set BOTH baked vars at dev-server start —
+  // but cloud DEV behind one tunnel needs the same single origin. Any tunnel
+  // is named in ONECLI_EXTERNAL_URL (`devAllowedHosts` above). A cloud-dev one
+  // also needs BOTH baked vars at dev-server start —
   // NEXT_PUBLIC_API_URL=<tunnel-origin> and
   // NEXT_PUBLIC_GATEWAY_API_URL=<tunnel-origin>/gw — since cloud skips the
   // runtime origin injection onprem gets; these rewrites then carry both legs.
@@ -144,9 +177,10 @@ const nextConfig = {
     ? undefined
     : async () => ({
         afterFiles: [
-          { source: "/v1/:path*", destination: `${devApiUrl}/v1/:path*` },
-          { source: "/v2/:path*", destination: `${devApiUrl}/v2/:path*` },
-          { source: "/auth/:path*", destination: `${devApiUrl}/auth/:path*` },
+          ...DEV_API_SOURCES.map((source) => ({
+            source,
+            destination: `${devApiUrl}${source}`,
+          })),
           { source: "/gw/:path*", destination: `${devGatewayUrl}/:path*` },
         ],
       }),

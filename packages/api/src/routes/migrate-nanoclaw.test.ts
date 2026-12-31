@@ -130,9 +130,9 @@ describe("migrate-nanoclaw — the secret data step", () => {
   it("aborts the script when migration fails, and only then", async () => {
     const script = await fetchScript();
     // The failure arm exits; the no-container arm merely skips.
-    expect(script).toContain("nothing has been changed");
+    expect(script).toContain("Nothing has been changed");
     expect(script).toContain("exit 1");
-    expect(script).toContain("skipping secret migration");
+    expect(script).toContain("Skipping secret migration");
   });
 
   it("passes credentials via docker exec -e, never into the heredoc", async () => {

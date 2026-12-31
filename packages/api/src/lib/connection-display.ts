@@ -1,3 +1,5 @@
+import { firstFreeName } from "./free-name";
+
 // Pure, dependency-free display helpers for app connections. Client
 // components import these, so this module must never import the DB, the
 // crypto provider, or any service graph; keep it leaf-only.
@@ -19,7 +21,8 @@ const MAX_HOSTNAME_CHARS = 253;
 export const isBareHostname = (host: string): boolean =>
   host.length <= MAX_HOSTNAME_CHARS && BARE_HOSTNAME.test(host);
 
-/** A JSON column as a plain object, or null for any other JSON shape. */
+/** A JSON value (a column, a provider's answer) as a plain object, or null
+ *  for any other JSON shape. */
 export const asRecord = (value: unknown): Record<string, unknown> | null =>
   value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -38,21 +41,54 @@ export const extractLabel = (
   return null;
 };
 
+/** What the place an account lives in is called: its workspace, its
+ *  organization or its business account, else the tenant host it is bound
+ *  to. Null when none is known. */
+const placeName = (metadata: unknown): string | null => {
+  const record = asRecord(metadata);
+  const name = [
+    record?.workspaceName,
+    record?.organizationName,
+    record?.accountName,
+    record?.[BOUND_HOST_METADATA_KEY],
+  ].find((value) => typeof value === "string" && value !== "");
+  return typeof name === "string" ? name : null;
+};
+
+/** An account's name with its place, for a name two accounts share. */
+const nameInPlace = (name: string, place: string | null): string =>
+  place !== null && place !== name ? `${name} (${place})` : name;
+
+/** Whether a label is `name`, or `name` with the number a taken one gets. */
+const isNumbered = (label: string, name: string): boolean =>
+  label.startsWith(name) && /^( \d+)?$/.test(label.slice(name.length));
+
 /**
- * The label a reconnect writes. A name the user chose (it differs from what
- * the provider called the old account) survives. A provider-derived name
- * follows the account now signed in, so a different account never wears the
- * old one's name. No new identity (a bare token persist) keeps the label.
+ * The label a reconnect writes. A name the user chose survives. One made
+ * here (the provider's name for the account, with the place or the number
+ * that told it from another) follows the account now signed in, so a
+ * different account never wears the old one's name. No new identity (a bare
+ * token persist) keeps the label.
  */
 export const reconnectLabel = (
   existing: { label: string | null; metadata: unknown },
   metadata: Record<string, unknown> | undefined,
 ): string | null => {
+  const { label } = existing;
   const fresh = extractLabel(metadata);
-  if (!fresh) return existing.label;
+  if (!fresh) return label;
   const previous = extractLabel(asRecord(existing.metadata) ?? undefined);
-  const renamedByUser = existing.label !== null && existing.label !== previous;
-  return renamedByUser ? existing.label : fresh;
+  if (label === null || label === previous) return fresh;
+  if (previous === null) return label;
+  const heldPlace = placeName(existing.metadata);
+  const made = [previous, nameInPlace(previous, heldPlace)].some((name) =>
+    isNumbered(label, name),
+  );
+  if (!made) return label;
+  const place = placeName(metadata);
+  return fresh === previous && place === heldPlace
+    ? label
+    : nameInPlace(fresh, place);
 };
 
 /**
@@ -178,6 +214,263 @@ export const databaseConnectionUrl = ({
   return `postgresql://${user}${h}:${port}/${encodeURIComponent(database)}`;
 };
 
+/**
+ * The metadata key a pasted-key connection records its key's public id under
+ * (AWS: the access key id, masked). Never the secret, and never the name.
+ */
+export const KEY_ID_METADATA_KEY = "keyId";
+
+/**
+ * The metadata key a pasted-key connection records its key's whole public
+ * id under (AWS: the access key id). The connect form's field of the same
+ * name starts from it on a reconnect. A public id, never the secret.
+ */
+export const WHOLE_KEY_ID_METADATA_KEY = "accessKeyId";
+
+/** The whole public id of the key a connection holds, or null for one that
+ *  records none (any other app, or a connection saved before it was). */
+const wholeKeyId = (metadata: unknown): string | null => {
+  const value = asRecord(metadata)?.[WHOLE_KEY_ID_METADATA_KEY];
+  return typeof value === "string" && value ? value : null;
+};
+
+/** A masked key id as AWS connections kept it: `AKIA...MPLE`. */
+const MASKED_KEY_ID = /^[A-Z0-9]{4}\.\.\.[A-Z0-9]{4}$/;
+
+/**
+ * Which key a connection holds, from non-secret metadata of any JSON shape,
+ * or null for a connection that records none. A connection saved before the
+ * key id had its own field kept it as the username.
+ */
+export const extractKeyId = (metadata: unknown): string | null => {
+  const record = asRecord(metadata);
+  const keyId = record?.[KEY_ID_METADATA_KEY];
+  if (typeof keyId === "string" && keyId) return keyId;
+  const legacy = record?.username;
+  return typeof legacy === "string" && MASKED_KEY_ID.test(legacy)
+    ? legacy
+    : null;
+};
+
+/** The metadata keys a pasted-key connection records its key's owner under
+ *  (AWS: the account id, and the IAM user's name). Not `username`: a label
+ *  prefers that to the connection's name. */
+export const KEY_ACCOUNT_METADATA_KEY = "accountId";
+export const KEY_USER_METADATA_KEY = "iamUser";
+
+/**
+ * Whose key a connection holds, from non-secret metadata of any JSON shape.
+ * Each is null for a connection that records none, and both for one that
+ * records no key id: another app's own `accountId` (a Stripe account, an
+ * assumed role's) is not a key's owner.
+ */
+export const extractKeyOwner = (
+  metadata: unknown,
+): { account: string | null; user: string | null } => {
+  if (extractKeyId(metadata) === null) return { account: null, user: null };
+  const record = asRecord(metadata);
+  const text = (value: unknown): string | null =>
+    typeof value === "string" && value ? value : null;
+  return {
+    account: text(record?.[KEY_ACCOUNT_METADATA_KEY]),
+    user: text(record?.[KEY_USER_METADATA_KEY]),
+  };
+};
+
+/**
+ * The metadata key a connection made in a form records its method under:
+ * a pasted key (`api_key`) or account details (`credentials_import`). An app
+ * can offer a form beside its sign-in, so the app alone does not say which
+ * one a connection used. A sign-in records none.
+ */
+export const CONNECTED_WITH_METADATA_KEY = "connectedWith";
+export const FORM_CONNECT_METHODS = ["api_key", "credentials_import"] as const;
+export type FormConnectMethod = (typeof FORM_CONNECT_METHODS)[number];
+
+/** The form a connection was made in, from non-secret metadata of any JSON
+ *  shape. Null: a sign-in, or a connection saved before it was recorded. */
+export const extractConnectedWith = (
+  metadata: unknown,
+): FormConnectMethod | null => {
+  const value = asRecord(metadata)?.[CONNECTED_WITH_METADATA_KEY];
+  return FORM_CONNECT_METHODS.find((method) => method === value) ?? null;
+};
+
+/**
+ * What a connect form starts from on a reconnect: for each field marked
+ * `prefill`, the text the connection's non-secret metadata holds under the
+ * field's name. A `secret` field is never read, whatever else it is marked.
+ */
+export const connectFieldValues = (
+  fields: readonly { name: string; prefill?: boolean; secret?: boolean }[],
+  metadata: unknown,
+): Record<string, string> => {
+  const record = asRecord(metadata);
+  return Object.fromEntries(
+    fields.flatMap((field): [string, string][] => {
+      if (!field.prefill || field.secret) return [];
+      const value = record?.[field.name];
+      return typeof value === "string" && value ? [[field.name, value]] : [];
+    }),
+  );
+};
+
+/**
+ * Where an account lives, for an app one person can sign in to in several
+ * places with one address: a workspace (Notion, Linear), a HubSpot portal, a
+ * Supabase organization, a Stripe account, an AWS role, the tenant host a
+ * credential is bound to. An app that records such a place under another key
+ * is added here.
+ */
+const ACCOUNT_PLACE_KEYS = [
+  "workspaceId",
+  "hubId",
+  "organizationId",
+  "accountId",
+  "roleArn",
+  "bound_host",
+] as const;
+
+/** The sites one sign-in reaches, for an app that lets the person pick
+ *  several (Atlassian). Null when none are recorded. */
+const accountSites = (metadata: unknown): string[] | null => {
+  const sites = asRecord(metadata)?.siteIds;
+  return Array.isArray(sites)
+    ? sites.filter((site): site is string => typeof site === "string")
+    : null;
+};
+
+/** Whether a connection's metadata says where its account lives at all. */
+const knowsPlace = (metadata: unknown): boolean =>
+  ACCOUNT_PLACE_KEYS.some((key) => asRecord(metadata)?.[key] != null) ||
+  accountSites(metadata) !== null;
+
+/**
+ * Whether a new connect is for the place a connection holds. A place only
+ * one of them knows is not the same: the connection would be replaced on a
+ * guess, and a copy is easier to put right than a lost login. A sign-in to
+ * several sites must reach every site the connection does.
+ *
+ * `unknownIsSame`: for a connect whose name already says which connection it
+ * is. Only a place both know, and that differs, tells the two apart.
+ */
+const isSamePlace = (
+  held: unknown,
+  fresh: unknown,
+  { unknownIsSame = false } = {},
+): boolean => {
+  const [a, b] = [asRecord(held), asRecord(fresh)];
+  const text = (value: unknown): string | null =>
+    typeof value === "string" || typeof value === "number"
+      ? String(value).toLowerCase()
+      : null;
+  const agree = (one: unknown, other: unknown, same: boolean): boolean =>
+    one === null || other === null ? unknownIsSame || one === other : same;
+  const [heldSites, freshSites] = [accountSites(held), accountSites(fresh)];
+  return (
+    ACCOUNT_PLACE_KEYS.every((key) => {
+      const [one, other] = [text(a?.[key]), text(b?.[key])];
+      return agree(one, other, one === other);
+    }) &&
+    agree(
+      heldSites,
+      freshSites,
+      (heldSites ?? []).every((site) => freshSites?.includes(site)),
+    )
+  );
+};
+
+/**
+ * The connection that holds the account a sign-in was just made with, so a
+ * second sign-in updates it instead of adding a copy.
+ *
+ * What the app called the account decides, not the connection's label: a
+ * person can rename a connection, and its account is still the same. The
+ * label decides only for a connection that records no account. The same
+ * address in two places (two Notion workspaces) is two accounts, and so is
+ * one whose place was not recorded (`isSamePlace`). Undefined when the app
+ * named no account: nothing is ever replaced on a guess.
+ */
+export const findSameAccount = <
+  T extends { label: string | null; metadata?: unknown },
+>(
+  existing: readonly T[],
+  /** The new account's, with the host it is bound to (`withBoundHost`). */
+  metadata: Record<string, unknown> | undefined,
+): T | undefined => {
+  const wanted = extractLabel(metadata)?.toLowerCase().trim();
+  if (!wanted) return undefined;
+  return existing.find((conn) => {
+    const held = extractLabel(asRecord(conn.metadata) ?? undefined);
+    return (
+      (held ?? conn.label)?.toLowerCase().trim() === wanted &&
+      isSamePlace(conn.metadata, metadata)
+    );
+  });
+};
+
+/**
+ * The labels an app's connections have, compared as
+ * `findDuplicateConnection` does: letter case and the spaces around one do
+ * not count. A name that is free here is never taken for one that is there.
+ */
+export const labelsHeld = (
+  existing: readonly { label: string | null }[],
+): Pick<ReadonlySet<string>, "has"> => {
+  const held = new Set(
+    existing.map((conn) => conn.label?.toLowerCase().trim() ?? ""),
+  );
+  return { has: (label) => held.has(label.toLowerCase().trim()) };
+};
+
+/**
+ * The label for a new account whose own name another account of the app
+ * has: one person's address in a second workspace. It says the place, so a
+ * person and an agent can tell the two apart (`sam@acme.com (Acme)`), else
+ * a number (`AWS 2`). Undefined when the name is free.
+ */
+export const newAccountLabel = (
+  existing: readonly { label: string | null }[],
+  metadata: Record<string, unknown> | undefined,
+  /** What the account goes by, when that is not its own name. */
+  name: string | null = extractLabel(metadata),
+): string | undefined => {
+  const taken = labelsHeld(existing);
+  if (!name || !taken.has(name)) return undefined;
+  return firstFreeName(nameInPlace(name, placeName(metadata)), taken);
+};
+
+/**
+ * The label a connect form's account goes by, among the app's `existing`
+ * ones: what the person typed, else what the app calls the account. Null
+ * when neither says.
+ *
+ * `another`: the person adds one more. A typed name, or the app's own on a
+ * key that names no account, does not say which account it is. A taken one
+ * gets a number, so the connection that has it is never replaced. A name the
+ * app gave does say: it is that account again, unless its place is another.
+ */
+export const formAccountLabel = (
+  existing: readonly { label: string | null }[],
+  {
+    typed,
+    metadata,
+    appName,
+    another,
+  }: {
+    typed: string | undefined;
+    metadata: Record<string, unknown> | undefined;
+    appName: string;
+    another: boolean;
+  },
+): string | null => {
+  const account = extractLabel(metadata);
+  const label = typed || account;
+  return another && (typed || !account || account === appName)
+    ? firstFreeName(label || appName, labelsHeld(existing))
+    : label;
+};
+
 /** Two targets are the same database login: same server, database and user. */
 const sameDatabaseTarget = (a: DatabaseTarget, b: DatabaseTarget): boolean =>
   a.host.toLowerCase() === b.host.toLowerCase() &&
@@ -190,7 +483,12 @@ const sameDatabaseTarget = (a: DatabaseTarget, b: DatabaseTarget): boolean =>
  * second one. A database is the same connection when it is the same login
  * (server, database, user): its short name alone (`app`) is shared across
  * servers, and matching by name would overwrite another server's connection.
- * Anything else matches by label, else the provider's only account.
+ * A connection that records which key it holds is the same connection when
+ * it is the same key: its name is its app's, shared by every key of the app.
+ * Two whole key ids decide that. A masked one, which two keys can share,
+ * decides only for a connection saved before the whole id was recorded.
+ * Anything else matches by label, unless the two are in different places,
+ * else the provider's only account.
  */
 export const findDuplicateConnection = <
   T extends { label: string | null; metadata: unknown },
@@ -198,6 +496,8 @@ export const findDuplicateConnection = <
   existing: T[],
   effectiveLabel: string | null,
   metadata: Record<string, unknown> | undefined,
+  /** The person adds one more, so nothing is replaced on a guess. */
+  another = false,
 ): T | undefined => {
   const target = extractDatabaseTarget(metadata);
   if (target) {
@@ -206,9 +506,108 @@ export const findDuplicateConnection = <
       return other !== null && sameDatabaseTarget(other, target);
     });
   }
+  const keyId = asRecord(metadata)?.[KEY_ID_METADATA_KEY];
+  if (typeof keyId === "string" && keyId) {
+    const whole = wholeKeyId(metadata);
+    return existing.find((conn) => {
+      const other = wholeKeyId(conn.metadata);
+      return whole && other
+        ? other === whole
+        : extractKeyId(conn.metadata) === keyId;
+    });
+  }
   if (!effectiveLabel) return existing[0];
-  const wanted = effectiveLabel.toLowerCase().trim();
-  return existing.find((conn) => conn.label?.toLowerCase().trim() === wanted);
+  const plain = (label: string | null) => label?.toLowerCase().trim() ?? "";
+  // A name the person typed, and that is free, is a new connection's.
+  const isFreeName =
+    plain(effectiveLabel) !== plain(extractLabel(metadata)) &&
+    !labelsHeld(existing).has(effectiveLabel);
+  return (
+    existing.find(
+      (conn) =>
+        plain(conn.label) === plain(effectiveLabel) &&
+        isSamePlace(conn.metadata, metadata, { unknownIsSame: !another }),
+    ) ??
+    // A later account of a name was given its place, or a number, as well
+    // (`newAccountLabel`): the place both know says it is that one.
+    existing.find(
+      (conn) =>
+        !isFreeName &&
+        knowsPlace(conn.metadata) &&
+        isSamePlace(conn.metadata, metadata) &&
+        isNumbered(
+          plain(conn.label),
+          plain(nameInPlace(effectiveLabel, placeName(conn.metadata))),
+        ),
+    )
+  );
+};
+
+/**
+ * `findDuplicateConnection`, for a caller that can look at what a
+ * connection holds. A connection saved before the whole key id was recorded
+ * is matched by its masked one, which another key can share. Such a match
+ * counts only once `holdsSameKey` says the connection holds this very key:
+ * else the next match is tried, and with none the key is a new connection.
+ * It is never taken on the masked id alone, because a match is replaced.
+ */
+export const findConfirmedDuplicateConnection = async <
+  T extends { label: string | null; metadata: unknown },
+>(
+  existing: T[],
+  effectiveLabel: string | null,
+  metadata: Record<string, unknown> | undefined,
+  holdsSameKey: (connection: T, wholeKeyId: string) => Promise<boolean>,
+  another = false,
+): Promise<T | undefined> => {
+  const whole = wholeKeyId(metadata);
+  let pool = existing;
+  for (;;) {
+    const candidate = findDuplicateConnection(
+      pool,
+      effectiveLabel,
+      metadata,
+      another,
+    );
+    // No match, a connect that names no key, or two whole ids that agreed.
+    if (!candidate || whole === null || extractKeyId(metadata) === null)
+      return candidate;
+    if (wholeKeyId(candidate.metadata) !== null) return candidate;
+    if (await holdsSameKey(candidate, whole)) return candidate;
+    pool = pool.filter((connection) => connection !== candidate);
+  }
+};
+
+/**
+ * Where a connect form's account goes among the app's `existing` ones: the
+ * connection it updates (`duplicate`), or with none, the `label` of a new
+ * one, which no other has. The vault's connect and the organization's both
+ * settle it here.
+ */
+export const settleFormAccount = async <
+  T extends { label: string | null; metadata: unknown },
+>(
+  existing: T[],
+  {
+    holdsSameKey,
+    ...account
+  }: Parameters<typeof formAccountLabel>[1] & {
+    /** Whether a connection holds this very key (`connectionHoldsKeyId`). */
+    holdsSameKey: (connection: T, wholeKeyId: string) => Promise<boolean>;
+  },
+): Promise<{ duplicate: T | undefined; label: string | undefined }> => {
+  const label = formAccountLabel(existing, account);
+  return {
+    duplicate: await findConfirmedDuplicateConnection(
+      existing,
+      label,
+      account.metadata,
+      holdsSameKey,
+      account.another,
+    ),
+    label:
+      newAccountLabel(existing, account.metadata, label) ?? label ?? undefined,
+  };
 };
 
 /**
@@ -273,6 +672,29 @@ export const deriveBoundHost = (
   if (!spec || typeof raw !== "string") return null;
   const host = normalizeHost(raw);
   return isBoundHostIn(host, spec.zone) ? host : null;
+};
+
+/**
+ * An account's metadata as a connection stores it: the caller's, with
+ * `bound_host` set ONLY from the credential field the gateway gates injection
+ * on (never taken from the caller: a supplied key is dropped). The one place
+ * that sets the key, so every connect path (OAuth callback, API key,
+ * credentials import) records and compares it the same way, and no
+ * provider's own metadata can steer an agent elsewhere.
+ */
+export const withBoundHost = (
+  provider: string,
+  credentials: Record<string, unknown>,
+  metadata: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined => {
+  const boundHost = deriveBoundHost(provider, credentials);
+  if (!metadata && !boundHost) return undefined;
+  const rest = Object.fromEntries(
+    Object.entries(metadata ?? {}).filter(
+      ([key]) => key !== BOUND_HOST_METADATA_KEY,
+    ),
+  );
+  return boundHost ? { ...rest, [BOUND_HOST_METADATA_KEY]: boundHost } : rest;
 };
 
 const isBoundHostIn = (host: string, zone: string): boolean =>

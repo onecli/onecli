@@ -8,11 +8,7 @@ import type {
   ServiceLinkClient,
 } from "../providers/hooks/service-link-hooks";
 import { ServiceError } from "./errors";
-import {
-  SOURCE_NOT_LISTABLE,
-  sessionsCanListSource,
-  sourceProviderName,
-} from "./source-providers";
+import { SOURCE_NOT_LISTABLE } from "./source-providers";
 import {
   USABLE_SHARED_CONNECTION,
   USABLE_SHARED_SECRET,
@@ -20,8 +16,10 @@ import {
 
 /**
  * What an agent session may use: rows of `agent_session_access`, each
- * naming a key (`secretId`), an app (`appConnectionId`) or a paired
- * password manager (`externalSourceId`) of the session's vault.
+ * naming a key (`secretId`) or an app (`appConnectionId`) of the session's
+ * vault. Old rows that name a secret manager (`externalSourceId`) are
+ * left in the table for old gateway pods during a rollout and ignored by
+ * every read here: secret managers are no longer added to sessions.
  *
  * One fence decides what "of the vault" means, for the write and for every
  * read: the vault's own live services, and the organization's services the
@@ -34,14 +32,14 @@ import {
  * Zero credentials: the selects here load ids, names and types only.
  */
 
-export type SessionServiceKind = "app" | "api_key" | "llm_key" | "source";
+export type SessionServiceKind = "app" | "api_key" | "llm_key";
 
 /** One thing a session may use, as its answers show it. */
 export interface SessionServiceView {
   id: string;
   kind: SessionServiceKind;
   name: string;
-  /** The app or LLM provider, a source's provider, or null for a plain key. */
+  /** The app or LLM provider, or null for a plain key. */
   app: string | null;
   /**
    * True: the organization's service, shared with the vault. It is not
@@ -57,7 +55,6 @@ const SHARED_SCOPE = "organization";
 export interface SessionServices {
   secretIds: string[];
   connectionIds: string[];
-  sourceIds: string[];
 }
 
 interface VaultFence {
@@ -163,16 +160,7 @@ const fencedAccessWheres = async (
     return {
       organizationId,
       sessionId: { in: sessionIds },
-      OR: [
-        { secret: fence.secret },
-        { appConnection: fence.connection },
-        {
-          externalSource: {
-            workspaceId: vaultId,
-            workspace: { organizationId },
-          },
-        },
-      ],
+      OR: [{ secret: fence.secret }, { appConnection: fence.connection }],
     };
   });
 };
@@ -195,12 +183,26 @@ const readEachVault = async <T>(
 const serviceNotFound = () =>
   new ServiceError("NOT_FOUND", "No such service in this vault.");
 
-const sourceNotFound = () =>
-  new ServiceError("NOT_FOUND", "No such source in this vault.");
+const SOURCE_REMOVED_MESSAGE =
+  "Secret managers are no longer added to sessions. Point a key at an item instead.";
+
+/**
+ * The deprecated `sources` / `sourceIds` of a session write: none or an
+ * empty list is accepted, anything else is refused, `UNPROCESSABLE`.
+ */
+export const refuseSessionSources = (
+  field: string,
+  sourceIds: readonly string[] | undefined,
+): void => {
+  if (!sourceIds || sourceIds.length === 0) return;
+  throw new ServiceError("UNPROCESSABLE", SOURCE_REMOVED_MESSAGE, [
+    { field, issue: SOURCE_NOT_LISTABLE, message: SOURCE_REMOVED_MESSAGE },
+  ]);
+};
 
 /**
  * The services a session is given. `"all"`: every service the vault has
- * now, and never a source. A list: each id must be a service the vault has
+ * now. A list: each id must be a service the vault has
  * now, or the whole ask is `NOT_FOUND`, the same for an id of another vault
  * or another organization as for one that does not exist.
  */
@@ -237,75 +239,6 @@ export const resolveSessionServices = async (
   };
 };
 
-/**
- * The vault's sources a session is given: each id must be one of them, and
- * one a session can list. A source that is read through keys only is
- * refused, `UNPROCESSABLE`: the row would do nothing.
- */
-export const resolveSessionSources = async (
-  client: ServiceLinkClient,
-  organizationId: string,
-  vaultId: string,
-  sourceIds: readonly string[],
-): Promise<string[]> => {
-  const ids = [...new Set(sourceIds)];
-  if (ids.length === 0) return [];
-  const rows = await client.vaultConnection.findMany({
-    where: {
-      id: { in: ids },
-      workspaceId: vaultId,
-      workspace: { organizationId },
-    },
-    select: { id: true, provider: true },
-  });
-  if (rows.length !== ids.length) throw sourceNotFound();
-  const unlistable = rows.find((row) => !sessionsCanListSource(row.provider));
-  if (unlistable) {
-    const message = `${sourceProviderName(unlistable.provider)} is used through keys that point at it, so an agent session cannot list it.`;
-    throw new ServiceError("UNPROCESSABLE", message, [
-      { field: "sources", issue: SOURCE_NOT_LISTABLE, message },
-    ]);
-  }
-  return rows.map((row) => row.id);
-};
-
-/**
- * One id as the one row to give: a service the vault has now, else one of
- * its sources. `NOT_FOUND` for anything else.
- */
-export const resolveSessionAddition = async (
-  client: ServiceLinkClient,
-  organizationId: string,
-  vaultId: string,
-  id: string,
-): Promise<SessionServices> => {
-  try {
-    const found = await resolveSessionServices(
-      client,
-      organizationId,
-      vaultId,
-      [id],
-    );
-    return { ...found, sourceIds: [] };
-  } catch (err) {
-    if (!(err instanceof ServiceError) || err.code !== "NOT_FOUND") throw err;
-  }
-  try {
-    const sourceIds = await resolveSessionSources(
-      client,
-      organizationId,
-      vaultId,
-      [id],
-    );
-    return { secretIds: [], connectionIds: [], sourceIds };
-  } catch (err) {
-    if (err instanceof ServiceError && err.code === "NOT_FOUND") {
-      throw serviceNotFound();
-    }
-    throw err;
-  }
-};
-
 /** Writes the rows of what a session is given. One already there is left as it is. */
 export const addSessionAccessInTx = async (
   tx: Prisma.TransactionClient,
@@ -323,10 +256,6 @@ export const addSessionAccessInTx = async (
     ...services.connectionIds.map((appConnectionId) => ({
       ...base,
       appConnectionId,
-    })),
-    ...services.sourceIds.map((externalSourceId) => ({
-      ...base,
-      externalSourceId,
     })),
   ];
   if (data.length === 0) return 0;
@@ -350,7 +279,7 @@ export const removeSessionAccessInTx = async (
     where: {
       sessionId: session.id,
       organizationId: session.organizationId,
-      OR: [{ secretId: id }, { appConnectionId: id }, { externalSourceId: id }],
+      OR: [{ secretId: id }, { appConnectionId: id }],
     },
   });
   return count;
@@ -363,7 +292,6 @@ const accessSelect = {
   appConnection: {
     select: { id: true, provider: true, label: true, scope: true },
   },
-  externalSource: { select: { id: true, provider: true, name: true } },
 } satisfies Prisma.AgentSessionAccessSelect;
 
 type AccessRow = Prisma.AgentSessionAccessGetPayload<{
@@ -391,16 +319,6 @@ const toView = (row: AccessRow): SessionServiceView | null => {
       shared: scope === SHARED_SCOPE,
     };
   }
-  if (row.externalSource) {
-    const { id, provider, name } = row.externalSource;
-    return {
-      id,
-      kind: "source",
-      name: name ?? provider,
-      app: provider,
-      shared: false,
-    };
-  }
   return null;
 };
 
@@ -408,7 +326,7 @@ const toView = (row: AccessRow): SessionServiceView | null => {
  * The vaults in which a session's row for this service counts, for the
  * list "sessions with this service". The same fence as a session's own
  * list, read from the service's side, in a number of reads that does not
- * grow with the vaults: the vault's own service or a source counts in its
+ * grow with the vaults: the vault's own service counts in its
  * own vault. A shared service that can be used counts in the vaults it is
  * linked to, asked of the link hook once, for the vaults that have a
  * session holding it. An id that names nothing here counts nowhere.
@@ -424,7 +342,7 @@ export const vaultsWhereServiceCounts = async (
   };
   const shared = { scope: "organization", organizationId, workspaceId: null };
   const select = { scope: true, workspaceId: true } as const;
-  const [secret, connection, source] = await Promise.all([
+  const [secret, connection] = await Promise.all([
     client.secret.findFirst({
       where: {
         id: serviceId,
@@ -441,12 +359,7 @@ export const vaultsWhereServiceCounts = async (
       },
       select,
     }),
-    client.vaultConnection.findFirst({
-      where: { id: serviceId, workspace: { organizationId } },
-      select: { workspaceId: true },
-    }),
   ]);
-  if (source) return [source.workspaceId];
   const service = secret ?? connection;
   if (!service) return [];
   if (service.scope !== SHARED_SCOPE) {
@@ -479,10 +392,9 @@ export const vaultsWhereServiceCounts = async (
 
 /**
  * What each of these sessions may use now, oldest first. Only rows
- * inside their vault's fence: a deleted service, one shared no more, or a
- * source that left the vault is not listed. A session with nothing has an
- * empty list. This loads a row for every service of every session, so it
- * is for one session's read: a list counts with `sessionServiceCountsOf`.
+ * inside their vault's fence: a deleted service or one shared no more is
+ * not listed, nor an old row naming a secret manager. A session with nothing has an
+ * empty list.
  */
 export const sessionServicesOf = async (
   organizationId: string,
@@ -504,29 +416,5 @@ export const sessionServicesOf = async (
     const view = toView(row);
     if (view) out.get(row.sessionId)?.push(view);
   }
-  return out;
-};
-
-/**
- * How many services each of these sessions may use now, under the same
- * fence as `sessionServicesOf`, counted by the database: no row of a
- * service is loaded. A session with nothing counts 0.
- */
-export const sessionServiceCountsOf = async (
-  organizationId: string,
-  sessions: readonly { id: string; vaultId: string }[],
-): Promise<Map<string, number>> => {
-  const out = new Map<string, number>(
-    sessions.map((session) => [session.id, 0]),
-  );
-  const wheres = await fencedAccessWheres(db, organizationId, sessions);
-  const counts = await readEachVault(wheres, (where) =>
-    db.agentSessionAccess.groupBy({
-      by: ["sessionId"],
-      where,
-      _count: { _all: true },
-    }),
-  );
-  for (const { sessionId, _count } of counts) out.set(sessionId, _count._all);
   return out;
 };

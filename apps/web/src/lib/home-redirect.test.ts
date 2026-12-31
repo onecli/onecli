@@ -107,9 +107,9 @@ describe("the home page's landing", () => {
   });
 
   it("a parked return address still wins", async () => {
-    localStorage.setItem("postAuthCallbackUrl", "/start-session");
+    localStorage.setItem("postAuthCallbackUrl", "/claim");
     apiFetch.mockResolvedValue(response(200, NEW_ACCOUNT));
-    expect(await resolveHomeRedirect()).toBe("/start-session");
+    expect(await resolveHomeRedirect()).toBe("/claim");
     expect(localStorage.getItem("postAuthCallbackUrl")).toBeNull();
   });
 

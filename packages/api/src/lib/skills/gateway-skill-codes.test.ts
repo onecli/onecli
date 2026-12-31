@@ -2,7 +2,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { getGatewaySkill } from "./gateway-skill";
+import { SKILL_FILES, getGatewaySkill } from "./gateway-skill";
 
 /**
  * The gateway answers an agent with an `error` code, written in Rust. The
@@ -192,4 +192,12 @@ describe("the gateway skill and the gateway's error codes", () => {
       ).toEqual([]);
     },
   );
+
+  it("explains the same codes in the onecli skill's errors.md", () => {
+    // One text, two ways to it: an agent with the `onecli` skill reads the
+    // codes in this file, and one with an older CLI's copy in that copy.
+    expect(
+      sorted(explainedIn(failureSection(SKILL_FILES["errors.md"]))),
+    ).toEqual(sorted(explainedIn(failureSection(getGatewaySkill()))));
+  });
 });

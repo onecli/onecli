@@ -1,6 +1,6 @@
 import { Skeleton } from "@onecli/ui/components/skeleton";
 import { SectionSkeleton } from "@/lib/dashboard/shell/section-skeleton";
-import { SCREENS_NAV_IDS } from "./screens-nav";
+import { ScreensSidebarSkeleton } from "./screens-sidebar-skeleton";
 
 /**
  * The shell before it can draw itself (sign-in resolving, the session
@@ -22,19 +22,12 @@ export const ScreensShellSkeleton = ({
     className="flex min-h-svh w-full"
   >
     <span className="sr-only">Loading</span>
-    <div className="bg-sidebar hidden w-64 shrink-0 flex-col gap-2 border-r p-2 md:flex">
-      <Skeleton className="m-2 h-6 w-24" />
-      <div className="flex flex-col gap-1 p-2">
-        {/* One line per page row, so the rows land where these sat. */}
-        {SCREENS_NAV_IDS.map((id) => (
-          <Skeleton key={id} className="h-8 w-full" />
-        ))}
-      </div>
-      <Skeleton className="mt-auto h-12 w-full" />
-    </div>
+    <ScreensSidebarSkeleton />
     <div className="bg-background flex min-w-0 flex-1 flex-col">
+      {/* The toggle's own place in the top bar, so it lands where this
+          sat. */}
       <div className="flex h-12 shrink-0 items-center border-b px-4">
-        <Skeleton className="size-7" />
+        <Skeleton className="-ml-2 size-7" />
       </div>
       <div className="mx-auto w-full max-w-6xl min-w-0 p-4 sm:p-6">{body}</div>
     </div>

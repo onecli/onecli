@@ -101,10 +101,6 @@ describe.skipIf(!PROOF_URL)("/v2/org (real PostgreSQL)", () => {
           },
         },
         {
-          sessionFreshness: {
-            lastConfirmedAt: async () => new Date(Date.now() - 1_000),
-            confirm: async () => "unsupported",
-          },
           hooks: { accessCheck },
         },
       );

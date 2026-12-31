@@ -33,6 +33,9 @@ const AwsRoleConnectPage = () => {
     vaultId: searchParams.get("vaultId") ?? undefined,
     orgId: searchParams.get("orgId") ?? undefined,
   };
+  // Set for Configure on a role already connected: the form then starts
+  // from the role and region it holds, and the save lands on that connection.
+  const connectionId = searchParams.get("connectionId") ?? undefined;
   const { data: externalId, isPending, isError } = useAwsExternalId(scope);
 
   return (
@@ -50,8 +53,11 @@ const AwsRoleConnectPage = () => {
             : undefined,
       }}
       hasDefaults={true}
+      connectionId={connectionId}
+      another={searchParams.get("another") === "1"}
       vaultId={scope.vaultId}
       orgId={scope.orgId}
+      sessionId={searchParams.get("session") ?? undefined}
       preContent={
         <AwsTrustPolicyInfo
           externalId={externalId ?? null}

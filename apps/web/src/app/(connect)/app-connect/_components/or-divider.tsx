@@ -9,7 +9,7 @@ export interface OrDividerProps extends React.ComponentProps<"div"> {
 export const OrDivider = ({ label, className, ...props }: OrDividerProps) => (
   <div className={cn("flex items-center gap-3", className)} {...props}>
     <div className="bg-border h-px flex-1" />
-    <span className="text-muted-foreground/60 text-[10px] uppercase tracking-widest">
+    <span className="text-muted-foreground text-[10px] uppercase tracking-widest">
       {label}
     </span>
     <div className="bg-border h-px flex-1" />

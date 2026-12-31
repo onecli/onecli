@@ -8,12 +8,15 @@ import type { TenantScope } from "./tenant-scope";
 import type { CiphertextOwner } from "../lib/crypto-types";
 import { scopeWhere, scopeCreate, scopeOwnership } from "./tenant-scope";
 import {
-  BOUND_HOST_METADATA_KEY,
-  deriveBoundHost,
+  WHOLE_KEY_ID_METADATA_KEY,
+  asRecord,
   extractLabel,
   reconnectLabel,
+  withBoundHost,
 } from "../lib/connection-display";
-import { missingPermissions } from "../apps/missing-permissions";
+import { keyGrantOf } from "../apps/missing-permissions";
+import { reportedMissingPermissions } from "../apps/tool-grants";
+import { askGrant } from "../apps/ask-grant";
 import {
   appDefaultFor,
   withVaultPolicyTx,
@@ -21,28 +24,6 @@ import {
   writeServicePermissionsInTx,
   type VaultAppDefault,
 } from "./permission-service";
-
-/**
- * The metadata to persist: the caller's, with `bound_host` set ONLY from the
- * credential field the gateway gates injection on (never taken from the
- * caller — a supplied key is dropped). The one write point for that key, so
- * every connect path (OAuth callback, API key, credentials import) records it
- * the same way, and no provider's own metadata can steer an agent elsewhere.
- */
-const withBoundHost = (
-  provider: string,
-  credentials: Record<string, unknown>,
-  metadata: Record<string, unknown> | undefined,
-): Record<string, unknown> | undefined => {
-  const boundHost = deriveBoundHost(provider, credentials);
-  if (!metadata && !boundHost) return undefined;
-  const rest = Object.fromEntries(
-    Object.entries(metadata ?? {}).filter(
-      ([key]) => key !== BOUND_HOST_METADATA_KEY,
-    ),
-  );
-  return boundHost ? { ...rest, [BOUND_HOST_METADATA_KEY]: boundHost } : rest;
-};
 
 const CONNECTION_SELECT = {
   id: true,
@@ -62,10 +43,11 @@ const CONNECTION_SELECT = {
 } as const satisfies Prisma.AppConnectionSelect;
 
 /**
- * A listed connection plus the requested permissions its grant lacks (the
- * user unticked them on the consent screen). Derived on read from the stored
- * `scopes`, so it covers every existing row and clears itself on a reconnect
- * that grants them. Names and descriptions only: never a credential.
+ * A listed connection plus the permissions its grant lacks: left out when
+ * the person signed in, or not given to the key at its app. Derived on read
+ * from the stored `scopes`, so it covers every existing row and clears
+ * itself once they are granted (a reconnect, or a refresh for a key). Names
+ * and descriptions only: never a credential.
  */
 const withMissingPermissions = <
   T extends { provider: string; scopes: string[] },
@@ -73,11 +55,129 @@ const withMissingPermissions = <
   connection: T,
 ) => ({
   ...connection,
-  missingPermissions: missingPermissions(
+  missingPermissions: reportedMissingPermissions(
     connection.provider,
     connection.scopes,
   ),
 });
+
+/**
+ * Whether a connection of this scope holds the key with this public id (an
+ * AWS access key id), read from its stored credentials. For a connect that
+ * must know whether a new key is the one a connection already holds, when
+ * the connection's metadata keeps only a masked id (`connection-display`).
+ *
+ * Only the answer leaves: nothing of the credentials is returned or logged.
+ * A connection that cannot be read is not the same key, so a connect never
+ * replaces one it could not check.
+ */
+export const connectionHoldsKeyId = async (
+  scope: TenantScope,
+  connectionId: string,
+  wholeKeyId: string,
+): Promise<boolean> => {
+  const row = await db.appConnection.findFirst({
+    where: { ...scopeOwnership(scope, connectionId), deletedAt: null },
+    select: {
+      id: true,
+      credentials: true,
+      organizationId: true,
+      workspaceId: true,
+    },
+  });
+  if (!row?.credentials) return false;
+  try {
+    const owner = await scopedOwner("appConnection", row, row.id);
+    const stored: unknown = JSON.parse(
+      await getCrypto().decrypt(row.credentials, owner),
+    );
+    // An app that records a key id stores the key under the same field
+    // name in its credentials as in its metadata (its form's field name).
+    return asRecord(stored)?.[WHOLE_KEY_ID_METADATA_KEY] === wholeKeyId;
+  } catch {
+    return false;
+  }
+};
+
+/** What a connection's provider said its stored credentials may do. */
+export interface AskedGrant {
+  /** The grant to keep. */
+  grant: string[];
+  /**
+   * The stored credentials the provider was asked with, as stored. The
+   * answer is theirs alone: `keepConnectionGrant` drops it when the
+   * connection holds others by then.
+   */
+  askedWith: string;
+}
+
+/**
+ * Asks a connection's provider again what its stored credentials may do.
+ * For an app given credentials whose provider can be asked (`KeyGrant`).
+ * Nothing is kept here: the provider can take seconds, and no transaction is
+ * held open for it (`keepConnectionGrant` keeps it).
+ *
+ * - `unreadable`: the app has no such question, or there is no such
+ *   connection in this scope.
+ * - `no_answer`: the provider did not say. The grant already kept stays.
+ *
+ * The credentials are read to ask, and nothing of them leaves: not in the
+ * answer, not in a log.
+ */
+export const askConnectionGrant = async (
+  scope: TenantScope,
+  connectionId: string,
+): Promise<AskedGrant | "unreadable" | "no_answer"> => {
+  const where = { ...scopeOwnership(scope, connectionId), deletedAt: null };
+  const row = await db.appConnection.findFirst({
+    where,
+    select: {
+      id: true,
+      provider: true,
+      credentials: true,
+      organizationId: true,
+      workspaceId: true,
+    },
+  });
+  const can = row ? keyGrantOf(row.provider) : undefined;
+  if (!row?.credentials || !can) return "unreadable";
+  let grant: string[] | null;
+  try {
+    const owner = await scopedOwner("appConnection", row, row.id);
+    const stored = asRecord(
+      JSON.parse(await getCrypto().decrypt(row.credentials, owner)),
+    );
+    grant = stored ? await askGrant(can.read, stored) : null;
+  } catch {
+    // Credentials that cannot be read ask nothing.
+    grant = null;
+  }
+  return grant === null ? "no_answer" : { grant, askedWith: row.credentials };
+};
+
+/**
+ * Keeps a provider's answer as the connection's grant, in the caller's
+ * transaction. False when nothing was kept: the connection is gone, or its
+ * key was replaced while the provider was being asked. The answer is then
+ * the old key's, and the grant the new key was given when it connected
+ * stays.
+ */
+export const keepConnectionGrant = async (
+  tx: Prisma.TransactionClient,
+  scope: TenantScope,
+  connectionId: string,
+  asked: AskedGrant,
+): Promise<boolean> => {
+  const { count } = await tx.appConnection.updateMany({
+    where: {
+      ...scopeOwnership(scope, connectionId),
+      deletedAt: null,
+      credentials: asked.askedWith,
+    },
+    data: { scopes: asked.grant },
+  });
+  return count > 0;
+};
 
 export const listConnections = async (scope: TenantScope) => {
   const rows = await db.appConnection.findMany({
@@ -222,16 +322,26 @@ export const createConnection = async (
   });
 };
 
+/**
+ * A person signed in again on a connection that exists, perhaps to another
+ * account: its credential is replaced and its id stays. It moves
+ * `accountVersion`, so nothing approved or answered for the account before
+ * is used for this one. A token refresh is not a reconnect and never comes
+ * here.
+ */
 export const reconnectConnection = async (
   scope: TenantScope,
   connectionId: string,
   credentials: Record<string, unknown>,
-  options?: {
+  options: {
     scopes?: string[];
     metadata?: Record<string, unknown>;
     label?: string;
-    /** AppConfig row that minted these credentials; null for env/no-config. */
-    appConfigId?: string;
+    /**
+     * The AppConfig row that minted these credentials. Undefined for env or
+     * no config, which clears the link the credentials before had.
+     */
+    appConfigId: string | undefined;
   },
   executor: Prisma.TransactionClient = db,
 ) => {
@@ -259,12 +369,12 @@ export const reconnectConnection = async (
     executor,
   );
 
-  let reconnectMetadata = options?.metadata;
-  let reconnectScopes = options?.scopes;
+  let reconnectMetadata = options.metadata;
+  let reconnectScopes = options.scopes;
   if (existing.provider === "github-app") {
     const previous = await readGitHubCredentials(existing.credentials, owner);
     if (
-      options?.metadata &&
+      options.metadata &&
       (previous.app_id !== credentials.app_id ||
         previous.installation_id !== credentials.installation_id)
     ) {
@@ -318,7 +428,7 @@ export const reconnectConnection = async (
         ([key, value]) => `${key}:${value}`,
       );
       reconnectMetadata = {
-        ...(options?.metadata ??
+        ...(options.metadata ??
           (existing.metadata &&
           typeof existing.metadata === "object" &&
           !Array.isArray(existing.metadata)
@@ -336,17 +446,8 @@ export const reconnectConnection = async (
     owner,
   );
 
-  // Provenance is rewritten only when the caller expresses one: a re-mint
-  // passes `appConfigId` (a value to link, or `undefined` to clear a stale
-  // link); a bare token-persist omits the key entirely so the existing link is
-  // preserved (Prisma treats an absent field as "leave unchanged").
-  const provenanceUpdate =
-    options && "appConfigId" in options
-      ? { appConfigId: options.appConfigId ?? null }
-      : {};
-
-  // Metadata is replaced only when the caller sends it (a re-auth); a bare
-  // token persist leaves it — and its recorded bound host — untouched.
+  // Replaced only when the caller sends it: a key pasted with no metadata
+  // leaves what is there, and its recorded bound host, untouched.
   const metadata = reconnectMetadata
     ? withBoundHost(existing.provider, credentials, reconnectMetadata)
     : undefined;
@@ -360,20 +461,20 @@ export const reconnectConnection = async (
       },
       data: {
         status: "connected",
-        // New credentials supersede the ones the provider refused. Also right for
-        // a bare token persist: it only happens after a successful refresh.
+        // New credentials supersede the ones the provider refused.
         reauthRequiredAt: null,
         // New credentials: the service was rotated now.
         rotatedAt: new Date(),
+        accountVersion: { increment: 1 },
         // An explicit label wins; otherwise `reconnectLabel` keeps a user's
         // rename and lets a provider-derived name follow the account.
-        label: options?.label || reconnectLabel(existing, options?.metadata),
+        label: options.label || reconnectLabel(existing, metadata),
         credentials: encryptedCredentials,
         scopes: reconnectScopes ?? undefined,
         metadata: metadata as Prisma.InputJsonValue | undefined,
-        ...provenanceUpdate,
+        appConfigId: options.appConfigId ?? null,
         // Re-auth gives a shared connection its own key, retaining its repo pin.
-        ...(options?.metadata ? { sourceConnectionId: null } : {}),
+        ...(options.metadata ? { sourceConnectionId: null } : {}),
       },
       select: { id: true, provider: true, status: true, label: true },
     })
@@ -389,8 +490,6 @@ export const reconnectConnection = async (
       }
       throw error;
     });
-  // A re-auth can move the bound host (a different org); a bare token
-  // persist carries no metadata and changes nothing the agent reads.
   return updated;
 };
 

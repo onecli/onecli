@@ -24,12 +24,6 @@ export const ERROR_STATUS = {
   idempotency_conflict: 422,
   precondition_required: 428,
   rate_limited: 429,
-  // The four answers of an agent session request's poll that is not done yet or never will
-  // be, with the names and the status RFC 8628 gives them.
-  authorization_pending: 400,
-  slow_down: 400,
-  access_denied: 400,
-  expired_token: 400,
   internal: 500,
   unavailable: 503,
 } as const satisfies Record<string, ContentfulStatusCode>;
@@ -49,10 +43,6 @@ const ERROR_CODE_LIST = [
   "idempotency_conflict",
   "precondition_required",
   "rate_limited",
-  "authorization_pending",
-  "slow_down",
-  "access_denied",
-  "expired_token",
   "internal",
   "unavailable",
 ] as const satisfies readonly ErrorCode[];
@@ -94,7 +84,7 @@ export const errorBodySchema = z
       }),
       docUrl: z.string().optional().openapi({
         description:
-          "A page that says what to do next. On a 401: how an agent gets an agent session.",
+          "A page that says what to do next. On a 401, and on a call that is gone: how an agent gets an agent session. On a path the API does not know: the index of the docs.",
       }),
     }),
   })
@@ -107,6 +97,10 @@ export const errorJson = (description: string) => ({
   description,
   content: { "application/json": { schema: errorBodySchema } },
 });
+
+/** What a write that adds an approval says of plans, in every such body. */
+export const APPROVAL_PLAN_NOTE =
+  "Where the deployment has plans, a new approval needs one that has approvals. Without it the write is refused, 403 with a detail whose issue is plan_required, and nothing is saved. An approval already set stays, and can be sent back as it is.";
 
 /** The `{id}` path parameter every `/v2` route names its resource by. */
 export const idParams = (description: string) =>
@@ -122,6 +116,9 @@ export const idParams = (description: string) =>
 export const requestIdOf = (c: Context): string | null =>
   c.res.headers.get("X-Request-Id");
 
+/** The index of the docs, for a caller that asked for what is not here. */
+export const DOCS_INDEX = "https://onecli.sh/docs/llms.txt";
+
 /** The page an error code points to, when it has one. */
 const docUrlOf = (code: ErrorCode): string | null =>
   code === "unauthenticated" ? authMdUrl() : null;
@@ -131,18 +128,16 @@ export const errorBody = (
   code: ErrorCode,
   message: string,
   details: ErrorDetail[] = [],
-): ErrorBody => {
-  const docUrl = docUrlOf(code);
-  return {
-    error: {
-      code,
-      message,
-      details,
-      requestId: requestIdOf(c),
-      ...(docUrl === null ? {} : { docUrl }),
-    },
-  };
-};
+  docUrl: string | null = docUrlOf(code),
+): ErrorBody => ({
+  error: {
+    code,
+    message,
+    details,
+    requestId: requestIdOf(c),
+    ...(docUrl === null ? {} : { docUrl }),
+  },
+});
 
 /** Answer `/v2`'s error shape with the code's own status. */
 export const errorResponse = (
@@ -152,10 +147,17 @@ export const errorResponse = (
   details: ErrorDetail[] = [],
 ) => c.json(errorBody(c, code, message, details), ERROR_STATUS[code]);
 
-/** One detail per zod issue, the path joined by dots. */
+/**
+ * One detail per zod issue, the path joined by dots. A refinement names its
+ * own issue with `params: { issue }`, so a client can tell its refusals
+ * apart; any other issue is named by its zod code.
+ */
 export const zodDetails = (error: ZodError): ErrorDetail[] =>
   error.issues.map((issue) => ({
     field: issue.path.map(String).join("."),
-    issue: issue.code,
+    issue:
+      issue.code === "custom" && typeof issue.params?.issue === "string"
+        ? issue.params.issue
+        : issue.code,
     message: issue.message,
   }));

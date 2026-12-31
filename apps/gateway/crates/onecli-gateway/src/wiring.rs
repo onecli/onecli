@@ -12,6 +12,7 @@ use std::sync::Arc;
 use anyhow::Result;
 
 use approval::ApprovalStore;
+use ca::rotation::CaStore;
 use cache::flush::FlushSignal;
 use cache::CacheStore;
 use context::auth::{RoleCheck, SessionValidator};
@@ -58,6 +59,7 @@ pub trait SharedStores: Send + Sync {
 #[derive(Default)]
 pub struct Hooks {
     envelope: Option<EnvelopeBackend>,
+    ca_store: Option<CaStoreBackend>,
     shared_stores: Option<Box<dyn SharedStores>>,
     session_check: Option<Box<dyn SessionValidator>>,
     role_check: Option<Box<dyn RoleCheck>>,
@@ -69,10 +71,18 @@ pub struct Hooks {
     shared_services: Option<Box<dyn SharedServices>>,
     startup_check: Option<StartupCheck>,
     analytics: Option<telemetry::Analytics>,
+    telemetry_observer: Option<Box<dyn telemetry::observer::Observer>>,
     default_workspace_fallback: Option<bool>,
+    pinned_dashboard_origin: bool,
     keeps_model_calls: bool,
     build_label: Option<&'static str>,
 }
+
+/// Builds the store `--rotate-ca` works on. `None` for a deployment that keeps
+/// its CA on the gateway's disk.
+pub(crate) type CaStoreBackend = Box<
+    dyn FnOnce() -> Pin<Box<dyn Future<Output = Result<Option<Box<dyn CaStore>>>> + Send>> + Send,
+>;
 
 /// A build's own check of the deployment, run once at startup. An error
 /// refuses to start.
@@ -106,6 +116,33 @@ impl Hooks {
             })
         }));
         self
+    }
+
+    /// Where the build keeps the gateway's CA, for `--rotate-ca`. `build` runs
+    /// only in that mode, and answers `None` for a deployment that keeps it
+    /// in the gateway's data dir, which is where every other build does.
+    #[must_use]
+    pub fn with_ca_store<F, Fut, S>(mut self, build: F) -> Self
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<Option<S>>> + Send + 'static,
+        S: CaStore + 'static,
+    {
+        self.ca_store = Some(Box::new(move || {
+            Box::pin(async move {
+                Ok(build()
+                    .await?
+                    .map(|store| Box::new(store) as Box<dyn CaStore>))
+            })
+        }));
+        self
+    }
+
+    pub(crate) async fn ca_store(&mut self) -> Result<Option<Box<dyn CaStore>>> {
+        match self.ca_store.take() {
+            Some(build) => build().await,
+            None => Ok(None),
+        }
     }
 
     /// Stores to use when a shared store is configured. Without them such a
@@ -198,6 +235,17 @@ impl Hooks {
         self.analytics.take()
     }
 
+    /// An observer of the request telemetry and of the approvals people
+    /// decide (`telemetry::observer::Observer`). Without one, none is told.
+    #[must_use]
+    pub fn with_telemetry_observer(
+        mut self,
+        observer: impl telemetry::observer::Observer + 'static,
+    ) -> Self {
+        self.telemetry_observer = Some(Box::new(observer));
+        self
+    }
+
     /// Also log un-injected, allowed calls to model providers in the
     /// request log (token usage and spend). Without it, only injected or
     /// non-allowed requests are logged.
@@ -285,9 +333,31 @@ impl Hooks {
         self.default_workspace_fallback.unwrap_or(true)
     }
 
-    /// Install the session and role checks. Called once by `run`.
+    /// Answer browser CORS for the dashboard origin alone, as the API does
+    /// on a build that serves many organizations. Without it the gateway
+    /// answers every origin the API trusts: the dashboard, its loopback
+    /// twin, `ONECLI_TRUSTED_ORIGINS` and a split-host API
+    /// (`context::origins`).
+    #[must_use]
+    pub fn with_pinned_dashboard_origin(mut self, pinned: bool) -> Self {
+        self.pinned_dashboard_origin = pinned;
+        self
+    }
+
+    /// The answer `run` installs (see [`Self::with_pinned_dashboard_origin`]).
+    /// Unset, it is `false`: the public build is a self-host. The shared
+    /// code's own default when nothing is installed is the pin, which fails
+    /// closed if `run` is ever bypassed.
+    #[must_use]
+    pub fn pins_dashboard_origin(&self) -> bool {
+        self.pinned_dashboard_origin
+    }
+
+    /// Install the session and role checks, and which browser origins the
+    /// gateway's own routes answer. Called once by `run`.
     pub(crate) fn install_auth(&mut self) {
         context::auth::install_default_workspace_fallback(self.default_workspace_fallback());
+        context::origins::install_pinned_dashboard_origin(self.pins_dashboard_origin());
         if let Some(check) = self.session_check.take() {
             context::auth::install_session_validator(check);
         }
@@ -316,6 +386,9 @@ impl Hooks {
         }
         if let Some(hook) = self.shared_services.take() {
             context::hooks::install_shared_services(hook);
+        }
+        if let Some(observer) = self.telemetry_observer.take() {
+            telemetry::observer::install(observer);
         }
     }
 
@@ -685,6 +758,11 @@ mod tests {
     }
 
     #[test]
+    fn no_telemetry_observer_by_default() {
+        assert!(Hooks::default().telemetry_observer.is_none());
+    }
+
+    #[test]
     fn workspace_fallback_is_a_build_choice() {
         assert!(Hooks::default().default_workspace_fallback());
         assert!(!Hooks::default()
@@ -693,6 +771,14 @@ mod tests {
         assert!(Hooks::default()
             .with_default_workspace_fallback(true)
             .default_workspace_fallback());
+    }
+
+    #[test]
+    fn the_dashboard_origin_pin_is_a_build_choice() {
+        assert!(!Hooks::default().pins_dashboard_origin());
+        assert!(Hooks::default()
+            .with_pinned_dashboard_origin(true)
+            .pins_dashboard_origin());
     }
 
     #[test]

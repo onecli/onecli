@@ -7,10 +7,8 @@ import {
   MACHINE_SECTION_WORDS,
   machineSessionsWords,
 } from "@/lib/screens/machines/machine-words";
-import {
-  SessionList,
-  type SessionListPlace,
-} from "@/lib/screens/sessions/session-list";
+import { SessionList } from "@/lib/screens/sessions/session-list";
+import type { SessionListPlace } from "@/lib/screens/sessions/session-words";
 
 export interface MachineSessionsProps {
   orgId: string;
@@ -25,9 +23,8 @@ export interface MachineSessionsProps {
 /**
  * The agent sessions a machine started: the vault's own list, narrowed
  * to this machine. Its place is in the URL. A session is started by what
- * holds an auth key, not here, so the list has no New agent session and
- * no Start again, and it says "this machine" where the vault's list says
- * "this vault".
+ * holds an auth key, not here, so the list has no New agent session, and
+ * it says "this machine" where the vault's list says "this vault".
  */
 export const MachineSessions = ({
   orgId,

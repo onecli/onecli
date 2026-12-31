@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import { VaultOverviewScreen } from "./_components/vault-overview-screen";
 
-export const metadata: Metadata = { title: "Overview" };
+export const metadata: Metadata = { title: "Vault overview" };
 
 interface Props {
   params: Promise<{ orgId: string; vaultId: string }>;

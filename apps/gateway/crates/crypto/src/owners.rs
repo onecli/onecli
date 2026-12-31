@@ -63,9 +63,15 @@ pub const fn external_source_field(column: &'static str) -> Cell {
 pub const EXTERNAL_SOURCE_ONEPASSWORD_TOKEN: Cell =
     external_source_field("connectionData.encrypted_service_account_token");
 
-/// The Bitwarden pairing data (`{"encrypted": ...}`).
+/// The Bitwarden pairing data (`{"encrypted": ...}`) of a connection made
+/// through the Agent Access relay. Nothing writes it any more. It stays
+/// named so a row from then still has its owner.
 pub const EXTERNAL_SOURCE_BITWARDEN_PAIRING: Cell =
     external_source_field("connectionData.encrypted");
+
+/// The Bitwarden Secrets Manager access token.
+pub const EXTERNAL_SOURCE_BITWARDEN_TOKEN: Cell =
+    external_source_field("connectionData.encrypted_access_token");
 
 /// The gateway's own sealed cache entries. They are not database rows: the
 /// organization is the one the cache key is for, and the row is the full
@@ -74,6 +80,21 @@ pub const EXTERNAL_SOURCE_BITWARDEN_PAIRING: Cell =
 pub const GATEWAY_CACHE: Cell = Cell {
     table: "gateway_cache",
     column: "sealed",
+};
+
+/// A call the gateway keeps until a person approves it, in the approval
+/// store. Not a database row: the row is the vault and the approval
+/// (`<vault>:<approval>`), so a sealed call opens only as that approval's.
+pub const KEPT_CALL: Cell = Cell {
+    table: "gateway_kept_calls",
+    column: "call",
+};
+
+/// The answer a kept call got, beside it under the same row. Its own
+/// column, so an answer never opens as a call and a call never as an answer.
+pub const KEPT_ANSWER: Cell = Cell {
+    table: "gateway_kept_calls",
+    column: "answer",
 };
 
 /// An owner for tests that seal or open old-format values, which open for
@@ -105,7 +126,14 @@ mod tests {
                 "vault_connections",
                 "connectionData.encrypted",
             ),
+            (
+                EXTERNAL_SOURCE_BITWARDEN_TOKEN,
+                "vault_connections",
+                "connectionData.encrypted_access_token",
+            ),
             (GATEWAY_CACHE, "gateway_cache", "sealed"),
+            (KEPT_CALL, "gateway_kept_calls", "call"),
+            (KEPT_ANSWER, "gateway_kept_calls", "answer"),
         ];
         for (cell, table, column) in pins {
             assert_eq!((cell.table, cell.column), (table, column));
@@ -120,7 +148,10 @@ mod tests {
             APP_CONFIG_CREDENTIALS,
             EXTERNAL_SOURCE_ONEPASSWORD_TOKEN,
             EXTERNAL_SOURCE_BITWARDEN_PAIRING,
+            EXTERNAL_SOURCE_BITWARDEN_TOKEN,
             GATEWAY_CACHE,
+            KEPT_CALL,
+            KEPT_ANSWER,
         ] {
             let aad = cell.owner("org_1", "row_1").aad("k1").expect("valid owner");
             assert!(aad.starts_with("onecli:v2|key=k1|org=org_1|"));

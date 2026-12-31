@@ -250,7 +250,7 @@ export const connectGitHubInstallation = async (
           scope,
           connectionId,
           credentials,
-          options,
+          { ...options, appConfigId: options?.appConfigId },
           tx,
         );
         return { status: "reconnected", connection };

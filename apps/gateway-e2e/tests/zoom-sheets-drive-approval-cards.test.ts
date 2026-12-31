@@ -1,7 +1,7 @@
 import { describe, expect } from "vitest";
 
 import { decideApproval, waitForApproval } from "../src/control.js";
-import { startHeldRequest } from "../src/proxy.js";
+import { keepRequest } from "../src/proxy.js";
 import { scenario } from "../src/scenario.js";
 
 /**
@@ -116,17 +116,13 @@ describe("zoom, sheets and drive approval cards (wire-level)", () => {
     // summarizer runs for the connection's host on the approval path, the
     // `kind` the web picks its card by, and that no secret rides along.
     for (const c of cases) {
-      const held = await startHeldRequest(
-        gw.origin,
-        {
-          method: c.method,
-          url: c.url,
-          token: cx.ids.sessionToken,
-          headers: { "content-type": "application/json" },
-          body: c.body === undefined ? undefined : JSON.stringify(c.body),
-        },
-        300,
-      );
+      const kept = await keepRequest(gw.origin, {
+        method: c.method,
+        url: c.url,
+        token: cx.ids.sessionToken,
+        headers: { "content-type": "application/json" },
+        body: c.body === undefined ? undefined : JSON.stringify(c.body),
+      });
       const row = await waitForApproval(gw, cx.ids.apiKey);
       expect(row.summary?.action).toMatch(c.action);
       expect(row.summary?.kind).toBe(c.kind);
@@ -136,7 +132,7 @@ describe("zoom, sheets and drive approval cards (wire-level)", () => {
       expect(wire).not.toMatch(/e2e-[a-z-]+-token/);
 
       await decideApproval(gw, cx.ids.apiKey, row.id, "deny");
-      expect((await held.response).status).toBe(403);
+      expect((await kept.collect()).status).toBe(403);
     }
   });
 });

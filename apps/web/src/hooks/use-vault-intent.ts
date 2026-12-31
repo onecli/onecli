@@ -46,7 +46,7 @@ export const useVaultIntent = () => {
       });
       void queryClient.prefetchQuery({
         queryKey: queryKeys.v2.services.page(vaultId, null),
-        queryFn: () => listServices(vaultId, null),
+        queryFn: () => listServices(vaultId),
         retry: false,
       });
     },

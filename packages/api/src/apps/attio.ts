@@ -1,3 +1,9 @@
+import {
+  NO_PERMISSION,
+  type AllOf,
+  type AnyOf,
+  type ToolScopes,
+} from "./tool-scopes";
 import type { AppDefinition, OAuthPermission } from "./types";
 import { pkceChallenge, pkceVerifier } from "./oauth/pkce";
 
@@ -88,6 +94,70 @@ const permissions: OAuthPermission[] = [
   },
 ];
 
+// Attio's page for each call lists its "Required scopes", and the call
+// needs all of them: a record is read with the records permission and the
+// one for its object, a note or a task with those two and its own, and a
+// write with its own `:read-write` and a view of what it is written on.
+// A view is asked as `:read`, and the `:read-write` of the same name is
+// taken to hold it too. Attio does not say so in words: it sets one level
+// per scope name and describes both forms with the same sentence. `self`
+// asks no scope ("every kind of Attio access token can be introspected"),
+// and `list_comments` goes by the comments view, which is what Attio asks
+// to read a thread.
+const view = (name: string): AnyOf => [`${name}:read`, `${name}:read-write`];
+const change = (name: string): AnyOf => [`${name}:read-write`];
+const objects = view("object_configuration");
+const lists = view("list_configuration");
+const records = view("record_permission");
+const members = view("user_management");
+const readRecord: AllOf = { all: [records, objects] };
+const readNote: AllOf = { all: [view("note"), records, objects] };
+const readTask: AllOf = { all: [view("task"), records, objects, members] };
+const writeRecord: AllOf = { all: [change("record_permission"), objects] };
+const writeEntry: AllOf = { all: [change("list_entry"), lists] };
+// A task links records and is assigned to members, so it views both.
+const writeTask: AllOf = { all: [change("task"), objects, records, members] };
+
+const toolScopes: ToolScopes = {
+  tools: {
+    self: NO_PERMISSION,
+    list_comments: view("comment"),
+    list_records: readRecord,
+    get_record: readRecord,
+    list_objects: objects,
+    get_object: objects,
+    list_lists: lists,
+    get_list: lists,
+    list_entries: { all: [view("list_entry"), lists] },
+    list_notes: readNote,
+    get_note: readNote,
+    list_tasks: readTask,
+    get_task: readTask,
+    list_workspace_members: members,
+    get_workspace_member: members,
+    list_webhooks: view("webhook"),
+    get_webhook: view("webhook"),
+    create_record: writeRecord,
+    upsert_record: writeRecord,
+    update_record: writeRecord,
+    delete_record: writeRecord,
+    create_list_entry: writeEntry,
+    upsert_list_entry: writeEntry,
+    update_list_entry: writeEntry,
+    delete_list_entry: writeEntry,
+    create_note: { all: [change("note"), objects, records] },
+    // Deleting is by id alone: only the note's, or the task's, own scope.
+    delete_note: change("note"),
+    create_task: writeTask,
+    update_task: writeTask,
+    delete_task: change("task"),
+    create_comment: change("comment"),
+    create_webhook: change("webhook"),
+    update_webhook: change("webhook"),
+    delete_webhook: change("webhook"),
+  },
+};
+
 /** The `/v2/self` fields this definition reads. Every member but `active` is
  *  optional (docs.attio.com/rest-api/endpoint-reference/meta/identify). */
 interface AttioSelf {
@@ -111,7 +181,11 @@ export const attio: AppDefinition = {
   connectionMethod: {
     type: "oauth",
     defaultScopes: [],
+    // Set on the app at Attio, so nothing is sent when signing in. A token
+    // can still hold fewer, and what a tool waits on is then named.
+    expectedScopes: permissions.map((p) => p.scope),
     permissions,
+    toolScopes,
     accessLevels: {
       label: "Access level",
       defaultValue: "workspace",

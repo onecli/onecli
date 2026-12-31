@@ -20,6 +20,9 @@ export interface CopyFieldProps {
   copyLabel?: string;
   /** One line under the field, which changes once the value is copied. */
   hint?: (copied: boolean) => string;
+  /** Take the keyboard when drawn: a value that appears in place of the
+   *  button that made it (an auth key), so the keyboard is not lost. */
+  autoFocus?: boolean;
 }
 
 /**
@@ -34,6 +37,7 @@ export const CopyField = ({
   label,
   copyLabel,
   hint,
+  autoFocus,
 }: CopyFieldProps) => {
   const { copied, copy } = useCopyToClipboard();
   const Icon = copied ? Check : Copy;
@@ -48,6 +52,7 @@ export const CopyField = ({
           autoComplete="off"
           spellCheck={false}
           translate="no"
+          autoFocus={autoFocus}
           onFocus={(event) => event.currentTarget.select()}
         />
         <InputGroupAddon align="inline-end">

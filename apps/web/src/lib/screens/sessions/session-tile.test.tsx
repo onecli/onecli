@@ -23,6 +23,7 @@ const by = (over: Partial<AgentSessionStartedBy>): AgentSessionStartedBy => ({
   keyName: null,
   yourKey: null,
   identity: null,
+  mcpApp: null,
   ...over,
 });
 
@@ -30,7 +31,7 @@ const byMachine = (over: Partial<Starter> = {}) =>
   by({ via: "identity", person: null, identity: identity(over) });
 
 /** The session's picture, found as a person meets it: by what it says. */
-const pictureOf = (startedBy: AgentSessionStartedBy, name: string) => {
+const pictureOf = (startedBy: AgentSessionStartedBy | null, name: string) => {
   render(<SessionTile startedBy={startedBy} />);
   return screen.getByRole("img", { name });
 };
@@ -42,7 +43,7 @@ const machineImageOf = (id: string) =>
 describe("a session's picture", () => {
   it("is its machine's image, when a machine started it", () => {
     const picture = pictureOf(byMachine(), "Started by: ci-runner");
-    expect(picture).toHaveAttribute("title", "Started by: ci-runner");
+    expect(picture).not.toHaveAttribute("title");
     expect(picture.querySelector("svg")?.innerHTML).toBe(
       machineImageOf("mch1"),
     );
@@ -85,6 +86,12 @@ describe("a session's picture", () => {
       "Started by: ada-mbp, Ada Lovelace's device",
     );
     expect(picture).toHaveTextContent("AL");
+  });
+
+  it("is a robot when the session is gone, and who started it with it", () => {
+    const picture = pictureOf(null, "Started by: not known");
+    expect(picture.textContent).toBe("");
+    expect(picture.querySelector("svg")).not.toBeNull();
   });
 
   it("is a robot when the account that started it is gone", () => {

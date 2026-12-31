@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { BetterAuthOptions } from "better-auth";
+import { betterAuth, type BetterAuthOptions } from "better-auth";
 import {
   createOnpremAuth,
   isForeignOrigin,
@@ -392,4 +392,100 @@ describe("Google account linking posture", () => {
     expect(linking?.trustedProviders).toBeUndefined();
     expect(linking?.requireLocalEmailVerified).toBeUndefined();
   });
+});
+
+// The library reads BETTER_AUTH_SECRETS (a versioned list, for rotating the
+// secret) on its own, and signs with the list's first entry over the
+// `secret` it is given. The gateway checks session cookies with
+// BETTER_AUTH_SECRET alone, so a list would sign every cookie with a key the
+// gateway does not know. The identity layer refuses to build instead.
+describe("a BETTER_AUTH_SECRETS list", () => {
+  const listSecret = "list-secret-list-secret-list-secret-list";
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("is what the library signs with, over the secret it is given", async () => {
+    // The reason for the refusal below. When a library version stops
+    // reading the list, this fails, and the refusal can go.
+    vi.stubEnv("BETTER_AUTH_SECRETS", `1:${listSecret}`);
+    const context = await betterAuth({
+      secret,
+      baseURL: "http://localhost:10256",
+      telemetry: { enabled: false },
+    }).$context;
+    expect(context.secret).toBe(listSecret);
+    expect(context.secret).not.toBe(secret);
+  });
+
+  it("stops the identity layer from building", () => {
+    vi.stubEnv("BETTER_AUTH_SECRETS", `1:${listSecret}`);
+    expect(() =>
+      createOnpremAuth({ secret, baseURL: "http://localhost:10256" }),
+    ).toThrow(/BETTER_AUTH_SECRETS is set/);
+  });
+
+  it("leaves the identity layer signing with the secret it is given when unset", async () => {
+    vi.stubEnv("BETTER_AUTH_SECRETS", "");
+    const context = await createOnpremAuth({
+      secret,
+      baseURL: "http://localhost:10256",
+    }).$context;
+    expect(context.secret).toBe(secret);
+  });
+});
+
+// The self-hosted sign-in takes its secret by the same rule the gateway checks
+// cookies with: BETTER_AUTH_SECRET, or AUTH_SECRET when that is unset or blank
+// (`sessionSecret`). Before, it read BETTER_AUTH_SECRET alone, so an install
+// with only AUTH_SECRET passed the dashboard's setup check and the gateway,
+// then failed every sign-in.
+describe("the secret the self-hosted sign-in signs with", () => {
+  const bothSecret = "better-auth-secret-better-auth-secret-better";
+  const fallbackSecret = "auth-secret-auth-secret-auth-secret-auth-secret";
+
+  const signingSecret = async (): Promise<string> => {
+    vi.resetModules();
+    const caps = await import("./build-capabilities");
+    const saved = caps.forgetBuildCapabilities();
+    (await import("../testing/build-capabilities")).installTestCapabilities(
+      false,
+    );
+    try {
+      const { getOnpremAuth } = await import("./better-auth");
+      return (await getOnpremAuth().$context).secret;
+    } finally {
+      caps.restoreBuildCapabilities(saved);
+      vi.resetModules();
+    }
+  };
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("is AUTH_SECRET when BETTER_AUTH_SECRET is blank", async () => {
+    vi.stubEnv("BETTER_AUTH_SECRET", "");
+    vi.stubEnv("AUTH_SECRET", fallbackSecret);
+    await expect(signingSecret()).resolves.toBe(fallbackSecret);
+  }, 30_000);
+
+  it("is AUTH_SECRET when BETTER_AUTH_SECRET is unset", async () => {
+    vi.stubEnv("BETTER_AUTH_SECRET", undefined);
+    vi.stubEnv("AUTH_SECRET", fallbackSecret);
+    await expect(signingSecret()).resolves.toBe(fallbackSecret);
+  }, 30_000);
+
+  it("is BETTER_AUTH_SECRET when both are set", async () => {
+    vi.stubEnv("BETTER_AUTH_SECRET", bothSecret);
+    vi.stubEnv("AUTH_SECRET", fallbackSecret);
+    await expect(signingSecret()).resolves.toBe(bothSecret);
+  }, 30_000);
+
+  it("refuses to build with neither, naming BETTER_AUTH_SECRET", async () => {
+    vi.stubEnv("BETTER_AUTH_SECRET", " ");
+    vi.stubEnv("AUTH_SECRET", "");
+    await expect(signingSecret()).rejects.toThrow(/Set BETTER_AUTH_SECRET/);
+  }, 30_000);
 });

@@ -6,6 +6,7 @@ import {
 } from "./legacy-local-identity";
 import { logger } from "./logger";
 import { buildFeaturesOn } from "./build-features";
+import { notSignupPlaceholder } from "./signup-placeholder";
 
 /**
  * Who is allowed to create an account on a self-hosted deployment.
@@ -63,6 +64,9 @@ export interface RegistrationState {
  *
  * `take: 2` rather than a count: the answer only ever depends on the first two
  * rows, and the table is unbounded.
+ *
+ * A sign-up's placeholder person is nobody: an install whose only rows are
+ * unclaimed accounts is still waiting for its first account.
  */
 export const registrationState = async (
   prisma: typeof db = db,
@@ -70,6 +74,7 @@ export const registrationState = async (
   const established = { firstAccount: false, adoptsExistingInstall: false };
 
   const [only, second] = await prisma.user.findMany({
+    where: notSignupPlaceholder,
     take: 2,
     select: { id: true, email: true, externalAuthId: true },
   });
@@ -158,7 +163,7 @@ export const assertUpgradeWindowClear = async (
   if (credentials !== 0) return;
 
   const claimers = await prisma.user.count({
-    where: { id: { not: legacy.id } },
+    where: { id: { not: legacy.id }, ...notSignupPlaceholder },
   });
   // The claimer's own registration — the account the adoption is waiting for.
   if (claimers === 0) return;

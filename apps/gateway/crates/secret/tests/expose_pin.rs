@@ -15,9 +15,13 @@ use std::path::{Path, PathBuf};
 const PINNED: &[(&str, usize)] = &[
     ("apps", 2),
     ("dbproxy", 1),
-    ("external-source", 7),
-    ("inject", 6),
-    ("proxy", 14),
+    // 1Password: 3. A value's header check: 1. Bitwarden: the token read
+    // into its parts, sealed at rest, its secret and its bearer sent to
+    // Bitwarden, the bearer's organization read, the organization key
+    // decoded: 6.
+    ("external-source", 10),
+    ("inject", 5),
+    ("proxy", 16),
     ("secret", 1),
     ("server", 1),
 ];

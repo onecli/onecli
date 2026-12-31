@@ -11,6 +11,8 @@
 //! What it gives up is per-request visibility. What it keeps:
 //!
 //! - **the token**: no token, no tunnel, the same 407 as every CONNECT;
+//! - **the claim**: an account no person has claimed yet opens no tunnel
+//!   ([`super::unclaimed`]), since a tunnel carries no credential of its own;
 //! - **host-level policy**: a block rule, an approval requirement, a rate
 //!   limit or an app the agent cannot reach on the host refuses the CONNECT
 //!   (there is no later request to hold or answer, so approval is a refusal);
@@ -94,6 +96,13 @@ pub async fn open(
 ) -> Result<TcpStream, Refusal> {
     let (hostname, port) = egress::split_authority(host, 443);
     let start = std::time::Instant::now();
+
+    // A tunnel carries no credential (the `0`), so an unclaimed account
+    // opens none: the CONNECT is refused as its requests on the other lane
+    // are, since there is no TLS here to answer inside.
+    if let Some(resp) = super::unclaimed::refuse(proxy_ctx, host, METHOD, PATH, 0, cache).await {
+        return Err(Refusal::Policy(Box::new(resp)));
+    }
 
     // The reachable-apps gate: a restricted workspace reaches
     // only the providers it was granted, on any lane.
@@ -406,6 +415,7 @@ mod tests {
             session_id: Some("session_1".into()),
             session_name: None,
             session_token: "test-token".to_string(),
+            unclaimed_until_ms: None,
         };
         let cache = cache::in_memory();
         let host = format!("{}:443", egress::NEVER_ANSWERS);
@@ -445,5 +455,52 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON body");
         assert_eq!(body["error"], "destination_lookup_timeout");
         assert_eq!(body["host"], egress::NEVER_ANSWERS);
+    }
+
+    /// An unclaimed account opens no tunnel: the CONNECT is refused with
+    /// `claim_required` before the host is looked up. The host here never
+    /// answers a lookup, so an answer at once means nothing was asked.
+    #[tokio::test(start_paused = true)]
+    async fn an_unclaimed_account_is_refused_the_tunnel_before_any_lookup() {
+        let ctx = ProxyContext {
+            workspace_id: Some("ws_1".into()),
+            organization_id: Some("org_1".into()),
+            session_id: Some("session_1".into()),
+            session_name: None,
+            session_token: "test-token".to_string(),
+            // 22 Dec 2026, 10:00 UTC.
+            unclaimed_until_ms: Some(1_797_933_600_000),
+        };
+        let cache = cache::in_memory();
+        let host = format!("{}:443", egress::NEVER_ANSWERS);
+
+        let asked = tokio::time::Instant::now();
+        let opened = open(
+            &ctx,
+            &host,
+            &db::PolicyV2Rules::default(),
+            &db::ReachableApps::default(),
+            &*cache,
+        )
+        .await;
+        assert_eq!(asked.elapsed(), Duration::ZERO);
+
+        let Err(refusal) = opened else {
+            panic!("an unclaimed account opened a tunnel");
+        };
+        let response = refusal_response(refusal);
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            response.headers()[response::DECISION_HEADER],
+            "claim_required"
+        );
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("collect body")
+            .to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON body");
+        assert_eq!(body["error"], "claim_required");
     }
 }

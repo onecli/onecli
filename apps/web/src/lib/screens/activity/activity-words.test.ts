@@ -1,17 +1,24 @@
 import { describe, expect, it } from "vitest";
 import {
+  answererWords,
   sessionWords,
   daysBounds,
   fromOf,
   providerWords,
   rangeLabel,
+  repeatedNames,
   requestWords,
+  outcomeVariant,
+  outcomeWords,
   resultWords,
   shortId,
   statusTone,
   steppedIn,
   timeSpanFrom,
+  namesTwoSessionsShare,
+  waitedAgo,
   waitedFor,
+  type ApprovalOutcome,
 } from "./activity-words";
 import { activityHref, logHref, vaultActivityHref } from "./log-href";
 
@@ -21,6 +28,24 @@ describe("how long a request has waited", () => {
     expect(waitedFor("2026-11-27T14:56:00.000Z", now)).toBe("4 min");
     expect(waitedFor("2026-11-27T12:00:00.000Z", now)).toBe("3 h");
     expect(waitedFor("2026-11-27T14:59:59.000Z", now)).toBe("just now");
+  });
+
+  it("says it as time that passed, so it does not read as time left", () => {
+    expect(waitedAgo("2026-11-27T14:56:00.000Z", now)).toBe("4 min ago");
+    expect(waitedAgo("2026-11-27T14:59:59.000Z", now)).toBe("just now");
+    expect(waitedAgo("soon", now)).toBe("");
+  });
+});
+
+describe("who answered a held request", () => {
+  it("is their name, marked once they left, and no name for a person who is gone", () => {
+    expect(answererWords({ person: "Dana Levi", left: false })).toBe(
+      "Dana Levi",
+    );
+    expect(answererWords({ person: "Dana Levi", left: true })).toBe(
+      "Dana Levi (left)",
+    );
+    expect(answererWords({ person: null, left: true })).toBe("A former member");
   });
 });
 
@@ -50,6 +75,15 @@ describe("the Provider and Status columns", () => {
       ),
     ).toEqual({ name: "internal.example.com", icon: null, darkIcon: null });
   });
+  it("recognizes a service icon with a default port but keeps a custom port visible", () => {
+    expect(
+      providerWords({ provider: "", host: "api.openai.com:443" }, null),
+    ).toMatchObject({ name: "OpenAI", icon: "/icons/openai-mark.svg" });
+    expect(
+      providerWords({ provider: "", host: "api.openai.com:8443" }, null),
+    ).toMatchObject({ name: "api.openai.com:8443", icon: null });
+  });
+
   it("colours a status by its class", () => {
     expect(statusTone(200)).toBe("ok");
     expect(statusTone(204)).toBe("ok");
@@ -67,6 +101,56 @@ describe("activity words", () => {
     expect(resultWords("rate_limited")).toBe("Rate limited");
     expect(resultWords("approval")).toBe("Asked for approval");
     expect(resultWords(null)).toBe("Not recorded");
+  });
+
+  it("says how a held request ended, and that it asked while that is not known", () => {
+    const held = (approval: ApprovalOutcome | null) =>
+      outcomeWords({ result: "approval", approval });
+    expect(held("approved")).toBe("Approved");
+    expect(held("denied")).toBe("Denied");
+    expect(held("expired")).toBe("Ran out");
+    expect(held("cancelled")).toBe("Cancelled");
+    expect(held(null)).toBe("Asked for approval");
+  });
+
+  it("words every other result as before, whatever the row says of an approval", () => {
+    for (const approval of [
+      "approved",
+      "denied",
+      "expired",
+      "cancelled",
+      null,
+    ] as const) {
+      expect(outcomeWords({ result: "allowed", approval })).toBe("Allowed");
+      expect(outcomeWords({ result: "blocked", approval })).toBe("Blocked");
+      expect(outcomeWords({ result: "rate_limited", approval })).toBe(
+        "Rate limited",
+      );
+      expect(outcomeWords({ result: null, approval })).toBe("Not recorded");
+    }
+  });
+
+  it("colours a held request by how it ended: approved as allowed, denied as blocked, the rest (ran out, cancelled, not known) as asked", () => {
+    const held = (approval: ApprovalOutcome | null) =>
+      outcomeVariant({ result: "approval", approval });
+    expect(held("approved")).toBe("allow");
+    expect(held("denied")).toBe("never");
+    expect(held("expired")).toBe("ask");
+    expect(held("cancelled")).toBe("ask");
+    expect(held(null)).toBe("ask");
+  });
+
+  it("colours every other result as before, whatever the row says of an approval", () => {
+    for (const approval of [
+      "approved",
+      "denied",
+      "expired",
+      "cancelled",
+      null,
+    ] as const) {
+      expect(outcomeVariant({ result: "blocked", approval })).toBe("never");
+      expect(outcomeVariant({ result: "rate_limited", approval })).toBe("ask");
+    }
   });
 
   it("says the gateway stepped in only when it blocked, held or rate limited", () => {
@@ -90,6 +174,33 @@ describe("activity words", () => {
     expect(sessionWords({ sessionName: null, sessionId: "abcdefghijk" })).toBe(
       "Removed session abcdefgh…",
     );
+  });
+
+  it("finds the names that repeat, matched as they are shown", () => {
+    expect([
+      ...repeatedNames(["claude · laptop", "docs", "claude · laptop", "Docs"]),
+    ]).toEqual(["claude · laptop"]);
+    // A name three sessions share is one repeated name.
+    expect([...repeatedNames(["a", "a", "a"])]).toEqual(["a"]);
+    expect(repeatedNames([]).size).toBe(0);
+  });
+
+  it("finds a name two sessions share, and not one session that asks twice", () => {
+    const row = (sessionId: string | null, sessionName: string | null) => ({
+      sessionId,
+      sessionName,
+    });
+    expect([
+      ...namesTwoSessionsShare([
+        row("s1", "scout"),
+        row("s2", "scout"),
+        row("s3", "deploy"),
+        row("s3", "deploy"),
+        row(null, "gone"),
+        row(null, "gone"),
+        row("s4", null),
+      ]),
+    ]).toEqual(["scout"]);
   });
 
   it("reads the time span, and an unknown one is any time", () => {

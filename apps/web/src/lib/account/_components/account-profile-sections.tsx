@@ -1,13 +1,15 @@
 "use client";
 
-import { Skeleton } from "@onecli/ui/components/skeleton";
 import { ProfileForm } from "@/app/(dashboard)/account/preferences/_components/profile-form";
 import { useMe } from "@/hooks/use-me";
 import { DevicesCard } from "@/lib/account/devices/devices-card";
 import { DEVICES_LINE } from "@/lib/account/devices/device-words";
 import { ScreenError } from "@/lib/screens/screen-error";
+import { ACCOUNT_SECTION_WORDS } from "./account-card-words";
 import { ChangePasswordCard } from "./change-password-card";
+import { ChangePasswordCardSkeleton } from "./change-password-card-skeleton";
 import { DeleteAccountCard } from "./delete-account-card";
+import { DeleteAccountCardSkeleton } from "./delete-account-card-skeleton";
 import { ProfileSection } from "./profile-section";
 
 export interface AccountProfileSectionsProps {
@@ -38,29 +40,26 @@ export const AccountProfileSections = ({
 
   return (
     <>
-      <ProfileSection
-        title="You"
-        line="Your name, and the email you sign in with."
-      >
+      <ProfileSection {...ACCOUNT_SECTION_WORDS.you}>
         <ProfileForm />
       </ProfileSection>
       {showsPassword && (
-        <ProfileSection title="Sign-in" line="How you sign in to OneCLI.">
+        <ProfileSection {...ACCOUNT_SECTION_WORDS.signIn}>
           {user ? (
             <ChangePasswordCard hasPassword={user.signsInWithEmail} />
           ) : (
-            <Skeleton className="h-32 w-full" />
+            <ChangePasswordCardSkeleton />
           )}
         </ProfileSection>
       )}
       <ProfileSection title="Devices" line={DEVICES_LINE}>
         <DevicesCard />
       </ProfileSection>
-      <ProfileSection title="Danger zone" line="This cannot be undone.">
+      <ProfileSection {...ACCOUNT_SECTION_WORDS.dangerZone}>
         {user ? (
           <DeleteAccountCard email={user.email} />
         ) : (
-          <Skeleton className="h-24 w-full" />
+          <DeleteAccountCardSkeleton />
         )}
       </ProfileSection>
     </>

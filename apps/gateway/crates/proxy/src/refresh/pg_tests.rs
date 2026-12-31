@@ -273,9 +273,22 @@ impl World {
         .expect("read flag")
     }
 
-    /// Store `creds` the way the API's reconnect does: a new ciphertext, and
-    /// the needs-reconnect flag cleared, under no gateway lock.
+    /// Store `creds` the way the API's reconnect does: a new ciphertext, the
+    /// needs-reconnect flag cleared and the account version moved, under no
+    /// gateway lock.
     async fn reconnect(&self, engine: &PolicyEngine, creds: &Value) {
+        self.store(engine, creds).await;
+        sqlx::query(
+            "UPDATE app_connections SET account_version = account_version + 1 WHERE id = $1",
+        )
+        .bind(&self.connection_id)
+        .execute(&self.pool)
+        .await
+        .expect("move the account version");
+    }
+
+    /// Store `creds` for the same sign-in, as a token refresh does.
+    async fn store(&self, engine: &PolicyEngine, creds: &Value) {
         let ciphertext = engine
             .crypto
             .encrypt(&creds.to_string(), &self.owner())
@@ -288,12 +301,14 @@ impl World {
         .bind(&self.connection_id)
         .execute(&self.pool)
         .await
-        .expect("reconnect");
+        .expect("store credentials");
     }
 
+    /// A refresh by a request resolved before any reconnect.
     fn refresh<'a>(&'a self, config: &'static apps::RefreshConfig) -> OAuthRefresh<'a> {
         OAuthRefresh {
             connection_id: &self.connection_id,
+            account_version: 0,
             provider: "gitlab",
             workspace_id: &self.workspace_id,
             config,
@@ -808,11 +823,51 @@ async fn a_refused_refresh_token_flags_the_connection_until_a_reconnect() {
             &json!({ "access_token": "user-at", "refresh_token": "rt-new", "expires_at": 1 }),
         )
         .await;
+    let reconnected = OAuthRefresh {
+        account_version: 1,
+        ..world.refresh(cfg)
+    };
     assert_eq!(
-        token(&refresh_oauth_token(&a, world.refresh(cfg)).await),
+        token(&refresh_oauth_token(&a, reconnected).await),
         Some("at-2")
     );
     assert!(!world.flagged().await);
+}
+
+/// A request resolved before a reconnect never gets the token of the
+/// account that was connected after it: it goes on with the one it came
+/// with, and nothing is asked of the provider for it. A request resolved
+/// after the reconnect gets the new one.
+#[tokio::test]
+async fn a_request_resolved_before_a_reconnect_gets_no_token_of_the_new_account() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let a = instance(Duration::from_secs(20)).await;
+    let provider = Provider::with_live("rt-0");
+    let cfg = config(serve(Arc::clone(&provider)).await);
+    let world = World::seed(pool, &a).await;
+    let new_account = json!({
+        "access_token": "new-account",
+        "refresh_token": "new-rt",
+        "expires_at": 4_102_444_800_i64,
+    });
+    world.reconnect(&a, &new_account).await;
+
+    assert_eq!(
+        refresh_oauth_token(&a, world.refresh(cfg)).await,
+        RefreshOutcome::Unavailable
+    );
+    let after = OAuthRefresh {
+        account_version: 1,
+        ..world.refresh(cfg)
+    };
+    assert_eq!(
+        token(&refresh_oauth_token(&a, after).await),
+        Some("new-account")
+    );
+    assert_eq!(provider.calls(), 0);
+    assert_eq!(world.stored(&a).await, Some(new_account));
 }
 
 /// A reconnect that lands while the provider is refusing the OLD token is
@@ -940,7 +995,7 @@ async fn a_flagged_connection_resolves_to_needs_reconnect_without_caching() {
 /// hours away, the provider already refusing it.
 async fn store_unexpired(world: &World, engine: &PolicyEngine, access_token: &str) {
     world
-        .reconnect(
+        .store(
             engine,
             &json!({
                 "access_token": access_token,

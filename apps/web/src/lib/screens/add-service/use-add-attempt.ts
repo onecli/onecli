@@ -2,8 +2,9 @@
 
 import { useState } from "react";
 import { newIdempotencyKey } from "@/lib/api/idempotency-key";
+import { isPlanRefusal } from "@/lib/screens/refusals";
 
-/** One try at adding a key: what was sent, and its Idempotency-Key. */
+/** One try at adding something: what was sent, and its Idempotency-Key. */
 interface Attempt {
   sent: string;
   idempotencyKey: string;
@@ -12,8 +13,10 @@ interface Attempt {
 /**
  * Sends an add, one try at a time. Trying the same thing again repeats its
  * Idempotency-Key, so a second click or a retry after a lost answer adds
- * one service. `onBusy` says a call is running, so the dialog does not close
- * under it.
+ * one. The API keeps a refusal under its key too, so a changed payload gets a
+ * new one, and so does the same payload once the plan refused it: after an
+ * upgrade it is a new question. `onBusy` says a call is running, so the
+ * dialog does not close under it.
  *
  * `send(payload, run)` gives `run` the key for `payload` and resolves with
  * what was made, or `undefined` when refused: the refusal is the screen's
@@ -38,7 +41,8 @@ export const useAddAttempt = (onBusy: (busy: boolean) => void) => {
       // It holds the key that was sent. It is not needed any more.
       setAttempt(null);
       return made;
-    } catch {
+    } catch (error) {
+      if (isPlanRefusal(error)) setAttempt(null);
       return undefined;
     } finally {
       onBusy(false);

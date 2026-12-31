@@ -38,8 +38,8 @@ export const completeCodeExchange = async <Profile>(
     expires_at: expiresAt,
   };
 
-  // Space-separated, as RFC 6749 specifies (unlike GitHub's commas).
-  const scopes = tokenData.scope?.split(" ").filter(Boolean) ?? [];
+  // Space-separated, as RFC 6749 specifies. GitHub separates them with commas.
+  const scopes = tokenData.scope?.split(/[ ,]/).filter(Boolean) ?? [];
 
   let metadata: Record<string, unknown> | undefined;
   const userRes = await fetch(profileUrl, {

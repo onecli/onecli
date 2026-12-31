@@ -6,6 +6,9 @@ import {
   SidebarMenuItem,
   useSidebar,
 } from "@onecli/ui/components/sidebar";
+import { cn } from "@onecli/ui/lib/utils";
+import { AttentionMark } from "@/lib/components/attention-mark";
+import { TOUCH_ROW_CLASS } from "@/lib/components/touch-target-classes";
 import { NavLinkLabel } from "@/lib/dashboard/shell/nav-link-label";
 import { useNavIconLoop } from "@/lib/dashboard/shell/use-nav-icon-loop";
 import type { ScreensNavRow } from "./screens-nav";
@@ -19,6 +22,9 @@ export interface ScreensNavLinkProps {
    * under this row (a vault in the list), which is the one marked "page".
    */
   current?: "page" | "true";
+  /** Something under this row needs the person: a small orange square at
+   *  the row's end, with these words for a screen reader. */
+  attention?: string;
   /** What sits in the row beside and under its link: a fold button and
    *  the list it folds. */
   children?: React.ReactNode;
@@ -34,13 +40,19 @@ export const ScreensNavLink = ({
   row,
   active,
   current = "page",
+  attention,
   children,
 }: ScreensNavLinkProps) => {
   const hover = useNavIconLoop(row.icon);
   const { setOpenMobile } = useSidebar();
   return (
     <SidebarMenuItem>
-      <SidebarMenuButton asChild isActive={active} tooltip={row.title}>
+      <SidebarMenuButton
+        asChild
+        isActive={active}
+        tooltip={row.title}
+        className={cn(TOUCH_ROW_CLASS, attention && "relative")}
+      >
         <Link
           href={row.href}
           aria-current={active ? current : undefined}
@@ -51,6 +63,16 @@ export const ScreensNavLink = ({
             icon={row.icon}
             title={row.title}
             iconRef={hover?.svgRef}
+            mark={
+              attention ? (
+                <>
+                  {/* Folded to icons the row has room for the icon
+                      only: the square sits on its corner. */}
+                  <AttentionMark className="ml-auto group-data-[collapsible=icon]:absolute group-data-[collapsible=icon]:top-1 group-data-[collapsible=icon]:right-1" />
+                  <span className="sr-only">, {attention}</span>
+                </>
+              ) : undefined
+            }
           />
         </Link>
       </SidebarMenuButton>

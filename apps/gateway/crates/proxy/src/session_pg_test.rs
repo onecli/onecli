@@ -139,6 +139,47 @@ where
     panic!("never happened: {what}");
 }
 
+/// The mark of an unclaimed organization rides with its session, on both
+/// lookups and into the resolved connect, as the moment the account ends.
+/// An organization a person has carries none.
+#[tokio::test]
+async fn session_pg_carries_its_organizations_unclaimed_mark() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let p = "gwse-unc-";
+    reset(&pool, p).await;
+    let (org_id, vault) = world(&pool, p).await;
+    let engine = engine(&pool, PEPPER, "");
+    let id = format!("{p}s");
+    let (session_token, _) = token("uncmark", SECRET);
+    session(&pool, &id, &vault, &org_id, &session_token, PEPPER).await;
+    let marks = || async {
+        let by_token = engine.find_session(&session_token).await.expect("by token");
+        let by_id = by_id_row(&pool, &org_id, &id).await;
+        let connect = engine
+            .resolve_naming(&by_id, "api.example.test", &[])
+            .await
+            .expect("the resolve");
+        [
+            by_token.unclaimed_until_ms,
+            by_id.unclaimed_until_ms,
+            connect.unclaimed_until_ms,
+        ]
+    };
+
+    assert_eq!(marks().await, [None; 3]);
+
+    // 22 Dec 2026, 10:00 UTC, as the API writes it.
+    exec(
+        &pool,
+        "UPDATE organizations SET unclaimed_until = '2026-12-22 10:00:00' WHERE id = $1",
+        &[&org_id],
+    )
+    .await;
+    assert_eq!(marks().await, [Some(1_797_933_600_000); 3]);
+}
+
 #[tokio::test]
 async fn session_pg_is_checked_by_id_hash_expiry_and_end() {
     let Some(pool) = test_pool().await else {
@@ -772,7 +813,7 @@ async fn session_pg_needs_its_vaults_profile() {
 }
 
 /// A session's list is read inside its organization and its vault: its own
-/// rows only, and a password manager only when it is the vault's own.
+/// rows only, and a secret manager only when it is the vault's own.
 #[tokio::test]
 async fn session_pg_reads_its_own_list_only() {
     let Some(pool) = test_pool().await else {
@@ -813,23 +854,18 @@ async fn session_pg_reads_its_own_list_only() {
         )
         .await;
     }
-    let (source, foreign_source) = (format!("{p}src"), format!("{p}src-foreign"));
-    for (id, of_vault, provider) in [
-        (&source, &vault, "bitwarden"),
-        (&foreign_source, &other_vault, "onepassword"),
-    ] {
-        exec(
-            &pool,
-            "INSERT INTO external_sources (id, provider, status, vault_id, updated_at)
-             VALUES ($1, $3, 'paired', $2, now())",
-            &[id, of_vault, provider],
-        )
-        .await;
-    }
+    let source = format!("{p}src");
+    exec(
+        &pool,
+        "INSERT INTO external_sources (id, provider, status, vault_id, updated_at)
+         VALUES ($1, 'bitwarden', 'paired', $2, now())",
+        &[&source, &vault],
+    )
+    .await;
     let read = |session_id: String| {
-        let (pool, org_id, vault) = (pool.clone(), org_id.clone(), vault.clone());
+        let (pool, org_id) = (pool.clone(), org_id.clone());
         async move {
-            db::find_session_services(&pool, &org_id, &vault, &session_id)
+            db::find_session_services(&pool, &org_id, &session_id)
                 .await
                 .unwrap()
         }
@@ -839,9 +875,9 @@ async fn session_pg_reads_its_own_list_only() {
     assert_eq!(read(mine.clone()).await, db::SessionServices::default());
 
     lists(&pool, &mine, &org_id, Listed::Secret(&sec_mine)).await;
+    // A secret manager listed by an earlier build reads as nothing: its
+    // values reach a session only through the vault's own keys.
     lists(&pool, &mine, &org_id, Listed::Source(&source)).await;
-    // A password manager of another vault, listed all the same.
-    lists(&pool, &mine, &org_id, Listed::Source(&foreign_source)).await;
     lists(&pool, &other, &org_id, Listed::Secret(&sec_other)).await;
 
     let services = read(mine.clone()).await;
@@ -851,28 +887,11 @@ async fn session_pg_reads_its_own_list_only() {
         "the other session's key is not on this list"
     );
     assert!(services.app_connection_ids.is_empty());
-    assert_eq!(
-        services.source_providers,
-        vec!["bitwarden".to_string()],
-        "only the vault's own password manager"
-    );
-    // What a connect carries to the fallback is that list, and no more.
-    let engine = engine(&pool, PEPPER, "");
-    for (session_id, sources) in [(&mine, vec!["bitwarden".to_string()]), (&other, vec![])] {
-        let row = by_id_row(&pool, &org_id, session_id).await;
-        let response = engine
-            .resolve_uncached(&row, "api.nothing-here.test")
-            .await
-            .expect("resolve");
-        assert_eq!(response.sources, sources, "{session_id}");
-    }
-    // The other session of the same vault lists no password manager.
-    assert!(read(other.clone()).await.source_providers.is_empty());
     // Asked through another organization, the list is empty.
     let other_org = format!("{p}org-other");
     org(&pool, &other_org).await;
     assert_eq!(
-        db::find_session_services(&pool, &other_org, &vault, &mine)
+        db::find_session_services(&pool, &other_org, &mine)
             .await
             .unwrap(),
         db::SessionServices::default()

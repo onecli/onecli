@@ -9,6 +9,9 @@ import { AppIcon } from "./app-icon";
 export interface AppTileProps {
   app: App;
   onPick: (app: App) => void;
+  /** A double click: the app is picked and connected in one go, as
+   *  Connect does. Called inside the click, so a popup may open. */
+  onConfirm?: (app: App) => void;
   /** This tile is the one picked: drawn with the brand ring. */
   picked?: boolean;
   disabled?: boolean;
@@ -17,18 +20,21 @@ export interface AppTileProps {
 }
 
 const TILE =
-  "bg-card flex h-full w-full items-center gap-2.5 rounded-lg border px-3.5 py-3 text-left";
+  "bg-card flex h-full w-full items-center gap-2.5 rounded-lg border px-3 py-2.5 text-left";
 
 /**
  * One app of the catalogue. An app whose sign-in cannot start yet says
  * "Needs setup" under its name, in quiet words (not by its dim color
  * alone), and is not a button: there is nothing to press. For a person who
  * may add the missing OAuth app, it is a link to the page where that is
- * done. A long name takes a second line rather than being cut.
+ * done. Every tile is as tall as the grid's row (`AppGrid`), which has
+ * room for a name of two lines and the words under it. A name longer than
+ * that is cut, and is whole on hover.
  */
 export const AppTile = ({
   app,
   onPick,
+  onConfirm,
   picked = false,
   disabled = false,
   setupHref,
@@ -38,7 +44,12 @@ export const AppTile = ({
     <>
       <AppIcon icon={app.icon} darkIcon={app.darkIcon} />
       <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-        <span className="text-sm font-medium break-words">{app.name}</span>
+        <span
+          className="line-clamp-2 text-sm font-medium break-words"
+          title={app.name}
+        >
+          {app.name}
+        </span>
         {app.setup === "needs_setup" ? (
           <span className="text-muted-foreground text-xs">
             {/* The name and the words sit in separate boxes: read
@@ -79,6 +90,7 @@ export const AppTile = ({
       disabled={disabled}
       aria-pressed={picked}
       onClick={() => onPick(app)}
+      onDoubleClick={onConfirm ? () => onConfirm(app) : undefined}
       className={cn(
         TILE,
         "hover:bg-accent/50 focus-visible:ring-ring cursor-pointer transition-colors outline-none focus-visible:ring-2 disabled:pointer-events-none disabled:opacity-50",

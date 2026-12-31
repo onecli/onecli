@@ -1,24 +1,37 @@
 import Link from "next/link";
 import { cn } from "@onecli/ui/lib/utils";
-import type { AgentSessionStartedBy } from "@/lib/api/v2-agent-sessions";
+import type { SessionStarter } from "@/lib/api/v2-agent-sessions";
 import { TEXT_LINK_CLASS } from "@/lib/components/text-link-class";
 import { machinePath } from "@/lib/navigation";
-import { startedByLabel, starterMachineId } from "./session-words";
+import { starterLabel, starterMachineId } from "./session-words";
 
 export interface StartedByProps {
   orgId: string;
   /** The session's vault: a vault's machine is on the same one. */
   vaultId: string;
-  startedBy: AgentSessionStartedBy;
+  startedBy: SessionStarter;
 }
 
 /**
- * Who or what started a session, in words. A vault's machine that is
- * still there is a link to its page. The name is drawn as text: a
- * machine's name is what a person typed.
+ * A session's Started by fact. A person's device is the person, with the
+ * device under them as a date has its time: a session is often named after
+ * the device, so the person is what the fact adds. A vault's machine that
+ * is still there is a link to its page. Anything else is `starterLabel`'s
+ * words. Every name is drawn as text: it is what a person typed.
  */
 export const StartedBy = ({ orgId, vaultId, startedBy }: StartedByProps) => {
-  const label = startedByLabel(startedBy);
+  const { identity, person } = startedBy;
+  if (identity?.kind === "device" && person)
+    return (
+      <span className="flex flex-col">
+        <span>{person}</span>
+        <span className="text-muted-foreground text-xs">
+          {identity.name}
+          {identity.deleted ? ", deleted" : ""}
+        </span>
+      </span>
+    );
+  const label = starterLabel(startedBy);
   const machineId = starterMachineId(startedBy);
   return machineId === null ? (
     label

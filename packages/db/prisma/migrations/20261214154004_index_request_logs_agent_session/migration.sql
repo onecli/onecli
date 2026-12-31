@@ -1,0 +1,15 @@
+-- An index on `request_logs (agent_session_id, created_at)`: one session's
+-- rows, newest first. A list of agent sessions counts each session's
+-- requests, and a session's Activity tab pages its newest rows. Without it
+-- both read the whole vault's log back to when the session started, which
+-- for a session with no end can be most of the table.
+--
+-- Made by `prisma migrate dev --create-only`, then made CONCURRENTLY by
+-- hand, so writes to request_logs keep flowing while it builds.
+-- CONCURRENTLY cannot run in a transaction: Prisma only skips the wrapping
+-- transaction for a single-statement migration, so this file must stay one
+-- statement. If a build fails it leaves an INVALID index that IF NOT EXISTS
+-- would accept: drop it with DROP INDEX CONCURRENTLY IF EXISTS
+-- "request_logs_agent_session_id_created_at_idx", then `prisma migrate
+-- resolve --rolled-back` this migration and deploy again.
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "request_logs_agent_session_id_created_at_idx" ON "request_logs"("agent_session_id", "created_at");

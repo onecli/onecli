@@ -134,7 +134,7 @@ async fn reached(
         .await
         .expect("the session resolves");
     let response = engine
-        .resolve_uncached(&session, host)
+        .resolve_naming(&session, host, &[])
         .await
         .expect("resolve");
     let mut secrets: Vec<String> = response
@@ -364,7 +364,7 @@ async fn vault_fence_pg_guidance_points_a_session_at_its_vault_only() {
                 .await
                 .expect("the session resolves");
             engine
-                .resolve_uncached(&session, host)
+                .resolve_naming(&session, host, &[])
                 .await
                 .expect("resolve")
                 .not_in_session
@@ -426,7 +426,7 @@ async fn vault_fence_pg_a_partly_read_rule_refuses_a_session() {
                 .find_session(&token_of(&session_id))
                 .await
                 .expect("the session resolves");
-            engine.resolve_uncached(&session, HOST).await.map(|_| ())
+            engine.resolve_naming(&session, HOST, &[]).await.map(|_| ())
         }
     };
     // The control: a rule whose only identity is the profile loads.
@@ -445,7 +445,7 @@ async fn vault_fence_pg_a_partly_read_rule_refuses_a_session() {
                 .await
                 .expect("the session resolves");
             engine
-                .resolve_uncached(&session, HOST)
+                .resolve_naming(&session, HOST, &[])
                 .await
                 .expect("resolve")
                 .workspace_id

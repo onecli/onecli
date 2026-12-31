@@ -1,4 +1,5 @@
 import type { OAuthStatePayload } from "../lib/oauth-state";
+import type { ToolScopes } from "./tool-scopes";
 
 /**
  * Vendor OAuth client groups: apps from one vendor that authenticate through
@@ -20,6 +21,14 @@ export interface OAuthBuildAuthUrlParams {
   /** The validated access level the user picked (see `OAuthAccessLevels`).
    *  Always set for an app that declares `accessLevels`, never otherwise. */
   accessLevel?: string;
+  /** The email of the account a connection being signed in again belongs
+   *  to. A provider that takes one skips its "choose an account" step. A
+   *  hint only: never trusted, and unset for a new connection. */
+  accountHint?: string;
+  /** The person is adding one more account of an app they already have. A
+   *  provider that can asks which account to use, even when only one is
+   *  signed in to it. Never set together with `accountHint`. */
+  chooseAccount?: boolean;
 }
 
 export interface OAuthExchangeCodeParams {
@@ -113,14 +122,86 @@ export interface ServerField {
   source: ServerFieldSource;
 }
 
+/**
+ * What an app given credentials (a key, or account details) says of what
+ * they may do, where its provider can be asked. All of it or none: an app
+ * whose provider cannot be asked has no `grant`, and nothing is then said
+ * of its credentials.
+ */
+export interface KeyGrant {
+  /**
+   * What the credentials can be allowed at the provider. Nobody ticks
+   * these when connecting: they are set at the provider, and read from it.
+   */
+  permissions: OAuthPermission[];
+  /**
+   * The entry a connection's grant holds when the provider was asked
+   * what the credentials may do. A grant without it says nothing of
+   * `permissions`: none is missing.
+   */
+  checked: string;
+  /**
+   * Asks the provider again what a connection's stored credentials may
+   * do: the grant to keep. Null when the provider could not be asked or
+   * did not say, and the grant already kept stays. An empty list when it
+   * will not say of these credentials (a Twilio key that may not read
+   * itself): that is kept, nothing is known from then on, and every tool
+   * is listed. It never throws, and nothing of the credentials is in what
+   * it returns.
+   */
+  read: (credentials: Record<string, unknown>) => Promise<string[] | null>;
+  /** Which of `permissions` each tool needs. */
+  toolScopes: ToolScopes;
+  /**
+   * Where the credentials' permissions are set at the provider (https):
+   * one page, or one for the provider user they belong to (null: not
+   * known). Null where the provider gives no address: they are still read
+   * again, with no link.
+   */
+  page: string | ((keyUser: string | null) => string) | null;
+  /**
+   * For credentials that are not given a permission themselves (PagerDuty:
+   * a key does what its user's role allows): what the link to `page` says,
+   * and what to change there, before "in <app>, then refresh".
+   */
+  words?: { link: string; change: string };
+  /**
+   * Credentials that lack every permission listed for reads, or for writes,
+   * can make no other request of that kind either (`ungrantedClasses`).
+   * Left out where they could, as an AWS key can with a service no tool
+   * here is for.
+   */
+  permissionsAreAll?: true;
+  /**
+   * The permissions a permission brings with it at the provider, by its
+   * `scope`: a key given "Basic access" at Onyx can chat too. A grant
+   * already holds them (`read` adds them). This is for saying what
+   * giving a missing one would add.
+   */
+  includes?: Readonly<Record<string, readonly string[]>>;
+}
+
 export type ConnectionMethod =
   | {
       type: "oauth";
       defaultScopes?: string[];
+      /**
+       * Scopes a full grant holds besides `defaultScopes`, which a grant can
+       * come back without: optional on the provider's screen (HubSpot), or
+       * set on the app at the provider and not sent when signing in (Zoom,
+       * monday.com, Attio, a GitHub App). They count as asked when naming
+       * what a grant lacks. The sign-in never requires them: at most it
+       * offers them, as HubSpot's does. An app with these and no
+       * `defaultScopes` asks for nothing at sign-in (`setAtProvider`).
+       */
+      expectedScopes?: string[];
       /** Human-friendly permission descriptions. Names what a connection's
        *  grant lacks (`missing-permissions.ts`: only requested scopes are ever
        *  flagged) and feeds the docs permission tables. */
       permissions?: OAuthPermission[];
+      /** Which permission each tool needs. Left out, a tool goes by its
+       *  class: writes need a write permission, reads need any. */
+      toolScopes?: ToolScopes;
       /** Providers that return the token in a URL fragment (#token=...) instead
        *  of a query parameter. The bridge page extracts the named param from the
        *  fragment and resubmits it as a query parameter for the server. */
@@ -156,6 +237,18 @@ export type ConnectionMethod =
       resolveMetadata?: (
         fields: Record<string, string>,
       ) => Promise<Record<string, unknown> | null>;
+      /**
+       * For an app whose one call says both whose key it is and what it
+       * may do: both, from that one call. Used when a key connects, in
+       * place of `resolveMetadata` and `grant.read`, so the provider is not
+       * asked the same thing twice. Throws to refuse the key, as
+       * `resolveMetadata` does. `grant.read` still asks alone at a refresh.
+       */
+      resolveConnect?: (fields: Record<string, string>) => Promise<{
+        metadata: Record<string, unknown> | null;
+        grant: string[] | null;
+      }>;
+      grant?: KeyGrant;
     }
   | {
       type: "credentials_import";
@@ -169,6 +262,7 @@ export type ConnectionMethod =
       serverFields?: ServerField[];
       /** Optional file import to auto-fill fields from a JSON file. */
       fileImport?: ConnectFileImport;
+      grant?: KeyGrant;
     };
 
 /** A credentials file the connect form can read to fill its fields. */
@@ -200,8 +294,10 @@ export interface DirectConnectField {
    *  region). The server side (`resolveMetadata` / `exchangeCredentials`)
    *  must still validate the value: a client can submit anything. */
   options?: OAuthConfigFieldOption[];
-  /** Pre-selected choice for an `options` field; must be one of its
-   *  values. Submitted even if the user never opens the dropdown. */
+  /** Pre-selected choice for an `options` field (one of its values), or
+   *  the text a text field starts with. Submitted even if the user never
+   *  opens the dropdown, or Advanced. The server side must still fill it
+   *  for a caller that sends none. */
   defaultValue?: string;
   /** Shown (and submitted) only while another field holds this value, e.g.
    *  a CA certificate only when the server certificate is verified. */
@@ -209,6 +305,10 @@ export interface DirectConnectField {
   /** A text file the user picks instead of pasting (a PEM certificate):
    *  rendered as an upload button that reads the file into the value. */
   fileUpload?: { accept: string; label: string };
+  /** On a reconnect, the form starts this field from what the connection
+   *  already holds: its non-secret metadata, under this field's name. The
+   *  app must record the value there. Never for a `secret` field. */
+  prefill?: boolean;
 }
 
 /** Whether a field is on the form for these values: always, unless its

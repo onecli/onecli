@@ -29,11 +29,15 @@ const api = vi.hoisted(() => ({
   destroy: vi.fn<(id: string) => Promise<void>>(),
   replaceValue:
     vi.fn<(id: string, value: string, version: number) => Promise<Service>>(),
+  create: vi.fn<() => Promise<Service>>(),
+  remove: vi.fn<(id: string) => Promise<void>>(),
 }));
 vi.mock("@/lib/api/v2-services", () => api);
 
 const {
   connectedServiceQuery,
+  useCreateService,
+  useDeleteService,
   useDeletedServices,
   useDestroyService,
   useRenameService,
@@ -99,9 +103,17 @@ describe("a key's new value", () => {
     const { client, wrapper } = setup();
     const { result } = renderHook(() => useReplaceServiceValue(), { wrapper });
     await act(() =>
-      result.current.mutateAsync({ id: "svc1", value: PLANTED, version: 0 }),
+      result.current.mutateAsync({
+        id: "svc1",
+        value: { value: PLANTED },
+        version: 0,
+      }),
     );
-    expect(api.replaceValue).toHaveBeenCalledWith("svc1", PLANTED, 0);
+    expect(api.replaceValue).toHaveBeenCalledWith(
+      "svc1",
+      { value: PLANTED },
+      0,
+    );
     const queries = () =>
       JSON.stringify(
         client
@@ -140,7 +152,11 @@ describe("a key's new value", () => {
     const { result } = renderHook(() => useReplaceServiceValue(), { wrapper });
     await act(() =>
       result.current
-        .mutateAsync({ id: "svc1", value: PLANTED, version: 0 })
+        .mutateAsync({
+          id: "svc1",
+          value: { value: PLANTED },
+          version: 0,
+        })
         .catch(() => undefined),
     );
     act(() => result.current.reset());
@@ -222,6 +238,67 @@ describe("the other service writes", () => {
     ]);
     expect(api.destroy.mock.calls.map(([id]) => id)).toEqual(["svc1"]);
     expect(toast.success).toHaveBeenCalledWith("Service deleted forever");
+  });
+});
+
+describe("a key write and the vaults' sources", () => {
+  // Each vault's sources list counts the keys that read from a source, so
+  // a key's write asks the lists again, and nothing else a source holds.
+  const SOURCES = () => ({
+    "sources list v1": k().sources.list("v1"),
+    "sources list v2": k().sources.list("v2"),
+    "source detail": k().sources.detail("v1", "src1"),
+    "source entries": k().sources.entries("v1", "src1", null, ""),
+  });
+  const LISTS = ["sources list v1", "sources list v2"];
+
+  it("a create asks again for the sources lists", async () => {
+    api.create.mockResolvedValue(SERVICE);
+    const { client, wrapper } = setup();
+    const { result } = renderHook(() => useCreateService(), { wrapper });
+    const stale = await staleAfter(client, SOURCES(), () =>
+      result.current.mutateAsync({
+        vaultId: "v1",
+        vaultName: "Main",
+        key: { kind: "llm_key", provider: "anthropic", value: PLANTED },
+        idempotencyKey: "idem-1",
+      }),
+    );
+    expect(stale).toEqual(LISTS);
+  });
+
+  it("a new value asks again for the sources lists", async () => {
+    api.replaceValue.mockResolvedValue(SERVICE);
+    const { client, wrapper } = setup();
+    const { result } = renderHook(() => useReplaceServiceValue(), { wrapper });
+    const stale = await staleAfter(client, SOURCES(), () =>
+      result.current.mutateAsync({
+        id: "svc1",
+        value: { value: PLANTED },
+        version: 0,
+      }),
+    );
+    expect(stale).toEqual(LISTS);
+  });
+
+  it("a delete asks again for the sources lists", async () => {
+    api.remove.mockResolvedValue(undefined);
+    const { client, wrapper } = setup();
+    const { result } = renderHook(() => useDeleteService(), { wrapper });
+    const stale = await staleAfter(client, SOURCES(), () =>
+      result.current.mutateAsync("svc1"),
+    );
+    expect(stale).toEqual(LISTS);
+  });
+
+  it("a restore asks again for the sources lists", async () => {
+    api.restore.mockResolvedValue(SERVICE);
+    const { client, wrapper } = setup();
+    const { result } = renderHook(() => useRestoreService(), { wrapper });
+    const stale = await staleAfter(client, SOURCES(), () =>
+      result.current.mutateAsync("svc1"),
+    );
+    expect(stale).toEqual(LISTS);
   });
 });
 

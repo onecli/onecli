@@ -3,10 +3,8 @@
  * they can be tested without drawing anything.
  */
 
-/** The page's title and the one line under it. */
+/** The page's title. */
 export const ACCESS_TITLE = "Access";
-export const ACCESS_INTRO =
-  "Who can use this vault: people, and the machines that start agent sessions on it.";
 
 /** The tabs, by their `?tab=` value. */
 export const ACCESS_TAB_WORDS = {

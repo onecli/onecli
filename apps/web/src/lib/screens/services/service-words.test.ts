@@ -3,17 +3,25 @@ import { V2ApiError } from "@/lib/api/v2-client";
 import type { Service } from "@/lib/api/v2-services";
 import {
   KIND_WORDS,
+  briefSummaryWords,
   dayOf,
   deleteServiceWarning,
   destroyServiceWarning,
   lastUsedWords,
+  listedButNotGiven,
+  notGrantedWords,
+  otherAllNever,
+  otherRowsOf,
   purgeWords,
+  serviceSections,
   sortedServices,
   stateWords,
   summaryWords,
   unusedFlag,
+  withProvider,
   worksOn,
 } from "./service-words";
+import { aSummary } from "./service-fixtures";
 import { SERVICE_WRITES, serviceWriteProblem } from "./service-writes";
 import { isNotYours, requestIdOf, retryUnlessRefused } from "../refusals";
 
@@ -23,17 +31,33 @@ const summary = (
   allow = 0,
   ask = 0,
   never = 0,
-): Summary => ({ service, allow, ask, never });
+): Summary => aSummary({ service, allow, ask, never });
 
 const API_SENTENCE = "A policy rule names this key. Remove it from the rule.";
-const refusal = (status: number) =>
+const refusal = (status: number, details: V2ApiError["details"] = []) =>
   new V2ApiError({
     status,
     code: null,
     message: API_SENTENCE,
-    details: [],
+    details,
     requestId: "req-1",
   });
+
+describe("the brief permission word of a picker row", () => {
+  it.each([
+    [summary("allow"), null],
+    [summary("allow", 24), null],
+    [summary("ask"), { tone: "ask", text: "Needs approval" }],
+    [summary("allow", 0, 3), { tone: "ask", text: "Needs approval" }],
+    [summary("allow", 20, 4), { tone: "mixed", text: "Some need approval" }],
+    [summary("allow", 20, 0, 4), { tone: "mixed", text: "Partly allowed" }],
+    [summary("allow", 0, 0, 3), { tone: "never", text: "No tool allowed" }],
+    [summary("never"), { tone: "off", text: "Never" }],
+    [summary(null), { tone: "unset", text: "Not set" }],
+  ])("%j reads %j, with no count", (given, words) => {
+    expect(briefSummaryWords(given)).toEqual(words);
+  });
+});
 
 describe("the permission summary of a list row", () => {
   it("a key says its one level", () => {
@@ -83,17 +107,44 @@ describe("the permission summary of a list row", () => {
     expect(summaryWords(summary(null, 0, 0, 9)).text).toBe("No tool allowed");
   });
 
+  it("off needs other reads and other writes both at Never", () => {
+    const off = { service: "never", never: 9 } as const;
+    expect(summaryWords(aSummary(off))).toEqual({ tone: "off", text: "Never" });
+    // The service's own level is the stricter of the two, so it reads
+    // Never while other reads still get through: not off.
+    const readsOpen = aSummary({ ...off, otherReads: "allow" });
+    expect(summaryWords(readsOpen)).toEqual({
+      tone: "never",
+      text: "No tool allowed",
+    });
+    expect(otherAllNever(readsOpen)).toBe(false);
+    expect(listedButNotGiven(readsOpen)).toBeNull();
+  });
+
   it("a mix lists each count that is not zero, in words", () => {
     expect(summaryWords(summary("ask", 12, 3, 2))).toEqual({
       tone: "mixed",
-      text: "12 allowed, 3 need approval, 2 never",
+      text: "12 allowed, 3 need approval, 2 blocked",
     });
     expect(summaryWords(summary("ask", 4, 0, 1)).text).toBe(
-      "4 allowed, 1 never",
+      "4 allowed, 1 blocked",
     );
     expect(summaryWords(summary("ask", 0, 2, 1)).text).toBe(
-      "2 need approval, 1 never",
+      "2 need approval, 1 blocked",
     );
+  });
+});
+
+describe("a service's name with its provider", () => {
+  it("puts the provider first", () => {
+    expect(withProvider("Gmail", "ada@example.com")).toBe(
+      "Gmail: ada@example.com",
+    );
+  });
+
+  it("says a name that is the provider's own once, whatever its case", () => {
+    expect(withProvider("Gmail", " gmail ")).toBe(" gmail ");
+    expect(withProvider("Anthropic", "Anthropic")).toBe("Anthropic");
   });
 });
 
@@ -170,14 +221,10 @@ describe("what a refused service write says", () => {
   it("never shows the API's own sentence, for any write and status", () => {
     for (const write of WRITES) {
       for (const status of STATUSES) {
-        for (const asks of [false, true]) {
-          const { message } = serviceWriteProblem(refusal(status), write, {
-            asks,
-          });
-          expect(message).not.toContain(API_SENTENCE);
-          expect(message).not.toContain("policy rule");
-          expect(message.length).toBeGreaterThan(10);
-        }
+        const { message } = serviceWriteProblem(refusal(status), write);
+        expect(message).not.toContain(API_SENTENCE);
+        expect(message).not.toContain("policy rule");
+        expect(message.length).toBeGreaterThan(10);
       }
     }
   });
@@ -202,30 +249,18 @@ describe("what a refused service write says", () => {
     );
   });
 
-  it("explains a move that the API refuses, by status", () => {
-    expect(serviceWriteProblem(refusal(403), "move").message).toBe(
-      "You do not have permission to move this service to that vault.",
+  it("names the plan for a 403 that is the plan's, and the person otherwise", () => {
+    const byPlan = refusal(403, [
+      { field: "plan", issue: "plan_required", message: "a-plan" },
+    ]);
+    expect(serviceWriteProblem(byPlan, "permissions")).toEqual({
+      message:
+        'Not saved. "Needs approval" is not part of this organization\'s plan.',
+      requestId: null,
+    });
+    expect(serviceWriteProblem(refusal(403), "permissions").message).toBe(
+      "You do not have permission to change this service.",
     );
-    expect(serviceWriteProblem(refusal(404), "move").message).toBe(
-      "This service, or the vault you picked, no longer exists.",
-    );
-    expect(serviceWriteProblem(refusal(409), "move").message).toBe(
-      "This service cannot be moved there. Either that vault already has a service with this name, or a rule names this key.",
-    );
-    expect(serviceWriteProblem(refusal(422), "move").message).toBe(
-      "A connected app cannot be moved. Connect it again in the other vault.",
-    );
-  });
-
-  it("names both reasons for a 403 on a save that asks for approval, one otherwise", () => {
-    expect(
-      serviceWriteProblem(refusal(403), "permissions", { asks: true }).message,
-    ).toBe(
-      'Not saved. Either you may not change this vault, or "Needs approval" is not available to this organization.',
-    );
-    expect(
-      serviceWriteProblem(refusal(403), "permissions", { asks: false }).message,
-    ).toBe("You do not have permission to change this service.");
     expect(serviceWriteProblem(refusal(403), "delete").message).toBe(
       "You do not have permission to change this service.",
     );
@@ -233,7 +268,6 @@ describe("what a refused service write says", () => {
 
   const PLAIN = [
     ["rename", "Could not rename the service. Nothing changed. Try again."],
-    ["move", "Could not move the service. Nothing changed. Try again."],
     ["delete", "Could not delete the service. Nothing changed. Try again."],
     // A failed save says the changes are kept.
     ["permissions", "Could not save. Your changes are still here. Try again."],
@@ -247,7 +281,15 @@ describe("what a refused service write says", () => {
       "replaceValue",
       "Could not replace the value. Nothing changed. Try again.",
     ],
+    ["wake", "Could not wake the key. It still rests. Try again."],
   ] as const;
+
+  it("says the gateway could not be reached for a wake that answers 503", () => {
+    expect(serviceWriteProblem(refusal(503), "wake")).toEqual({
+      message: "Could not confirm the key woke. Check again in a moment.",
+      requestId: null,
+    });
+  });
 
   it.each(PLAIN)(
     "a %s that fails with no reason says its own plain sentence",
@@ -272,7 +314,7 @@ describe("what a refused service write says", () => {
       "These permissions no longer fit this service. Reload the page and try again.",
     );
     expect(serviceWriteProblem(refusal(422), "replaceValue").message).toBe(
-      "This value cannot be used for this key. A key read from 1Password is changed in 1Password, and a key sent in the URL path cannot hold / ? # % or spaces.",
+      "This value cannot be used for this key. A key sent in the URL path cannot hold / ? # % or spaces.",
     );
     expect(serviceWriteProblem(refusal(409), "replaceValue").message).toBe(
       "This key changed since you opened it. Reload the page to see the new version, then try again.",
@@ -388,7 +430,7 @@ describe("sortedServices", () => {
     app: string | null = null,
   ) => ({ id, kind, name, app });
 
-  it("puts apps first, then LLM keys, then API keys; by app, then name, ignoring case", () => {
+  it("puts LLM keys first, then apps, then API keys; by app, then name, ignoring case", () => {
     const sorted = sortedServices([
       row("1", "api_key", "zebra"),
       row("2", "llm_key", "Zed", "openai"),
@@ -400,11 +442,11 @@ describe("sortedServices", () => {
       row("8", "api_key", "Mid", "stripe"),
     ]);
     expect(sorted.map((r) => r.name)).toEqual([
-      "gitHub",
-      "Slack",
       "Claude 1",
       "claude 2",
       "Zed",
+      "gitHub",
+      "Slack",
       "Mid",
       "Alpha",
       "zebra",
@@ -418,5 +460,153 @@ describe("sortedServices", () => {
     expect(sortedServices(page)).toEqual([a, b]);
     expect(sortedServices([a, b])).toEqual([a, b]);
     expect(page).toEqual([b, a]);
+  });
+});
+
+describe("serviceSections", () => {
+  const llm = { kind: "llm_key" as const };
+  const app = { kind: "app" as const };
+  const key = { kind: "api_key" as const };
+
+  it("puts the LLM keys apart from the other services", () => {
+    expect(serviceSections([llm, app, key])).toEqual([
+      { label: "LLM keys", services: [llm] },
+      { label: "Other services", services: [app, key] },
+    ]);
+  });
+
+  it("leaves out a part with no rows", () => {
+    expect(serviceSections([llm])).toEqual([
+      { label: "LLM keys", services: [llm] },
+    ]);
+    expect(serviceSections([app, key])).toEqual([
+      { label: "Other services", services: [app, key] },
+    ]);
+  });
+});
+
+describe("the rows for requests outside an app's tools", () => {
+  it.each([
+    { split: true, listsTools: true, names: ["Other reads", "Other writes"] },
+    { split: false, listsTools: true, names: ["Other requests"] },
+    { split: false, listsTools: false, names: ["Every request"] },
+  ])(
+    "are two where the app takes two levels, else one: $names",
+    ({ split, listsTools, names }) => {
+      expect(otherRowsOf({ split, listsTools }).map((row) => row.name)).toEqual(
+        names,
+      );
+    },
+  );
+});
+
+describe("the line for what an app was not given", () => {
+  it("names the missing permission, and what that means", () => {
+    expect(notGrantedWords({ names: ["Manage emails"] })).toEqual({
+      title: "Missing permission: Manage emails",
+      detail: "Agents can't use it until you add it.",
+    });
+  });
+
+  it("names several in one line", () => {
+    expect(
+      notGrantedWords({ names: ["Read emails", "Manage emails"] }),
+    ).toEqual({
+      title: "Missing permissions: Read emails, Manage emails",
+      detail: "Agents can't use them until you add them.",
+    });
+  });
+
+  // A key's permissions are not ticked when connecting: they are set at
+  // the app, and giving the key again reads them anew.
+  it("says where to add them, for an app given keys", () => {
+    expect(notGrantedWords({ names: ["S3"], setAt: "AWS" })).toEqual({
+      title: "Missing permission: S3",
+      detail: "Add it in AWS, then refresh.",
+    });
+    expect(notGrantedWords({ names: ["S3", "Lambda"], setAt: "AWS" })).toEqual({
+      title: "Missing permissions: S3, Lambda",
+      detail: "Add them in AWS, then refresh.",
+    });
+  });
+
+  // A PagerDuty key does what its user's role allows: nothing is added to
+  // the key itself.
+  it("says what to change at the app, for a key that is not given a permission", () => {
+    expect(
+      notGrantedWords({
+        names: ["Make changes"],
+        setAt: "PagerDuty",
+        change: "Change the role of the key's user",
+      }).detail,
+    ).toBe("Change the role of the key's user in PagerDuty, then refresh.");
+    expect(
+      notGrantedWords({ names: ["S3"], setAt: "AWS", change: null }).detail,
+    ).toBe("Add it in AWS, then refresh.");
+  });
+
+  // Its sign-in asks for nothing: they are set on the app at its provider.
+  it("says to add them at the app and reconnect, for a sign-in with nothing to tick", () => {
+    expect(
+      notGrantedWords({ names: ["Recordings"], setAt: "Zoom", signsIn: true }),
+    ).toEqual({
+      title: "Missing permission: Recordings",
+      detail: "Ask an admin to add it to the app at Zoom, then reconnect.",
+    });
+    expect(
+      notGrantedWords({
+        names: ["Read boards", "Write boards"],
+        setAt: "monday.com",
+        signsIn: true,
+      }).detail,
+    ).toBe(
+      "Ask an admin to add them to the app at monday.com, then reconnect.",
+    );
+    // "GitHub App" is the app's name here, and GitHub is where it is set.
+    expect(
+      notGrantedWords({
+        names: ["Contents"],
+        setAt: "GitHub App",
+        signsIn: true,
+      }).detail,
+    ).toBe("Ask an admin to add it to the app at GitHub, then reconnect.");
+    // With no name to say where, the sign-in's own words stand.
+    expect(
+      notGrantedWords({ names: ["Recordings"], signsIn: true }).detail,
+    ).toBe("Agents can't use it until you add it.");
+  });
+
+  // The rest are in the note when it is opened.
+  it("names three at most, and marks that there are more on the last of them", () => {
+    expect(
+      notGrantedWords({ names: ["EC2", "CloudWatch Logs", "DynamoDB"] }).title,
+    ).toBe("Missing permissions: EC2, CloudWatch Logs, DynamoDB");
+    expect(
+      notGrantedWords({
+        names: ["EC2", "CloudWatch Logs", "DynamoDB", "SES", "IAM"],
+        setAt: "AWS",
+      }),
+    ).toEqual({
+      title: "Missing permissions: EC2, CloudWatch Logs, DynamoDB…",
+      detail: "Add them in AWS, then refresh.",
+    });
+  });
+});
+
+describe("a connection that was given none of its permissions", () => {
+  it("is not said to be allowed, whatever its levels", () => {
+    const none = aSummary({ service: "allow", ungranted: ["read", "write"] });
+    expect(summaryWords(none)).toEqual({
+      tone: "unset",
+      text: "Missing permissions",
+    });
+    expect(briefSummaryWords(none)).toEqual({
+      tone: "unset",
+      text: "Missing permissions",
+    });
+    // Given something: its levels speak again.
+    expect(summaryWords(aSummary({ service: "allow" })).text).toBe(
+      "Always allowed",
+    );
   });
 });

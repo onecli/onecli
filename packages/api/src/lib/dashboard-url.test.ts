@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, it } from "vitest";
 
-import { addServiceUrl, dashboardUrl, vaultShortUrl } from "./dashboard-url";
+import {
+  addServiceUrl,
+  approvePageUrl,
+  dashboardUrl,
+  vaultShortUrl,
+} from "./dashboard-url";
 
 describe("dashboardUrl", () => {
   const orig = {
@@ -65,6 +70,23 @@ describe("dashboardUrl", () => {
     // An id is one path segment and one query value, whatever it holds.
     expect(addServiceUrl("a/b", "x&y", "https://box.example")).toBe(
       "https://onecli.example.com/v/a%2Fb?add=x%26y",
+    );
+  });
+
+  // The page of its own where a person answers a session's held calls.
+  // Never the caller's address: an agent shows this link to its person.
+  it("the approve page is /approve/<vaultId>/<sessionId>, on the dashboard's own address", () => {
+    unconfigured();
+    expect(approvePageUrl("v1", "ses-1")).toBe(
+      "http://localhost:10254/approve/v1/ses-1",
+    );
+    process.env.APP_URL = "https://onecli.example.com";
+    expect(approvePageUrl("v1", "ses-1")).toBe(
+      "https://onecli.example.com/approve/v1/ses-1",
+    );
+    // Each id is one path segment, whatever it holds.
+    expect(approvePageUrl("a/b", "x&y")).toBe(
+      "https://onecli.example.com/approve/a%2Fb/x%26y",
     );
   });
 });

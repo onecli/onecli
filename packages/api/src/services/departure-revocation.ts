@@ -7,10 +7,11 @@ import {
   AUDIT_RESOURCES,
   AUDIT_SOURCE,
   AUDIT_STATUS,
+  writeAuditRowOrThrow,
   writeSystemAuditRows,
 } from "./audit-service";
 import { ServiceError } from "./errors";
-import { removeDevicesInTx } from "./identity-service";
+import { changeMachineInTx, removeDevicesInTx } from "./identity-service";
 
 /**
  * What a person's departure from an organization takes away, on every build.
@@ -117,6 +118,87 @@ export const departingSoleVaults = async (
     select: { id: true, name: true },
     orderBy: { createdAt: "asc" },
   });
+
+/** A machine a departing person connected, as the removal names it. */
+export interface DepartingMachine {
+  id: string;
+  name: string;
+  vaultId: string;
+}
+
+/**
+ * The machines `userId` connected in `organizationId` that are live and not
+ * paused, outside `goneVaultIds` (the vaults their removal deletes, whose
+ * machines go with them). Ordered by name. A removal leaves them working
+ * unless the person removing asks to pause them.
+ */
+export const departingMachines = async (
+  client: Prisma.TransactionClient,
+  organizationId: string,
+  userId: string,
+  goneVaultIds: readonly string[],
+): Promise<DepartingMachine[]> => {
+  const rows = await client.identity.findMany({
+    where: {
+      organizationId,
+      createdByUserId: userId,
+      deletedAt: null,
+      disabledAt: null,
+      vaultId: { not: null, notIn: [...goneVaultIds] },
+    },
+    select: { id: true, name: true, vaultId: true },
+    orderBy: [{ name: "asc" }, { id: "asc" }],
+  });
+  return rows.flatMap((row) =>
+    row.vaultId === null ? [] : [{ ...row, vaultId: row.vaultId }],
+  );
+};
+
+/**
+ * Pauses the machines `departingMachines` names, as a machine's own pause
+ * does, each with its audit row by the person who removed the member, in
+ * this transaction. Answers the vaults to tell the gateway after commit.
+ */
+export const pauseDepartingMachinesInTx = async (
+  tx: Prisma.TransactionClient,
+  leaver: { organizationId: string; userId: string },
+  by: { userId: string; userEmail: string },
+  goneVaultIds: readonly string[],
+  now: Date,
+): Promise<string[]> => {
+  const { organizationId } = leaver;
+  const machines = await departingMachines(
+    tx,
+    organizationId,
+    leaver.userId,
+    goneVaultIds,
+  );
+  for (const machine of machines) {
+    const paused = await changeMachineInTx(
+      tx,
+      { id: machine.id, organizationId },
+      { paused: true },
+      now,
+    );
+    await writeAuditRowOrThrow(tx, {
+      organizationId,
+      workspaceId: machine.vaultId,
+      userId: by.userId,
+      userEmail: by.userEmail,
+      action: AUDIT_ACTIONS.UPDATE,
+      resource: AUDIT_RESOURCES.IDENTITY,
+      status: AUDIT_STATUS.SUCCESS,
+      source: AUDIT_SOURCE.API,
+      metadata: {
+        identityId: paused.id,
+        name: paused.name,
+        paused: true,
+        reason: "member_removed",
+      },
+    });
+  }
+  return [...new Set(machines.map((machine) => machine.vaultId))];
+};
 
 /**
  * Delete the grants `userId` holds in `organizationId`: their sharing rows on

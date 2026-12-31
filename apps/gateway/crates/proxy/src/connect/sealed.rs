@@ -387,6 +387,7 @@ mod tests {
                 value: value.into(),
             }],
             secret: None,
+            llm: None,
             service: None,
             allow_plain_http: false,
         }]

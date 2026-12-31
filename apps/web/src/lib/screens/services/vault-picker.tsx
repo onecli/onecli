@@ -17,6 +17,7 @@ import {
   PopoverTrigger,
 } from "@onecli/ui/components/popover";
 import { cn } from "@onecli/ui/lib/utils";
+import { failedToShow } from "@/lib/screens/refusals";
 import { VaultTile } from "@/lib/screens/vaults/vault-tile";
 import { useDebouncedSearch } from "@/hooks/use-debounced-search";
 import { useVaultPicker } from "@/hooks/use-vaults";
@@ -38,8 +39,6 @@ export interface VaultPickerProps {
   labelledBy: string;
   value: PickedVault | null;
   onChange: (vault: PickedVault) => void;
-  /** A vault to leave out: the one the service is already in. */
-  exclude?: string;
   /** The words on the field while no vault is picked. */
   placeholder?: string;
   disabled?: boolean;
@@ -68,7 +67,6 @@ export const VaultPicker = ({
   labelledBy,
   value,
   onChange,
-  exclude,
   placeholder = "Pick a vault",
   disabled = false,
   anyChoice,
@@ -85,7 +83,7 @@ export const VaultPicker = ({
   const listId = useId();
 
   const vaults = useVaultPicker(asked, { enabled: open });
-  const options = vaults.data?.data.filter((vault) => vault.id !== exclude);
+  const options = vaults.data?.data;
   const shared = sharedNameIds(options ?? []);
   // A search is for finding a vault: the choice of none waits until the
   // field is empty again, so Enter picks what was typed for.
@@ -158,7 +156,7 @@ export const VaultPicker = ({
             onValueChange={type}
           />
           <CommandList id={listId} aria-busy={vaults.isFetching}>
-            {vaults.isError ? (
+            {failedToShow(vaults) ? (
               <div role="alert" className="grid gap-2 p-3 text-sm">
                 Could not load your vaults.
                 <Button

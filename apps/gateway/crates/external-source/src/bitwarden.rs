@@ -1,190 +1,501 @@
-//! Bitwarden external source: `BitwardenSourceProvider` implementing `ExternalSourceProvider`.
+//! Bitwarden Secrets Manager as a source.
 //!
-//! Contains all Bitwarden-specific logic: `RemoteClient` lifecycle, PSK pairing,
-//! Noise protocol, credential caching, and session restore. Per-account sessions are
-//! stored in a `DashMap<workspace_id, Arc<BitwardenUserSession>>`.
+//! The connection is a machine account's access token, sealed in the
+//! vault's `external_sources` row with the region it signed in at. A key
+//! with `value_source = "bitwarden"` holds `bw://<secret id>` and resolves
+//! through its vault's token.
 //!
-//! A cached session is re-checked against its `external_sources` row on every
-//! use (see the crate docs), so a disconnect or re-pair made through any
-//! gateway instance closes this instance's client on the next request.
+//! The gateway signs in once per session (`bitwarden_api`) and keeps the
+//! bearer and the organization key in memory for the bearer's lifetime.
+//! Bitwarden seals names and values in the client, so they are opened here
+//! (`bitwarden_crypto`) and never stored.
+//!
+//! Browsing goes projects, then a project's secrets, by id, so a key keeps
+//! working after a rename in Bitwarden. A secret can also be shared with the
+//! machine account by itself: those sit in a folder of their own, last.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use anyhow::{anyhow, Result};
-use ap_client::{
-    CredentialData, CredentialQuery, DefaultProxyClient, IdentityFingerprint, Psk, RemoteClient,
-    RemoteClientHandle, RemoteClientNotification,
-};
 use async_trait::async_trait;
-use dashmap::DashMap;
+use crypto::{owners, CryptoService, Secret};
+use db::ExternalSourceGeneration;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
-use tokio::sync::{mpsc, Mutex};
-use tracing::{info, warn};
+use tokio::time::Instant;
+use tracing::warn;
 
-use super::bitwarden_db::{
-    decrypt_connection_data, encrypt_connection_data, BitwardenConnectionStore,
-    BitwardenIdentityProvider, ExternalSourceOwner, SharedGeneration,
+pub use crate::bitwarden_api::Region;
+use crate::bitwarden_api::{self as api, BwError, Endpoints, SealedProject, SealedSecretName};
+use crate::bitwarden_crypto::{is_uuid, AccessToken, Key};
+use crate::listings::Listings;
+use crate::session::{Live, SessionState, Sessions};
+use crate::source_ref::segments_after;
+use crate::{
+    Connected, EntryKind, InvalidRef, Problem, SourceEntry, SourceError, SourceProvider, SourceRef,
+    SourceStatus,
 };
-use super::{
-    check_session, ExternalSourceCredential, ExternalSourceProvider, PairResult, ProviderStatus,
-    SessionCheck,
-};
-use crypto::CryptoService;
 
-const PROVIDER: &str = "bitwarden";
+pub const PROVIDER: &str = "bitwarden";
+/// How long a passed check is trusted by `status`.
+const STATUS_OK_TTL: Duration = Duration::from_secs(30);
+/// A bearer is replaced this long before it ends, so a call never starts
+/// with one about to lapse.
+const BEARER_MARGIN: Duration = Duration::from_secs(60);
+/// How long a sign-in that failed is not tried again. The reads waiting
+/// behind it, and the ones that follow, get its answer instead of each
+/// asking Bitwarden once more.
+const SIGN_IN_REST: Duration = Duration::from_secs(60);
+/// The folder of the secrets shared with the machine account one by one: its
+/// id, which no project has, and its name.
+const SHARED_ID: &str = "shared";
+const SHARED_NAME: &str = "Shared directly";
 
-/// Parse a hex-encoded fingerprint string into an `IdentityFingerprint`.
-pub(super) fn parse_fingerprint(hex_str: &str) -> Option<IdentityFingerprint> {
-    let bytes = hex::decode(hex_str).ok()?;
-    if bytes.len() != 32 {
-        return None;
+/// `raw` when it is `bw://<secret id>`, the id a lowercase UUID.
+pub fn parse_ref(raw: &str) -> Result<SourceRef, InvalidRef> {
+    let mut segments = segments_after(raw, "bw").ok_or(InvalidRef)?;
+    let (Some(id), None) = (segments.next(), segments.next()) else {
+        return Err(InvalidRef);
+    };
+    if !is_uuid(id) || id.bytes().any(|b| b.is_ascii_uppercase()) {
+        return Err(InvalidRef);
     }
-    let mut arr = [0u8; 32];
-    arr.copy_from_slice(&bytes);
-    Some(IdentityFingerprint(arr))
+    Ok(SourceRef::checked(raw))
 }
 
-/// How long to cache successful credential lookups.
-const CREDENTIAL_CACHE_TTL: Duration = Duration::from_secs(60);
-/// How long to cache negative (no credential found) results.
-const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(30);
-/// Timeout for individual credential requests.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
-/// After a connection failure, skip vault lookups for this long before retrying.
-const ERROR_COOLDOWN: Duration = Duration::from_secs(60);
-/// How often the eviction task runs.
-const EVICTION_INTERVAL: Duration = Duration::from_secs(5 * 60);
-/// Evict sessions idle longer than this.
-const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
-
-// ── Connection data ─────────────────────────────────────────────────────
-
-/// Bitwarden-specific data stored in `VaultConnection.connectionData`.
-/// Each field is optional to support incremental state build-up during pairing.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct BitwardenConnectionData {
-    /// Hex-encoded fingerprint of the remote (desktop) device.
-    pub fingerprint: Option<String>,
-    /// COSE-encoded identity keypair bytes.
-    #[serde(
-        serialize_with = "serialize_bytes_opt",
-        deserialize_with = "deserialize_bytes_opt",
-        default
-    )]
-    pub key_data: Option<Vec<u8>>,
-    /// Noise protocol transport state (CBOR bytes).
-    #[serde(
-        serialize_with = "serialize_bytes_opt",
-        deserialize_with = "deserialize_bytes_opt",
-        default
-    )]
-    pub transport_state: Option<Vec<u8>>,
+/// The secret id of a parsed reference.
+fn secret_id(source_ref: &SourceRef) -> &str {
+    source_ref.segments().next().unwrap_or_default()
 }
 
-/// Serialize `Option<Vec<u8>>` as base64 string for JSON storage.
-fn serialize_bytes_opt<S: serde::Serializer>(
-    val: &Option<Vec<u8>>,
-    s: S,
-) -> Result<S::Ok, S::Error> {
-    match val {
-        Some(bytes) => {
-            use base64::Engine;
-            s.serialize_some(&base64::engine::general_purpose::STANDARD.encode(bytes))
-        }
-        None => s.serialize_none(),
-    }
-}
-
-/// Deserialize `Option<Vec<u8>>` from base64 string.
-fn deserialize_bytes_opt<'de, D: serde::Deserializer<'de>>(
-    d: D,
-) -> Result<Option<Vec<u8>>, D::Error> {
-    let opt: Option<String> = Option::deserialize(d)?;
-    match opt {
-        Some(s) => {
-            use base64::Engine;
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(&s)
-                .map_err(serde::de::Error::custom)?;
-            Ok(Some(bytes))
-        }
-        None => Ok(None),
-    }
-}
-
-// ── Per-workspace session ───────────────────────────────────────────────────
-
-struct CachedCredential {
-    data: Option<CredentialData>,
-    expires_at: Instant,
-}
-
-struct BitwardenUserSession {
-    client: Mutex<Option<RemoteClient>>,
-    identity: BitwardenIdentityProvider,
-    /// The row generation this session is valid at. Shared with the session's
-    /// connection store, whose write-throughs advance it (see
-    /// [`SharedGeneration`]).
-    generation: SharedGeneration,
-    /// Cached connectionData from DB — avoids redundant reads during lazy restore.
-    connection_data: Option<BitwardenConnectionData>,
-    /// The owner the connection data is sealed for (organization and row id).
-    owner: ExternalSourceOwner,
-    credential_cache: DashMap<String, CachedCredential>,
-    /// Last time this session was used (for eviction). Uses std::sync::Mutex since
-    /// the update is instant (no .await while holding it).
-    last_used: std::sync::Mutex<Instant>,
-    /// Last error from the notification listener, lazy restore, or credential request.
-    /// Cleared on successful connect. Shared with the notification listener via Arc.
-    last_error: Arc<std::sync::Mutex<Option<String>>>,
-    /// Skip credential requests until this time (after a failure).
-    /// Prevents repeated 15s timeouts when the vault is down.
-    error_until: std::sync::Mutex<Option<Instant>>,
-    /// Set by the notification listener when `Ready { can_request_credentials: true }` is received.
-    is_ready: Arc<AtomicBool>,
-}
-
-impl BitwardenUserSession {
-    /// Drop cached lookups past their TTL. The cache is keyed by the hosts
-    /// agents dial, so an active session would otherwise keep one entry per
-    /// host it ever saw.
-    fn drop_expired(&self, now: Instant) {
-        self.credential_cache.retain(|_, c| c.expires_at > now);
-    }
-
-    fn generation(&self) -> Option<db::ExternalSourceGeneration> {
-        self.generation.lock().ok().and_then(|g| *g)
-    }
-
-    fn set_generation(&self, generation: db::ExternalSourceGeneration) {
-        if let Ok(mut current) = self.generation.lock() {
-            *current = Some(generation);
-        }
-    }
-}
-
-// ── Config ──────────────────────────────────────────────────────────────
-
+/// Which Bitwarden the gateway talks to: Bitwarden's cloud, or one server
+/// the operator runs.
+#[derive(Debug, Clone, Default)]
 pub struct BitwardenConfig {
-    pub proxy_url: String,
+    /// The operator's server, without a trailing slash. `None`: the cloud.
+    server: Option<String>,
 }
 
-// ── Provider ────────────────────────────────────────────────────────────
+impl BitwardenConfig {
+    /// Read `BITWARDEN_SERVER_URL`. Unset or empty means Bitwarden's cloud.
+    ///
+    /// # Errors
+    ///
+    /// When the variable is set to something that is not an `https`
+    /// address (or `http` on this machine). The gateway then does not
+    /// start: falling back to the cloud would send a self-hosted token
+    /// there.
+    pub fn from_env() -> anyhow::Result<Self> {
+        Self::from_setting(std::env::var("BITWARDEN_SERVER_URL").ok().as_deref())
+    }
+
+    fn from_setting(setting: Option<&str>) -> anyhow::Result<Self> {
+        let Some(raw) = setting.map(str::trim).filter(|raw| !raw.is_empty()) else {
+            return Ok(Self::default());
+        };
+        let server = api::server_url(raw).ok_or_else(|| {
+            anyhow::anyhow!(
+                "BITWARDEN_SERVER_URL must be an https address with no credentials, query or fragment"
+            )
+        })?;
+        Ok(Self {
+            server: Some(server),
+        })
+    }
+
+    /// Where a new token is tried, in order: the operator's server alone,
+    /// or each region of the cloud.
+    fn homes(&self) -> Vec<(Option<Region>, Endpoints)> {
+        match &self.server {
+            Some(server) => vec![(None, Endpoints::server(server))],
+            None => Region::ALL
+                .into_iter()
+                .map(|region| (Some(region), Endpoints::cloud(region)))
+                .collect(),
+        }
+    }
+
+    /// Where a connection of `region` answers. `None` when the connection
+    /// was made for an operator's server and none is set now.
+    fn endpoints(&self, region: Option<Region>) -> Option<Endpoints> {
+        match &self.server {
+            Some(server) => Some(Endpoints::server(server)),
+            None => region.map(Endpoints::cloud),
+        }
+    }
+}
+
+/// Kept in `external_sources.connection_data`.
+///
+/// No `Debug` and no `Clone`: it carries a credential.
+#[derive(Serialize, Deserialize)]
+pub struct BitwardenConnection {
+    pub encrypted_access_token: String,
+    /// The cloud region the token signed in at. `None` for a connection to
+    /// the operator's own server.
+    pub region: Option<Region>,
+}
+
+/// The connect parameters.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ConnectParams {
+    access_token: Secret,
+}
+
+/// One sign-in: what the API takes, and what opens its answers.
+struct SignedIn {
+    bearer: Secret,
+    organization_id: String,
+    key: Key,
+    /// When to sign in again.
+    until: Instant,
+}
+
+/// Where a session's sign-in stands.
+#[derive(Default)]
+struct SignIn {
+    /// The sign-in in use.
+    current: Option<Arc<SignedIn>>,
+    /// The last sign-in failed with this, and is not tried again before
+    /// this time.
+    resting: Option<(SourceError, Instant)>,
+}
+
+struct BwSession {
+    token: AccessToken,
+    endpoints: Endpoints,
+    /// Held across a sign-in, so a burst of first requests signs in once,
+    /// whether it works or fails.
+    signed_in: tokio::sync::Mutex<SignIn>,
+    /// When the connection last passed a check, for `status`.
+    checked_ok: Mutex<Option<Instant>>,
+    /// The levels browsed lately, names only.
+    listings: Listings,
+}
+
+impl SessionState for BwSession {
+    fn same_connection(&self, other: &Self) -> bool {
+        self.token == other.token && self.endpoints == other.endpoints
+    }
+}
+
+impl BwSession {
+    fn new(token: AccessToken, endpoints: Endpoints, signed_in: Option<SignedIn>) -> Self {
+        Self {
+            token,
+            endpoints,
+            signed_in: tokio::sync::Mutex::new(SignIn {
+                current: signed_in.map(Arc::new),
+                resting: None,
+            }),
+            checked_ok: Mutex::new(None),
+            listings: Listings::default(),
+        }
+    }
+
+    /// The sign-in in use, or a new one when there is none or it is about
+    /// to end. A sign-in that failed is not tried again for
+    /// [`SIGN_IN_REST`]: its answer stands until then.
+    async fn signed_in(&self) -> Result<Arc<SignedIn>, SourceError> {
+        let mut slot = self.signed_in.lock().await;
+        let now = Instant::now();
+        if let Some(current) = slot.current.as_ref().filter(|s| now < s.until) {
+            return Ok(Arc::clone(current));
+        }
+        slot.current = None;
+        if let Some((error, _)) = slot.resting.filter(|(_, until)| now < *until) {
+            return Err(error);
+        }
+        match sign_in(&self.endpoints, &self.token).await {
+            Ok(fresh) => {
+                let fresh = Arc::new(fresh);
+                *slot = SignIn {
+                    current: Some(Arc::clone(&fresh)),
+                    resting: None,
+                };
+                Ok(fresh)
+            }
+            Err(error) => {
+                slot.resting = Some((error, Instant::now() + SIGN_IN_REST));
+                Err(error)
+            }
+        }
+    }
+
+    /// Drop `used` if it is still the sign-in in use, so the next call
+    /// signs in again and a newer sign-in is left alone.
+    async fn signed_out(&self, used: &Arc<SignedIn>) {
+        let mut slot = self.signed_in.lock().await;
+        if slot.current.as_ref().is_some_and(|s| Arc::ptr_eq(s, used)) {
+            slot.current = None;
+        }
+    }
+
+    /// One read of the API. A bearer the API no longer knows (it ended
+    /// early, or the server restarted) is replaced once and the read tried
+    /// again.
+    async fn call<T, F, Fut>(&self, ask: F) -> Result<T, SourceError>
+    where
+        F: Fn(Arc<SignedIn>) -> Fut,
+        Fut: Future<Output = Result<T, BwError>>,
+    {
+        let signed = self.signed_in().await?;
+        match ask(Arc::clone(&signed)).await {
+            Err(BwError::SignedOut) => {
+                self.signed_out(&signed).await;
+                let again = self.signed_in().await?;
+                ask(again).await.map_err(read_error)
+            }
+            answer => answer.map_err(read_error),
+        }
+    }
+
+    /// The value of one secret, opened.
+    async fn value(&self, secret_id: &str) -> Result<Secret, SourceError> {
+        let endpoints = &self.endpoints;
+        self.call(|signed| async move {
+            let sealed = api::secret_value(endpoints, &signed.bearer, secret_id).await?;
+            Ok((signed, sealed))
+        })
+        .await
+        .and_then(|(signed, sealed)| {
+            // A value this client cannot open names nothing it can send.
+            signed.key.open_text(&sealed).map_err(|_| {
+                warn!("Bitwarden: a secret's value could not be opened");
+                SourceError::NotFound
+            })
+        })
+    }
+
+    /// Whether the API still answers this connection: its lightest read.
+    async fn check(&self) -> Result<(), SourceError> {
+        let endpoints = &self.endpoints;
+        self.call(|signed| async move {
+            api::projects(endpoints, &signed.bearer, &signed.organization_id)
+                .await
+                .map(drop)
+        })
+        .await
+    }
+
+    /// The entries one level holds, asked of the API.
+    async fn list(&self, parent: Parent<'_>) -> Result<Vec<SourceEntry>, SourceError> {
+        match parent {
+            Parent::Top => {
+                let (signed, projects, secrets) = self.readable().await?;
+                let shared = match secrets {
+                    Ok(secrets) => api::outside(&secrets, &projects).next().is_some(),
+                    // The projects are worth showing without it.
+                    Err(error) if !projects.is_empty() => {
+                        warn!(
+                            ?error,
+                            "Bitwarden: the secrets shared directly were not listed"
+                        );
+                        false
+                    }
+                    Err(error) => return Err(read_error(error)),
+                };
+                let mut entries = by_name(
+                    projects
+                        .iter()
+                        .filter_map(|p| project_entry(&signed.key, &p.id, &p.name)),
+                );
+                entries.extend(shared.then(|| folder(SHARED_ID, SHARED_NAME)));
+                Ok(entries)
+            }
+            Parent::Shared => {
+                let (signed, projects, secrets) = self.readable().await?;
+                let secrets = secrets.map_err(read_error)?;
+                Ok(by_name(
+                    api::outside(&secrets, &projects)
+                        .filter_map(|s| secret_entry(&signed.key, &s.id, &s.key)),
+                ))
+            }
+            Parent::Project(project) => {
+                let endpoints = &self.endpoints;
+                let (signed, secrets) = self
+                    .call(|signed| async move {
+                        let listed =
+                            api::project_secrets(endpoints, &signed.bearer, project).await?;
+                        Ok((signed, listed))
+                    })
+                    .await?;
+                Ok(by_name(
+                    secrets
+                        .iter()
+                        .filter_map(|s| secret_entry(&signed.key, &s.id, &s.key)),
+                ))
+            }
+        }
+    }
+
+    /// Everything the machine account can read: the projects, and beside
+    /// them what asking for every secret answered.
+    async fn readable(&self) -> Result<Readable, SourceError> {
+        let endpoints = &self.endpoints;
+        self.call(|signed| async move {
+            let (projects, secrets) = tokio::join!(
+                api::projects(endpoints, &signed.bearer, &signed.organization_id),
+                api::secrets(endpoints, &signed.bearer, &signed.organization_id),
+            );
+            Ok((signed, projects?, secrets))
+        })
+        .await
+    }
+}
+
+/// The sign-in used, the projects, and the secrets or why they were not
+/// listed.
+type Readable = (
+    Arc<SignedIn>,
+    Vec<SealedProject>,
+    Result<Vec<SealedSecretName>, BwError>,
+);
+
+/// Sign in and open the organization key.
+async fn sign_in(endpoints: &Endpoints, token: &AccessToken) -> Result<SignedIn, SourceError> {
+    let answer = api::sign_in(endpoints, &token.client_id, &token.client_secret)
+        .await
+        .map_err(token_error)?;
+    // A token whose second half does not open what its first half signed
+    // in for is no use, and a kind of sealing this client does not read
+    // fails closed the same way.
+    let key = token
+        .organization_key(&answer.encrypted_payload)
+        .map_err(|_| {
+            warn!("Bitwarden: the sign-in's organization key could not be opened");
+            SourceError::Rejected
+        })?;
+    let margin = BEARER_MARGIN.min(answer.lifetime / 2);
+    Ok(SignedIn {
+        bearer: answer.bearer,
+        organization_id: answer.organization_id,
+        key,
+        until: Instant::now() + (answer.lifetime - margin),
+    })
+}
+
+/// Sign `token` in at the first of `homes` that accepts it. A token does
+/// not say which region it is from, so a refusal moves on to the next. A
+/// limited rate or an outage ends the search: it says nothing about the
+/// token.
+async fn first_home(
+    homes: impl IntoIterator<Item = (Option<Region>, Endpoints)>,
+    token: &AccessToken,
+) -> Result<(Option<Region>, Endpoints, SignedIn), SourceError> {
+    for (region, endpoints) in homes {
+        match sign_in(&endpoints, token).await {
+            Ok(signed) => return Ok((region, endpoints, signed)),
+            Err(SourceError::Rejected) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(SourceError::Rejected)
+}
+
+/// A level as it is shown: by name, whatever the case. Bitwarden cannot
+/// sort what it holds sealed, so its own order means nothing to a person.
+fn by_name(entries: impl Iterator<Item = SourceEntry>) -> Vec<SourceEntry> {
+    let mut entries: Vec<_> = entries.collect();
+    entries.sort_by_cached_key(|entry| (entry.name.to_lowercase(), entry.id.clone()));
+    entries
+}
+
+fn folder(id: impl Into<String>, name: impl Into<String>) -> SourceEntry {
+    SourceEntry {
+        id: id.into(),
+        kind: EntryKind::Folder,
+        name: name.into(),
+        detail: None,
+        source_ref: None,
+    }
+}
+
+/// A project as an entry. One whose id is not a UUID or whose name cannot
+/// be opened is left out.
+fn project_entry(key: &Key, id: &str, sealed_name: &str) -> Option<SourceEntry> {
+    let name = key.open_name(sealed_name).ok()?;
+    is_uuid(id).then(|| folder(id.to_ascii_lowercase(), name))
+}
+
+/// A secret as an entry, with the reference a key stores. One whose
+/// reference would not parse or whose name cannot be opened is left out.
+fn secret_entry(key: &Key, id: &str, sealed_name: &str) -> Option<SourceEntry> {
+    let id = id.to_ascii_lowercase();
+    let source_ref = parse_ref(&format!("bw://{id}")).ok()?;
+    let name = key.open_name(sealed_name).ok()?;
+    Some(SourceEntry {
+        id,
+        kind: EntryKind::Field,
+        name,
+        detail: None,
+        source_ref: Some(source_ref.as_str().to_string()),
+    })
+}
+
+/// Where a listing starts, read from the opaque `parent` id.
+#[derive(Debug, PartialEq, Eq)]
+enum Parent<'a> {
+    Top,
+    Project(&'a str),
+    /// The secrets shared with the machine account one by one.
+    Shared,
+}
+
+impl<'a> Parent<'a> {
+    /// A parent that is not an id this provider gave answers `NotFound`,
+    /// as an unreadable one does.
+    fn of(parent: Option<&'a str>) -> Result<Self, SourceError> {
+        match parent {
+            None => Ok(Self::Top),
+            Some(SHARED_ID) => Ok(Self::Shared),
+            Some(project) if is_uuid(project) => Ok(Self::Project(project)),
+            Some(_) => Err(SourceError::NotFound),
+        }
+    }
+}
+
+/// What a failed sign-in means: a refused token, or a limited rate or an
+/// outage, which say nothing about the token.
+fn token_error(error: BwError) -> SourceError {
+    match error {
+        BwError::Refused => SourceError::Rejected,
+        BwError::RateLimited => SourceError::RateLimited,
+        BwError::SignedOut | BwError::NotFound | BwError::Unavailable => SourceError::Unavailable,
+    }
+}
+
+/// What a failed read means. The sign-in passed, so a refusal names
+/// something that cannot be read.
+fn read_error(error: BwError) -> SourceError {
+    match error {
+        BwError::NotFound => SourceError::NotFound,
+        BwError::RateLimited => SourceError::RateLimited,
+        // A bearer refused right after a fresh sign-in is the server's
+        // trouble, not the token's.
+        BwError::SignedOut | BwError::Refused | BwError::Unavailable => SourceError::Unavailable,
+    }
+}
+
+fn problem_of(error: SourceError) -> Problem {
+    match error {
+        SourceError::Rejected => Problem::Rejected,
+        _ => Problem::Unavailable,
+    }
+}
 
 pub struct BitwardenSourceProvider {
     config: BitwardenConfig,
     pool: PgPool,
     crypto: Arc<CryptoService>,
-    sessions: Arc<DashMap<String, Arc<BitwardenUserSession>>>,
+    sessions: Sessions<BwSession>,
 }
 
 impl BitwardenSourceProvider {
     pub fn new(config: BitwardenConfig, pool: PgPool, crypto: Arc<CryptoService>) -> Self {
-        let sessions = Arc::new(DashMap::new());
-        Self::spawn_eviction_task(Arc::clone(&sessions));
+        let sessions = Sessions::new(PROVIDER, pool.clone(), crate::value_cache::ttl_from_env());
         Self {
             config,
             pool,
@@ -193,822 +504,217 @@ impl BitwardenSourceProvider {
         }
     }
 
-    /// Background task that evicts idle sessions every `EVICTION_INTERVAL`.
-    /// For each idle session: acquires the client Mutex (ensuring no in-flight request),
-    /// closes the RemoteClient, then removes from the DashMap.
-    fn spawn_eviction_task(sessions: Arc<DashMap<String, Arc<BitwardenUserSession>>>) {
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(EVICTION_INTERVAL);
-            loop {
-                interval.tick().await;
-
-                let now = Instant::now();
-                for entry in sessions.iter() {
-                    entry.value().drop_expired(now);
-                }
-
-                // Collect workspace_ids to evict (don't hold DashMap iter across await)
-                let to_evict: Vec<String> = sessions
-                    .iter()
-                    .filter_map(|entry| {
-                        let last_used = entry.value().last_used.lock().ok()?;
-                        if last_used.elapsed() > SESSION_IDLE_TIMEOUT {
-                            Some(entry.key().clone())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-
-                for workspace_id in to_evict {
-                    // Remove from map first — new requests will re-create from DB
-                    if let Some((_, session)) = sessions.remove(&workspace_id) {
-                        // Acquire lock to ensure no in-flight credential request, then drop the handle
-                        let mut guard = session.client.lock().await;
-                        guard.take(); // dropping the handle disconnects
-                        session.credential_cache.clear();
-                        session.is_ready.store(false, Ordering::Relaxed);
-                        info!(workspace_id = %workspace_id, "bitwarden: evicted idle session");
-                    }
-                }
-            }
-        });
-    }
-
-    /// Load the workspace's session, or `None` if it is not paired (no
-    /// VaultConnection row). Does NOT generate a new identity.
-    ///
-    /// A cached session is served only after its row confirms it: gone means
-    /// disconnected (close the client, return `None`), a new generation means
-    /// re-paired (close it and load the new pairing). A database error fails
-    /// the call and keeps the session.
-    async fn load_session(&self, workspace_id: &str) -> Result<Option<Arc<BitwardenUserSession>>> {
-        // Clone out of the map so no shard lock is held across the await.
-        let cached = self
-            .sessions
-            .get(workspace_id)
-            .map(|entry| Arc::clone(entry.value()));
-        if let Some(session) = cached {
-            match check_session(&self.pool, workspace_id, PROVIDER, session.generation()).await? {
-                SessionCheck::Current => return Ok(Some(session)),
-                SessionCheck::Gone => {
-                    self.evict(workspace_id, session);
-                    info!(workspace_id = %workspace_id, "bitwarden: connection removed; session closed");
-                    return Ok(None);
-                }
-                SessionCheck::Superseded => {
-                    self.evict(workspace_id, session);
-                    info!(workspace_id = %workspace_id, "bitwarden: connection re-paired; reloading session");
-                }
-            }
-        }
-
-        // Load from DB — if no row, workspace has never paired
-        let row = match db::find_external_source(&self.pool, workspace_id, PROVIDER).await? {
-            Some(r) => r,
-            None => return Ok(None),
-        };
-
-        let owner = ExternalSourceOwner {
-            org_id: row.organization_id.clone(),
-            row_id: row.id.clone(),
-        };
-        let cd: Option<BitwardenConnectionData> = match row.connection_data.as_ref() {
-            Some(v) => match decrypt_connection_data(&self.crypto, v, &owner).await {
-                Ok(cd) => Some(cd),
-                Err(e) => {
-                    warn!(error = ?e, workspace_id, "failed to decrypt vault connection data");
-                    None
-                }
-            },
-            None => None,
-        };
-
-        let key_data = cd.as_ref().and_then(|c| c.key_data.as_ref());
-        let identity = match key_data {
-            Some(kd) => BitwardenIdentityProvider::from_cose(kd)?,
-            None => return Ok(None), // row exists but no key_data — incomplete pairing
-        };
-
-        let session = Arc::new(BitwardenUserSession {
-            client: Mutex::new(None),
-            identity,
-            generation: Arc::new(std::sync::Mutex::new(Some(row.generation))),
-            connection_data: cd,
-            owner,
-            credential_cache: DashMap::new(),
-            last_used: std::sync::Mutex::new(Instant::now()),
-            last_error: Arc::new(std::sync::Mutex::new(None)),
-            error_until: std::sync::Mutex::new(None),
-            is_ready: Arc::new(AtomicBool::new(false)),
-        });
-
+    /// The vault's session, or `None` when it has no Bitwarden connection.
+    async fn session(&self, vault_id: &str) -> Result<Option<Arc<Live<BwSession>>>, SourceError> {
         self.sessions
-            .insert(workspace_id.to_string(), Arc::clone(&session));
-        Ok(Some(session))
+            .get_or_load(vault_id, || self.load(vault_id))
+            .await
     }
 
-    /// Drop `session` from the map — only if it is still the one there, so a
-    /// concurrent reload's fresh session is never removed in its place — and
-    /// close its client. Exactly one caller wins the removal, so exactly one
-    /// close is scheduled per session.
-    ///
-    /// The close runs in the background: it waits for the client lock, which
-    /// an in-flight credential request may hold for its full timeout, and the
-    /// caller must not stall on that. The session is unreachable from the map
-    /// the moment `remove_if` returns, so nothing new can use it meanwhile.
-    /// The close is skipped if `pair` reinstated this very session in the
-    /// meantime (a lookup that raced a pairing's own row write), so a late
-    /// close never tears down the client that pairing just connected.
-    fn evict(&self, workspace_id: &str, session: Arc<BitwardenUserSession>) {
-        let removed = self
-            .sessions
-            .remove_if(workspace_id, |_, current| Arc::ptr_eq(current, &session));
-        if removed.is_none() {
-            return;
-        }
-        let sessions = Arc::clone(&self.sessions);
-        let workspace_id = workspace_id.to_string();
-        tokio::spawn(async move {
-            let mut guard = session.client.lock().await;
-            let reinstated = sessions
-                .get(&workspace_id)
-                .is_some_and(|current| Arc::ptr_eq(current.value(), &session));
-            if reinstated {
-                return;
-            }
-            guard.take(); // dropping the handle disconnects
-            session.credential_cache.clear();
-            session.is_ready.store(false, Ordering::Relaxed);
-        });
+    async fn connected(&self, vault_id: &str) -> Result<Arc<Live<BwSession>>, SourceError> {
+        self.session(vault_id)
+            .await?
+            .ok_or(SourceError::NotConnected)
     }
 
-    /// Create a new session with a fresh identity for pairing. Its generation
-    /// is unknown until the pairing writes the row, so it is NOT installed in
-    /// the map here: `pair` installs it once the row exists, or a concurrent
-    /// lookup would find a session with no row behind it and drop it.
-    fn new_pairing_session(owner: ExternalSourceOwner) -> Arc<BitwardenUserSession> {
-        Arc::new(BitwardenUserSession {
-            client: Mutex::new(None),
-            identity: BitwardenIdentityProvider::generate(),
-            generation: Arc::new(std::sync::Mutex::new(None)),
-            connection_data: None,
-            owner,
-            credential_cache: DashMap::new(),
-            last_used: std::sync::Mutex::new(Instant::now()),
-            last_error: Arc::new(std::sync::Mutex::new(None)),
-            error_until: std::sync::Mutex::new(None),
-            is_ready: Arc::new(AtomicBool::new(false)),
-        })
-    }
-
-    /// Create a connected `RemoteClient` for a workspace session.
-    /// Always passes the identity's key_data to the connection store so write-throughs
-    /// never null it out — even for fresh pairings where connection_data is None.
-    async fn create_and_connect_client(
+    /// Read the row and open its token. Answers the row's generation too. A
+    /// row that holds no access token (one from before access tokens, or one
+    /// this gateway has no server for) reads as refused: it works again once
+    /// connected again.
+    async fn load(
         &self,
-        workspace_id: &str,
-        session: &BitwardenUserSession,
-    ) -> Result<RemoteClient> {
-        let proxy_client = DefaultProxyClient::from_url(self.config.proxy_url.clone());
-
-        let key_data = Some(session.identity.to_cose());
-        let identity_provider = session.identity.clone_provider();
-        let connection_store = BitwardenConnectionStore::new(
-            self.pool.clone(),
-            workspace_id.to_string(),
-            key_data,
-            Arc::clone(&self.crypto),
-            session.connection_data.as_ref(),
-            session.owner.clone(),
-            Arc::clone(&session.generation),
-        );
-
-        let RemoteClientHandle {
-            client,
-            notifications,
-            requests: _,
-        } = RemoteClient::connect(
-            Box::new(identity_provider),
-            Box::new(connection_store),
-            Box::new(proxy_client),
-        )
-        .await
-        .map_err(|e| anyhow!("failed to connect remote client: {e}"))?;
-
-        Self::spawn_notification_listener(
-            workspace_id.to_string(),
-            notifications,
-            Arc::clone(&session.last_error),
-            Arc::clone(&session.is_ready),
-        );
-
-        Ok(client)
+        vault_id: &str,
+    ) -> Result<Option<(BwSession, ExternalSourceGeneration)>, SourceError> {
+        let row = db::find_external_source(&self.pool, vault_id, PROVIDER)
+            .await
+            .map_err(|e| {
+                warn!(vault_id, error = %e, "Bitwarden: could not read the connection");
+                SourceError::Unavailable
+            })?;
+        let Some(row) = row else { return Ok(None) };
+        let connection: BitwardenConnection = row
+            .connection_data
+            .and_then(|data| serde_json::from_value(data).ok())
+            .ok_or_else(|| {
+                warn!(
+                    vault_id,
+                    "Bitwarden: the connection holds no access token; connect it again"
+                );
+                SourceError::Rejected
+            })?;
+        let endpoints = self.config.endpoints(connection.region).ok_or_else(|| {
+            warn!(
+                vault_id,
+                "Bitwarden: the connection was made for a server that is not set"
+            );
+            SourceError::Rejected
+        })?;
+        let owner = owners::EXTERNAL_SOURCE_BITWARDEN_TOKEN.owner(&row.organization_id, &row.id);
+        let token = self
+            .crypto
+            .decrypt(&connection.encrypted_access_token, &owner)
+            .await
+            .map_err(|e| {
+                warn!(vault_id, error = %e, "Bitwarden: the token could not be opened");
+                SourceError::Unavailable
+            })?;
+        let token = AccessToken::read(&token).map_err(|_| {
+            warn!(
+                vault_id,
+                "Bitwarden: the stored token is not an access token"
+            );
+            SourceError::Rejected
+        })?;
+        Ok(Some((
+            BwSession::new(token, endpoints, None),
+            row.generation,
+        )))
     }
 
-    /// Consumes notifications from the `RemoteClient` for logging and readiness tracking.
-    fn spawn_notification_listener(
-        workspace_id: String,
-        mut notifications: mpsc::Receiver<RemoteClientNotification>,
-        last_error: Arc<std::sync::Mutex<Option<String>>>,
-        is_ready: Arc<AtomicBool>,
-    ) {
-        tokio::spawn(async move {
-            while let Some(notif) = notifications.recv().await {
-                match &notif {
-                    RemoteClientNotification::Connecting => {
-                        info!(workspace_id = %workspace_id, "bitwarden: connecting");
-                    }
-                    RemoteClientNotification::Connected { fingerprint } => {
-                        info!(
-                            workspace_id = %workspace_id,
-                            fingerprint = %hex::encode(fingerprint.0),
-                            "bitwarden: connected"
-                        );
-                        // Clear error on successful connect
-                        if let Ok(mut err) = last_error.lock() {
-                            *err = None;
-                        }
-                    }
-                    RemoteClientNotification::Ready {
-                        can_request_credentials,
-                    } => {
-                        is_ready.store(*can_request_credentials, Ordering::Relaxed);
-                        info!(
-                            workspace_id = %workspace_id,
-                            can_request = can_request_credentials,
-                            "bitwarden: ready"
-                        );
-                    }
-                    // The item's username and domain stay out of the log.
-                    RemoteClientNotification::CredentialReceived { .. } => {
-                        info!(workspace_id = %workspace_id, "bitwarden: credential received");
-                    }
-                    RemoteClientNotification::Error { message, context } => {
-                        let detail = match context {
-                            Some(ctx) => format!("{message} ({ctx})"),
-                            None => message.clone(),
-                        };
-                        warn!(workspace_id = %workspace_id, error = %detail, "bitwarden: error");
-                        if let Ok(mut err) = last_error.lock() {
-                            *err = Some(detail);
-                        }
-                    }
-                    RemoteClientNotification::Disconnected { reason } => {
-                        is_ready.store(false, Ordering::Relaxed);
-                        let detail = reason.as_deref().unwrap_or("unknown reason").to_string();
-                        warn!(workspace_id = %workspace_id, reason = %detail, "bitwarden: disconnected");
-                        if let Ok(mut err) = last_error.lock() {
-                            *err = Some(format!("Disconnected: {detail}"));
-                        }
-                    }
-                    _ => {
-                        info!(workspace_id = %workspace_id, notif = ?notif, "bitwarden: notification");
-                    }
-                }
+    /// Whether the session's connection passes a check now, trusted for
+    /// [`STATUS_OK_TTL`] after one does. The check is one call with the
+    /// bearer in use, and no sign-in unless it ended.
+    async fn live_problem(&self, live: &Live<BwSession>) -> Option<Problem> {
+        let now = Instant::now();
+        if let Some(error) = live.values.resting(now) {
+            return Some(problem_of(error));
+        }
+        let fresh = live
+            .state
+            .checked_ok
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some_and(|at| now.duration_since(at) < STATUS_OK_TTL);
+        if fresh {
+            return None;
+        }
+        match live.state.check().await {
+            Ok(()) => {
+                live.values.recovered();
+                *live
+                    .state
+                    .checked_ok
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+                None
             }
-            // Channel closed — client handle was dropped
-            is_ready.store(false, Ordering::Relaxed);
-        });
+            Err(error) => {
+                live.values.rest(error, Instant::now());
+                Some(problem_of(error))
+            }
+        }
     }
 }
 
 #[async_trait]
-impl ExternalSourceProvider for BitwardenSourceProvider {
-    fn provider_name(&self) -> &'static str {
+impl SourceProvider for BitwardenSourceProvider {
+    fn id(&self) -> &'static str {
         PROVIDER
     }
 
-    async fn pair(&self, workspace_id: &str, params: &serde_json::Value) -> Result<PairResult> {
-        let psk_hex = params
-            .get("psk_hex")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow!("missing psk_hex in pair params"))?;
-        let fingerprint_hex = params
-            .get("fingerprint_hex")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow!("missing fingerprint_hex in pair params"))?;
+    fn parse_ref(&self, raw: &str) -> Result<SourceRef, InvalidRef> {
+        parse_ref(raw)
+    }
 
-        let psk = Psk::from_hex(psk_hex).map_err(|e| anyhow!("invalid PSK: {e}"))?;
+    async fn connect(
+        &self,
+        vault_id: &str,
+        params: &serde_json::Value,
+    ) -> Result<Connected, SourceError> {
+        let params = ConnectParams::deserialize(params).map_err(|_| SourceError::InvalidParams)?;
+        let text = params.access_token;
+        // Text that is not a token is refused here, and never sent anywhere.
+        let token = AccessToken::read(&text).map_err(|_| SourceError::Rejected)?;
+        let (region, endpoints, signed) = first_home(self.config.homes(), &token).await?;
 
-        let remote_fingerprint = parse_fingerprint(fingerprint_hex)
-            .ok_or_else(|| anyhow!("invalid fingerprint: must be 32 hex-encoded bytes"))?;
-
-        let session = match self.load_session(workspace_id).await? {
-            Some(s) => s,
-            None => {
-                let (org_id, row_id) =
-                    db::find_external_source_owner(&self.pool, workspace_id, PROVIDER)
-                        .await?
-                        .ok_or_else(|| anyhow!("vault not found"))?;
-                Self::new_pairing_session(ExternalSourceOwner { org_id, row_id })
-            }
+        let unavailable = |e: anyhow::Error| {
+            warn!(vault_id, error = %e, "Bitwarden: could not store the connection");
+            SourceError::Unavailable
         };
-
-        // Create the DB row BEFORE pairing so that ConnectionStore::save()'s
-        // write-through has a row to update. key_data + fingerprint go in now;
-        // transport_state will be added by save() during pair_with_psk.
-        let initial_cd = BitwardenConnectionData {
-            fingerprint: Some(fingerprint_hex.to_string()),
-            key_data: Some(session.identity.to_cose()),
-            transport_state: None,
-        };
-        let encrypted_cd =
-            encrypt_connection_data(&self.crypto, &initial_cd, &session.owner).await?;
+        let (org_id, row_id) = db::find_external_source_owner(&self.pool, vault_id, PROVIDER)
+            .await
+            .map_err(unavailable)?
+            .ok_or(SourceError::NotFound)?;
+        let encrypted = self
+            .crypto
+            .encrypt(
+                text.expose(),
+                &owners::EXTERNAL_SOURCE_BITWARDEN_TOKEN.owner(&org_id, &row_id),
+            )
+            .await
+            .map_err(unavailable)?;
+        let data = serde_json::to_value(BitwardenConnection {
+            encrypted_access_token: encrypted,
+            region,
+        })
+        .map_err(|e| unavailable(e.into()))?;
         let generation = db::upsert_external_source(
             &self.pool,
-            &session.owner.row_id,
-            workspace_id,
+            &row_id,
+            vault_id,
             PROVIDER,
             "paired",
-            Some(&encrypted_cd),
+            Some(&data),
         )
-        .await?;
-        // This instance's own write: the session moves to the row's new
-        // generation rather than reading it as a re-pair from elsewhere. The
-        // pairing's write-through below advances it again the same way.
-        session.set_generation(generation);
-        // (Re)install it now that it matches the row. A concurrent lookup that
-        // raced the upsert may have dropped it as superseded; this puts the
-        // pairing session back as the workspace's one session.
-        self.sessions
-            .insert(workspace_id.to_string(), Arc::clone(&session));
+        .await
+        .map_err(unavailable)?;
 
-        let client = self
-            .create_and_connect_client(workspace_id, &session)
-            .await?;
-
-        client
-            .pair_with_psk(psk, remote_fingerprint)
-            .await
-            .map_err(|e| anyhow!("PSK pairing failed: {e}"))?;
-
-        info!(
-            workspace_id = %workspace_id,
-            fingerprint = %fingerprint_hex,
-            "bitwarden: paired via PSK"
+        // This instance keeps the sign-in it just made, so the first read
+        // does not sign in again. Every other instance drops its copy on
+        // its next use, when the row's new generation no longer matches.
+        self.sessions.install(
+            vault_id,
+            BwSession::new(token, endpoints, Some(signed)),
+            generation,
         );
-
-        *session.client.lock().await = Some(client);
-
-        // Clear any previous error + cooldown on successful pair
-        if let Ok(mut err) = session.last_error.lock() {
-            *err = None;
-        }
-        if let Ok(mut eu) = session.error_until.lock() {
-            *eu = None;
-        }
-
-        Ok(PairResult { display_name: None })
+        Ok(Connected { name: None })
     }
 
-    async fn request_credential(
-        &self,
-        workspace_id: &str,
-        hostname: &str,
-    ) -> Option<ExternalSourceCredential> {
-        // Load existing session — returns None if workspace never paired
-        let session = match self.load_session(workspace_id).await {
-            Ok(Some(s)) => s,
-            _ => return None,
-        };
-
-        // Touch last_used for eviction tracking
-        if let Ok(mut last_used) = session.last_used.lock() {
-            *last_used = Instant::now();
-        }
-
-        // Skip if in error cooldown — avoids repeated 15s timeouts when vault is down
-        if let Ok(guard) = session.error_until.lock() {
-            if guard.is_some_and(|until| Instant::now() < until) {
-                return None;
-            }
-        }
-
-        // Check credential cache first — avoids expensive lazy restore if cached
-        if let Some(cached) = session.credential_cache.get(hostname) {
-            if cached.expires_at > Instant::now() {
-                return cached.data.as_ref().map(|c| ExternalSourceCredential {
-                    username: c.username.clone(),
-                    password: c.password.clone(),
-                });
-            }
-        }
-        session.credential_cache.remove(hostname);
-
-        // If client is not connected, try to restore the cached session
-        {
-            let mut client_guard = session.client.lock().await;
-            if client_guard.is_none() {
-                // Extract fingerprint from cached connectionData (no DB read)
-                let fingerprint = session
-                    .connection_data
-                    .as_ref()
-                    .and_then(|cd| cd.fingerprint.as_deref())
-                    .and_then(parse_fingerprint);
-
-                let fp = fingerprint?;
-
-                match self.create_and_connect_client(workspace_id, &session).await {
-                    Ok(client) => match client.load_cached_connection(fp).await {
-                        Ok(()) => {
-                            info!(workspace_id = %workspace_id, "bitwarden: lazy session restored");
-                            *client_guard = Some(client);
-                        }
-                        Err(e) => {
-                            let msg = format!("Session restore failed: {e}");
-                            warn!(workspace_id = %workspace_id, error = %msg, "bitwarden: lazy restore failed");
-                            if let Ok(mut err) = session.last_error.lock() {
-                                *err = Some(msg);
-                            }
-                            if let Ok(mut eu) = session.error_until.lock() {
-                                *eu = Some(Instant::now() + ERROR_COOLDOWN);
-                            }
-                            drop(client); // dropping the handle disconnects
-                            return None;
-                        }
-                    },
-                    Err(e) => {
-                        let msg = format!("Connection failed: {e}");
-                        warn!(workspace_id = %workspace_id, error = %msg, "bitwarden: failed to create client for lazy restore");
-                        if let Ok(mut err) = session.last_error.lock() {
-                            *err = Some(msg);
-                        }
-                        if let Ok(mut eu) = session.error_until.lock() {
-                            *eu = Some(Instant::now() + ERROR_COOLDOWN);
-                        }
-                        return None;
-                    }
-                }
-            }
-        }
-
-        if !session.is_ready.load(Ordering::Relaxed) {
-            return None;
-        }
-
-        let client_guard = session.client.lock().await;
-        let client = client_guard.as_ref()?;
-
-        let query = CredentialQuery::Domain(hostname.to_string());
-        let result = tokio::time::timeout(REQUEST_TIMEOUT, client.request_credential(&query)).await;
-
-        let cred = match result {
-            Ok(Ok(cred)) => {
-                // Clear error + cooldown on successful credential fetch
-                if let Ok(mut err) = session.last_error.lock() {
-                    *err = None;
-                }
-                if let Ok(mut eu) = session.error_until.lock() {
-                    *eu = None;
-                }
-                Some(cred)
-            }
-            Ok(Err(e)) => {
-                let msg = e.to_string();
-                warn!(workspace_id = %workspace_id, hostname = %hostname, error = %msg, "bitwarden: credential request failed");
-                if let Ok(mut err) = session.last_error.lock() {
-                    if err.is_none() {
-                        *err = Some(msg);
-                    }
-                }
-                if let Ok(mut eu) = session.error_until.lock() {
-                    *eu = Some(Instant::now() + ERROR_COOLDOWN);
-                }
-                None
-            }
-            Err(_) => {
-                warn!(workspace_id = %workspace_id, hostname = %hostname, "bitwarden: credential request timed out");
-                if let Ok(mut err) = session.last_error.lock() {
-                    if err.is_none() {
-                        *err = Some(
-                            "Credential request timed out. The vault may be disconnected."
-                                .to_string(),
-                        );
-                    }
-                }
-                if let Ok(mut eu) = session.error_until.lock() {
-                    *eu = Some(Instant::now() + ERROR_COOLDOWN);
-                }
-                None
-            }
-        };
-
-        let (data, ttl) = match &cred {
-            Some(c) => (Some(c.clone()), CREDENTIAL_CACHE_TTL),
-            None => (None, NEGATIVE_CACHE_TTL),
-        };
-
-        session.credential_cache.insert(
-            hostname.to_string(),
-            CachedCredential {
-                data,
-                expires_at: Instant::now() + ttl,
+    async fn status(&self, vault_id: &str) -> SourceStatus {
+        match self.session(vault_id).await {
+            Ok(Some(live)) => match self.live_problem(&live).await {
+                None => SourceStatus::CONNECTED,
+                Some(problem) => SourceStatus::with_problem(problem),
             },
-        );
-
-        cred.map(|c| ExternalSourceCredential {
-            username: c.username,
-            password: c.password,
-        })
-    }
-
-    async fn status(&self, workspace_id: &str) -> ProviderStatus {
-        let session = match self.load_session(workspace_id).await {
-            Ok(Some(s)) => s,
-            _ => {
-                return ProviderStatus {
-                    connected: false,
-                    name: None,
-                    status_data: None,
-                }
-            }
-        };
-
-        let connected = session.is_ready.load(Ordering::Relaxed);
-        let fingerprint = hex::encode(session.identity.fingerprint().0);
-        let last_error = session.last_error.lock().ok().and_then(|e| e.clone());
-
-        ProviderStatus {
-            connected,
-            name: None,
-            status_data: Some(serde_json::json!({
-                "fingerprint": fingerprint,
-                "last_error": last_error,
-            })),
+            Ok(None) => SourceStatus::with_problem(Problem::NotConnected),
+            Err(error) => SourceStatus::with_problem(problem_of(error)),
         }
     }
 
-    async fn disconnect(&self, workspace_id: &str) -> Result<()> {
-        if let Some((_, session)) = self.sessions.remove(workspace_id) {
-            let mut guard = session.client.lock().await;
-            guard.take(); // dropping the handle disconnects
-            session.credential_cache.clear();
-            session.is_ready.store(false, Ordering::Relaxed);
-        }
-
-        info!(workspace_id = %workspace_id, "bitwarden: disconnected");
-        Ok(())
+    async fn disconnect(&self, vault_id: &str) {
+        self.sessions.remove(vault_id);
     }
 
-    // No restore_sessions — sessions are loaded lazily on first request_credential call.
+    async fn resolve(&self, vault_id: &str, source_ref: &SourceRef) -> Result<Secret, SourceError> {
+        let live = self.connected(vault_id).await?;
+        let fetch = || live.state.value(secret_id(source_ref));
+        self.sessions
+            .read(vault_id, &live, source_ref, || self.load(vault_id), fetch)
+            .await
+    }
+
+    fn forget_value(&self, vault_id: &str, source_ref: &SourceRef) {
+        if let Some(live) = self.sessions.peek(vault_id) {
+            live.values.forget(source_ref);
+        }
+    }
+
+    async fn entries(
+        &self,
+        vault_id: &str,
+        parent: Option<&str>,
+    ) -> Result<Arc<[SourceEntry]>, SourceError> {
+        let level = Parent::of(parent)?;
+        let live = self.connected(vault_id).await?;
+        live.state
+            .listings
+            .get_or_list(parent.unwrap_or_default(), &live.values, || {
+                live.state.list(level)
+            })
+            .await
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    // ── parse_fingerprint ──────────────────────────────────────────────
-
-    #[test]
-    fn parse_fingerprint_valid() {
-        let hex = hex::encode([42u8; 32]);
-        let fp = parse_fingerprint(&hex).expect("should parse valid 32-byte hex");
-        assert_eq!(fp.0, [42u8; 32]);
-    }
-
-    #[test]
-    fn parse_fingerprint_wrong_length() {
-        let hex = hex::encode([1u8; 16]); // 16 bytes, not 32
-        assert!(parse_fingerprint(&hex).is_none());
-    }
-
-    #[test]
-    fn parse_fingerprint_invalid_hex() {
-        assert!(parse_fingerprint("zzzz_not_hex").is_none());
-    }
-
-    #[test]
-    fn parse_fingerprint_empty() {
-        assert!(parse_fingerprint("").is_none());
-    }
-
-    // ── Credential cache ──────────────────────────────────────────────
-
-    #[test]
-    fn the_sweep_drops_only_expired_lookups() {
-        let session = BitwardenSourceProvider::new_pairing_session(ExternalSourceOwner {
-            org_id: "o".into(),
-            row_id: "r".into(),
-        });
-        let now = Instant::now();
-        for (host, expires_at) in [
-            ("old.example", now),
-            ("new.example", now + CREDENTIAL_CACHE_TTL),
-        ] {
-            session.credential_cache.insert(
-                host.into(),
-                CachedCredential {
-                    data: None,
-                    expires_at,
-                },
-            );
-        }
-        session.drop_expired(now);
-        assert!(!session.credential_cache.contains_key("old.example"));
-        assert!(session.credential_cache.contains_key("new.example"));
-    }
-
-    // ── BitwardenConnectionData serde ──────────────────────────────────
-
-    #[test]
-    fn connection_data_round_trip() {
-        let cd = BitwardenConnectionData {
-            fingerprint: Some("abc123".to_string()),
-            key_data: Some(vec![1, 2, 3, 4]),
-            transport_state: Some(vec![5, 6, 7]),
-        };
-
-        let json = serde_json::to_value(&cd).expect("serialize");
-        let deserialized: BitwardenConnectionData =
-            serde_json::from_value(json).expect("deserialize");
-
-        assert_eq!(deserialized.fingerprint, cd.fingerprint);
-        assert_eq!(deserialized.key_data, cd.key_data);
-        assert_eq!(deserialized.transport_state, cd.transport_state);
-    }
-
-    #[test]
-    fn connection_data_null_fields() {
-        let cd = BitwardenConnectionData::default();
-        let json = serde_json::to_value(&cd).expect("serialize");
-        let deserialized: BitwardenConnectionData =
-            serde_json::from_value(json).expect("deserialize");
-
-        assert!(deserialized.fingerprint.is_none());
-        assert!(deserialized.key_data.is_none());
-        assert!(deserialized.transport_state.is_none());
-    }
-
-    // ── Cross-instance revocation, over a real Postgres ─────────────────
-    //
-    // Two providers over one database stand in for two gateway instances.
-    // Pairing dials the Bitwarden relay, so these write the row the way a
-    // pairing does and drive the session machinery directly.
-
-    use crate::bitwarden_db::{BitwardenConnectionStore, BitwardenIdentityProvider};
-    use crate::test_support::{seed_workspace, test_crypto, test_pool};
-    use crate::ExternalSourceService;
-    use ap_client::{ConnectionInfo, ConnectionStore};
-
-    fn provider(pool: &PgPool, crypto: &Arc<CryptoService>) -> BitwardenSourceProvider {
-        BitwardenSourceProvider::new(
-            BitwardenConfig {
-                // Never dialed: these tests never connect a client.
-                proxy_url: "ws://127.0.0.1:9".into(),
-            },
-            pool.clone(),
-            Arc::clone(crypto),
-        )
-    }
-
-    /// Write a paired row with a fresh identity, the way `pair` does; returns
-    /// the identity's fingerprint.
-    async fn write_pairing(pool: &PgPool, crypto: &CryptoService, workspace_id: &str) -> String {
-        let identity = BitwardenIdentityProvider::generate();
-        let cd = BitwardenConnectionData {
-            fingerprint: Some(hex::encode([7u8; 32])),
-            key_data: Some(identity.to_cose()),
-            transport_state: None,
-        };
-        let (org_id, row_id) = db::find_external_source_owner(pool, workspace_id, PROVIDER)
-            .await
-            .expect("owner")
-            .expect("workspace");
-        let owner = ExternalSourceOwner { org_id, row_id };
-        let encrypted = encrypt_connection_data(crypto, &cd, &owner)
-            .await
-            .expect("encrypt");
-        db::upsert_external_source(
-            pool,
-            &owner.row_id,
-            workspace_id,
-            PROVIDER,
-            "paired",
-            Some(&encrypted),
-        )
-        .await
-        .expect("upsert");
-        hex::encode(identity.fingerprint().0)
-    }
-
-    async fn identity_served(p: &BitwardenSourceProvider, workspace_id: &str) -> Option<String> {
-        p.load_session(workspace_id)
-            .await
-            .expect("load session")
-            .map(|s| hex::encode(s.identity.fingerprint().0))
-    }
-
-    #[tokio::test]
-    async fn a_re_pair_on_another_instance_replaces_the_cached_identity() {
-        let Some(pool) = test_pool().await else {
-            return;
-        };
-        let ws = seed_workspace(&pool, "vbw1").await;
-        let crypto = test_crypto();
-        let b = provider(&pool, &crypto);
-
-        let first = write_pairing(&pool, &crypto, &ws).await;
-        assert_eq!(identity_served(&b, &ws).await, Some(first));
-
-        let second = write_pairing(&pool, &crypto, &ws).await;
-        assert_eq!(identity_served(&b, &ws).await, Some(second));
-    }
-
-    #[tokio::test]
-    async fn a_disconnect_on_another_instance_drops_the_cached_session() {
-        let Some(pool) = test_pool().await else {
-            return;
-        };
-        let ws = seed_workspace(&pool, "vbw2").await;
-        let crypto = test_crypto();
-        let a = Arc::new(provider(&pool, &crypto));
-        let b = provider(&pool, &crypto);
-        let service_a = ExternalSourceService::new(
-            vec![Arc::clone(&a) as Arc<dyn ExternalSourceProvider>],
-            pool.clone(),
-        );
-
-        write_pairing(&pool, &crypto, &ws).await;
-        assert!(identity_served(&b, &ws).await.is_some());
-
-        service_a
-            .disconnect(&ws, PROVIDER)
-            .await
-            .expect("disconnect");
-
-        assert_eq!(identity_served(&b, &ws).await, None);
-        assert!(!b.sessions.contains_key(&ws));
-        assert!(b.request_credential(&ws, "example.com").await.is_none());
-    }
-
-    #[tokio::test]
-    async fn the_sessions_own_write_through_does_not_invalidate_it() {
-        let Some(pool) = test_pool().await else {
-            return;
-        };
-        let ws = seed_workspace(&pool, "vbw3").await;
-        let crypto = test_crypto();
-        let b = provider(&pool, &crypto);
-
-        write_pairing(&pool, &crypto, &ws).await;
-        let session = b.load_session(&ws).await.expect("load").expect("session");
-
-        // The relay client persists transport state through the session's
-        // store mid-pairing and on reconnect. That write moves the row's
-        // generation; the session must move with it.
-        let mut store = BitwardenConnectionStore::new(
-            pool.clone(),
-            ws.clone(),
-            Some(session.identity.to_cose()),
-            Arc::clone(&crypto),
-            session.connection_data.as_ref(),
-            session.owner.clone(),
-            Arc::clone(&session.generation),
-        );
-        store
-            .save(ConnectionInfo {
-                fingerprint: IdentityFingerprint([7u8; 32]),
-                name: None,
-                cached_at: 0,
-                last_connected_at: 0,
-                transport_state: None,
-            })
-            .await
-            .expect("save");
-
-        let again = b.load_session(&ws).await.expect("load").expect("session");
-        assert!(
-            Arc::ptr_eq(&session, &again),
-            "a session must not read its own write-through as a re-pair"
-        );
-
-        // A write from ANOTHER instance still supersedes it.
-        write_pairing(&pool, &crypto, &ws).await;
-        let after = b.load_session(&ws).await.expect("load").expect("session");
-        assert!(!Arc::ptr_eq(&session, &after));
-    }
-
-    #[tokio::test]
-    async fn a_database_error_fails_closed_and_keeps_the_session() {
-        let Some(pool) = test_pool().await else {
-            return;
-        };
-        let ws = seed_workspace(&pool, "vbw4").await;
-        let crypto = test_crypto();
-        write_pairing(&pool, &crypto, &ws).await;
-
-        let url = std::env::var("GATEWAY_TEST_DATABASE_URL").expect("url");
-        let b_pool = db::create_pool(&url).await.expect("pool");
-        let b = provider(&b_pool, &crypto);
-        assert!(identity_served(&b, &ws).await.is_some());
-
-        b_pool.close().await;
-        assert!(b.load_session(&ws).await.is_err());
-        assert!(b.request_credential(&ws, "example.com").await.is_none());
-        assert!(
-            b.sessions.contains_key(&ws),
-            "a database blip must not tear the session down"
-        );
-    }
-}
+#[path = "bitwarden_tests.rs"]
+mod tests;

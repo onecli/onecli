@@ -239,16 +239,16 @@ describe("a credential the provider refuses for good", () => {
 
           expect(res.status).toBe(401);
           expect(res.headers["x-should-retry"]).toBe("false");
-          const body = res.json() as {
+          const body = res.gatewayAnswer() as {
             error: string;
             service_id: string;
-            connect_url: string;
+            url: string;
           };
           expect(body.error).toBe("service_needs_reconnect");
           expect(body.service_id).toBe(connectionId);
           // The link the chat's Reconnect card opens: the vault's page,
           // naming exactly this account.
-          const link = new URL(body.connect_url);
+          const link = new URL(body.url);
           expect(link.pathname).toBe(`/v/${cx.ids.vault}`);
           expect(link.searchParams.get("reconnect")).toBe(connectionId);
           // Neither the dead token nor the secret reaches the agent.
@@ -308,7 +308,7 @@ describe("a credential the provider refuses for good", () => {
 
       expect(res.status).toBe(401);
       expect(res.headers["x-should-retry"]).toBe("false");
-      expect(res.json()).toMatchObject({
+      expect(res.gatewayAnswer()).toMatchObject({
         error: "service_needs_reconnect",
         service_id: connectionId,
       });

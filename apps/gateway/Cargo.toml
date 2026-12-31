@@ -41,16 +41,14 @@ members = [
 # the members that use them, so the graph is readable per crate. The private
 # gateway workspace repeats the pins it shares with this list.
 anyhow = "1"
-ap-client = "0.9.0"
-ap-noise = "0.9.0"
-ap-proxy-client = "0.9.0"
-ap-proxy-protocol = "0.9.0"
 async-trait = "0.1"
 aws-config = { version = "1", features = ["behavior-version-latest"] }
 aws-credential-types = "1"
-# Tests only: makes keys of the kinds rustls' aws-lc-rs provider loads, to
-# check which of them the gateway serves (ca::public). Same crate and
-# backend rustls already builds on.
+# The crate and backend rustls already builds on. It opens what Bitwarden
+# Secrets Manager seals (external-source: HKDF, HMAC, AES-256-CBC), compares
+# credentials in constant time (secret), and in tests it makes keys of the
+# kinds rustls' provider loads, to check which of them the gateway serves
+# (ca::public).
 aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys"] }
 # Without the `rustls` default feature, which builds the SDK's legacy
 # hyper 0.14 client and its old h2 and rustls copies. Requests already go
@@ -111,6 +109,9 @@ tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["cors"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+# The URL standard's origin serialization (context::origins), the one browsers
+# and the API's `new URL` follow. Already in the tree through reqwest.
+url = "2.5"
 uuid = { version = "1", features = ["v4"] }
 webpki-roots = "0.26"
 # Wipes a decrypted value's buffer on drop (crates/secret). Already in the

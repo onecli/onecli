@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe, expect } from "vitest";
 
 import { PEPPER } from "../src/session.js";
 import { e2eConfig } from "../src/env.js";
+import { GATEWAY_APP_URL } from "../src/gateway.js";
 import { freePort } from "../src/ports.js";
 import { plainProxyGet, rawExchange } from "../src/proxy-protocol.js";
 import { makePublicPair, tlsEnv, type PublicPair } from "../src/public-cert.js";
@@ -89,6 +90,82 @@ describe("the address form", () => {
     },
   );
 
+  // The address form takes the agent's `authorization` off first, since it
+  // carried the session's token. An Anthropic OAuth token still goes on as a
+  // bearer with its beta flag, and the agent's `x-api-key` placeholder goes:
+  // an address-form client cannot know the vault holds a token.
+  scenario(
+    "injects an Anthropic OAuth token, though the agent's authorization was taken off",
+    async (cx) => {
+      const upstream = await cx.upstreamTls();
+      await cx.seed({
+        permitAll: true,
+        secrets: [
+          {
+            type: "anthropic",
+            hostPattern: "127.0.0.1",
+            value: "sk-ant-oat-e2e-address-form",
+          },
+        ],
+      });
+      const gw = await cx.startGateway({ env: PEPPER });
+      const token = cx.ids.sessionToken;
+
+      const res = await call(
+        gw.origin,
+        `/r/${upstream.authority}/v1/messages`,
+        {
+          ...bearer(token),
+          "x-api-key": "placeholder",
+          "anthropic-beta": "claude-code-20250219",
+        },
+      );
+      expect(res.status).toBe(200);
+
+      const [seen] = await upstream.waitForRequests(1);
+      expect(seen?.header("authorization")).toBe(
+        "Bearer sk-ant-oat-e2e-address-form",
+      );
+      expect(seen?.header("anthropic-beta")).toBe(
+        "claude-code-20250219,oauth-2025-04-20",
+      );
+      expect(seen?.header("x-api-key")).toBeUndefined();
+      expect(JSON.stringify(seen?.headers)).not.toContain(token);
+    },
+  );
+
+  scenario(
+    "injects an Anthropic API key as x-api-key, with no authorization",
+    async (cx) => {
+      const upstream = await cx.upstreamTls();
+      await cx.seed({
+        permitAll: true,
+        secrets: [
+          {
+            type: "anthropic",
+            hostPattern: "127.0.0.1",
+            value: "sk-ant-api03-e2e-address-form",
+          },
+        ],
+      });
+      const gw = await cx.startGateway({ env: PEPPER });
+      const token = cx.ids.sessionToken;
+
+      const res = await call(
+        gw.origin,
+        `/r/${upstream.authority}/v1/messages`,
+        bearer(token),
+      );
+      expect(res.status).toBe(200);
+
+      const [seen] = await upstream.waitForRequests(1);
+      expect(seen?.header("x-api-key")).toBe("sk-ant-api03-e2e-address-form");
+      expect(seen?.header("authorization")).toBeUndefined();
+      expect(seen?.header("anthropic-beta")).toBeUndefined();
+      expect(JSON.stringify(seen?.headers)).not.toContain(token);
+    },
+  );
+
   scenario(
     "Location and Link go through the gateway, and Set-Cookie is dropped",
     async (cx) => {
@@ -153,6 +230,42 @@ describe("the address form", () => {
         expect(res.header("www-authenticate")).toContain("Bearer");
         expect(res.body).toBe(first?.body);
       }
+      // Slack's refusals come with a 200, and this one stays a 401: `onecli`
+      // starts another session on it.
+      const slack = await call(
+        gw.origin,
+        "/r/slack.com/api/chat.postMessage",
+        bearer("oc_agent_nosuchid_00000000000000000000"),
+      );
+      expect(slack.status).toBe(401);
+      expect(slack.header("www-authenticate")).toContain("Bearer");
+      expect(JSON.parse(slack.body)).toMatchObject({
+        ok: false,
+        error: "unauthenticated",
+      });
+      // One answer for every kind in a service's own format too, so its
+      // client can read what to do.
+      const stripe = await Promise.all(
+        [
+          {},
+          bearer(`tok_${cx.ids.nonce}`),
+          bearer("oc_agent_nosuchid_00000000000000000000"),
+        ].map((headers) =>
+          call(gw.origin, "/r/api.stripe.com/v1/customers", headers),
+        ),
+      );
+      for (const res of stripe) {
+        expect(res.status).toBe(401);
+        expect(res.header("www-authenticate")).toContain("Bearer");
+        expect(res.body).toBe(stripe[0]?.body);
+        expect(JSON.parse(res.body)).toMatchObject({
+          error: { message: expect.stringContaining("onecli status") },
+          onecli: { error: "unauthenticated" },
+        });
+      }
+      // The one answer tells an agent with no working token where to go.
+      expect(first?.body).toContain("onecli status");
+      expect(first?.body).toContain("https://onecli.sh/docs/for-agents.md");
       expect(upstream.requests()).toHaveLength(0);
     },
   );
@@ -173,6 +286,72 @@ describe("the address form", () => {
       expect(res.status).toBe(403);
       expect(res.header("x-onecli-decision")).toBe("no_credential");
       expect(res.body).toContain("no_service");
+      // The link names the session that asked, as the proxy's answer does.
+      expect(res.body).toContain(`&session=${cx.ids.session}`);
+      expect(upstream.requests()).toHaveLength(0);
+    },
+  );
+
+  scenario(
+    "a key the session was not given is refused as not_in_session, with the session's page",
+    async (cx) => {
+      // The vault has a key for the host and allows it. This session does
+      // not list it (a person left it out). Not no_service: its link would
+      // add a second key for a host the vault already serves.
+      const upstream = await cx.upstreamTls();
+      await cx.seed({
+        permitAll: true,
+        lists: "none",
+        secrets: [
+          { hostPattern: "127.0.0.1", headerName: "x-test-key", value: SECRET },
+        ],
+      });
+      const gw = await cx.startGateway({ env: PEPPER });
+
+      const res = await call(
+        gw.origin,
+        `/r/${upstream.authority}/v1/models?limit=2`,
+        bearer(cx.ids.sessionToken),
+      );
+      expect(res.status).toBe(403);
+      expect(res.header("x-onecli-decision")).toBe("no_credential");
+      expect(res.header("x-should-retry")).toBe("false");
+      expect(JSON.parse(res.body)).toMatchObject({
+        error: "not_in_session",
+        service_id: `${cx.ids.vault}-sec-0`,
+        url: `${GATEWAY_APP_URL}/v/${cx.ids.vault}?session=${cx.ids.session}`,
+      });
+      expect(res.body).not.toContain(SECRET);
+      expect(upstream.requests()).toHaveLength(0);
+    },
+  );
+
+  scenario(
+    "a key no permission is set for is refused as permission_not_set, with the key's page",
+    async (cx) => {
+      // The session lists the key (the default), and the vault says nothing
+      // of what sessions may do with it: the fix is on the key's page.
+      const upstream = await cx.upstreamTls();
+      await cx.seed({
+        secrets: [
+          { hostPattern: "127.0.0.1", headerName: "x-test-key", value: SECRET },
+        ],
+      });
+      const secretId = `${cx.ids.vault}-sec-0`;
+      const gw = await cx.startGateway({ env: PEPPER });
+
+      const res = await call(
+        gw.origin,
+        `/r/${upstream.authority}/v1/models`,
+        bearer(cx.ids.sessionToken),
+      );
+      expect(res.status).toBe(403);
+      expect(res.header("x-onecli-decision")).toBe("no_credential");
+      expect(JSON.parse(res.body)).toMatchObject({
+        error: "permission_not_set",
+        service_id: secretId,
+        url: `${GATEWAY_APP_URL}/v/${cx.ids.vault}?service=${secretId}`,
+      });
       expect(upstream.requests()).toHaveLength(0);
     },
   );
@@ -265,6 +444,16 @@ describe("the address form and the plain port", () => {
       expect(plain.status).toBe(401);
       expect(plain.header("x-onecli-decision")).toBe("unauthenticated");
       expect(plain.body).toContain("use_tls");
+      const stripe = await call(
+        gw.origin,
+        "/r/api.stripe.com/v1/customers",
+        bearer(token),
+      );
+      expect(stripe.status).toBe(401);
+      expect(JSON.parse(stripe.body)).toMatchObject({
+        error: { message: expect.stringContaining("https://") },
+        onecli: { error: "use_tls" },
+      });
       // X-Forwarded-Proto from the client changes nothing.
       const forged = await call(gw.origin, path, {
         ...bearer(token),
@@ -364,9 +553,12 @@ describe("the forwarded port", () => {
       const origin = `http://127.0.0.1:${String(fwd)}`;
       const path = `/r/${upstream.authority}/v1/models`;
       // The client writes its own first entry each time; the balancer's
-      // last one is the same address. 20 refusals block it.
+      // last one is the same address. 20 refusals of a token that is not a
+      // session's block it (no token at all is never counted).
+      const guess = { authorization: "Bearer not-a-session-token" };
       for (let i = 0; i < 20; i++) {
         const res = await call(origin, path, {
+          ...guess,
           "x-forwarded-for": `10.9.9.${String(i)}, 198.51.100.44`,
         });
         expect(res.status).toBe(401);

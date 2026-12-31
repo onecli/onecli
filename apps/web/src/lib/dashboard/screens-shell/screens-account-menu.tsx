@@ -14,9 +14,9 @@ import {
   SidebarMenuItem,
   useSidebar,
 } from "@onecli/ui/components/sidebar";
-import { Skeleton } from "@onecli/ui/components/skeleton";
 import { useMe } from "@/hooks/use-me";
 import { AccountMenuItems } from "@/lib/account/account-menu-items";
+import { ScreensAccountMenuSkeleton } from "./screens-account-menu-skeleton";
 import { PersonInitials } from "@/lib/components/person-initials";
 import { screenPath } from "@/lib/navigation";
 
@@ -37,10 +37,9 @@ export const ScreensAccountMenu = ({ orgId }: ScreensAccountMenuProps) => {
 
   if (isPending) {
     return (
-      <div aria-busy="true" className="flex h-12 items-center gap-2 px-2">
+      <div aria-busy="true">
         <span className="sr-only">Loading your account</span>
-        <Skeleton className="size-8 shrink-0 rounded-full" />
-        <Skeleton className="h-4 flex-1 group-data-[collapsible=icon]:hidden" />
+        <ScreensAccountMenuSkeleton />
       </div>
     );
   }

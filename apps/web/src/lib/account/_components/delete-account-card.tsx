@@ -20,6 +20,7 @@ import { Input } from "@onecli/ui/components/input";
 import { useAuth } from "@/providers/auth-provider";
 import { useAccountDeletionImpact, useDeleteAccount } from "@/hooks/use-user";
 import type { AccountDeletionOrgImpact } from "@/lib/api";
+import { DELETE_ACCOUNT_WORDS } from "./account-card-words";
 
 interface Props {
   email: string;
@@ -108,11 +109,11 @@ export const DeleteAccountCard = ({ email }: Props) => {
       <Card className="border-destructive/40 p-6">
         <div className="flex flex-col gap-4">
           <div>
-            <h3 className="text-base font-semibold">Delete account</h3>
+            <h3 className="text-base font-semibold">
+              {DELETE_ACCOUNT_WORDS.title}
+            </h3>
             <p className="text-muted-foreground text-sm">
-              Permanently delete your account and every organization only you
-              belong to, with its vaults. You leave shared organizations, and
-              the vaults you made there that no one else uses are deleted.
+              {DELETE_ACCOUNT_WORDS.body}
             </p>
           </div>
           <div className="flex justify-end">
@@ -123,7 +124,7 @@ export const DeleteAccountCard = ({ email }: Props) => {
                 setOpen(true);
               }}
             >
-              Delete account
+              {DELETE_ACCOUNT_WORDS.action}
             </Button>
           </div>
         </div>

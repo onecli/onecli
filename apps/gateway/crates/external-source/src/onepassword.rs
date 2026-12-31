@@ -1,136 +1,117 @@
-//! 1Password external source.
+//! 1Password as a source.
 //!
-//! Owns the connection — the encrypted Service-Account token stored in
-//! `vault_connection` — plus the per-workspace session and a small resolve cache.
-//! 1Password is **not** a hostname-matched vault racer like Bitwarden; it is a
-//! *value source* for explicit secrets. A secret with `value_source =
-//! "onepassword"` carries an `op://vault/item/field` reference that the
-//! `PolicyEngine` (`context`) resolves here at request time
-//! (instead of decrypting a stored `encrypted_value`).
+//! The connection is a service account token, sealed in the vault's
+//! `external_sources` row. A key with `value_source = "onepassword"` holds an
+//! `op://<vault>/<item>/[<section>/]<field>` reference that resolves through
+//! its vault's token. The SDK work runs in the API ([`onepassword_api`]); the
+//! gateway holds the token and the values it read ([`crate::session`]).
 //!
-//! The actual 1Password SDK work (validate token, resolve `op://`, browse
-//! vaults/items/fields for the picker) is delegated to the Node "1Password SDK
-//! service" via [`super::onepassword_api`]; the gateway never runs the `op` CLI.
-//!
-//! A cached session is re-checked against its `external_sources` row on every
-//! use (see the crate docs), so a disconnect or re-pair made through any
-//! gateway instance retires the token everywhere on the next request.
+//! Browsing goes vaults, then items, then fields, by id, so a key keeps
+//! working after a rename in 1Password.
 
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use anyhow::{anyhow, Result};
 use async_trait::async_trait;
-use dashmap::DashMap;
+use crypto::{owners, CryptoService, Secret};
 use db::ExternalSourceGeneration;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
-use tracing::{info, warn};
+use tokio::time::Instant;
+use tracing::warn;
 
-use super::onepassword_api::{self, OpError};
-use super::{
-    check_session, ExternalSourceCredential, ExternalSourceError, ExternalSourceProvider,
-    PairResult, ProviderStatus, SessionCheck,
+use crate::listings::Listings;
+use crate::onepassword_api::{self, OpError};
+use crate::session::{Live, SessionState, Sessions};
+use crate::source_ref::{is_dot_segment, segments_after};
+use crate::{
+    Connected, EntryKind, InvalidRef, Problem, SourceEntry, SourceError, SourceProvider, SourceRef,
+    SourceStatus,
 };
-use crypto::{owners, CryptoService};
 
-const PROVIDER: &str = "onepassword";
-const RESOLVE_CACHE_TTL: Duration = Duration::from_secs(60);
-const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(30);
-const ERROR_COOLDOWN: Duration = Duration::from_secs(60);
-/// How long a successful `status` connectivity check is trusted before re-checking.
+pub const PROVIDER: &str = "onepassword";
+/// The longest reference, in bytes.
+const MAX_REF_BYTES: usize = 1024;
+/// The longest segment, in characters.
+const MAX_SEGMENT_CHARS: usize = 256;
+/// How long a passed token check is trusted by `status`.
 const STATUS_OK_TTL: Duration = Duration::from_secs(30);
-const EVICTION_INTERVAL: Duration = Duration::from_secs(300);
-const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(1800);
 
-// ── Config & session types ──────────────────────────────────────────────
+/// `raw` when it is `op://` and three or four segments, each 1 to 256
+/// characters, not `.` or `..`, with no control character, `?` or `#`; at
+/// most 1024 bytes in all.
+pub fn parse_ref(raw: &str) -> Result<SourceRef, InvalidRef> {
+    if raw.len() > MAX_REF_BYTES {
+        return Err(InvalidRef);
+    }
+    let segments = segments_after(raw, "op").ok_or(InvalidRef)?;
+    let mut count = 0;
+    for segment in segments {
+        count += 1;
+        if count > 4 || !segment_ok(segment) {
+            return Err(InvalidRef);
+        }
+    }
+    if count < 3 {
+        return Err(InvalidRef);
+    }
+    Ok(SourceRef::checked(raw))
+}
 
-/// Persisted in `vault_connection.connection_data`. Rows written before the
-/// value-source refactor also carry a `mappings` key; serde ignores it.
+fn segment_ok(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment.chars().count() <= MAX_SEGMENT_CHARS
+        && !is_dot_segment(segment)
+        && !segment
+            .chars()
+            .any(|c| c.is_ascii_control() || c == '?' || c == '#')
+}
+
+/// Kept in `external_sources.connection_data`. Rows written by older
+/// versions may carry more keys; serde ignores them.
 ///
-/// Deliberately no `Debug`/`Clone`: the struct carries only a credential (the
-/// encrypted SA token), so it must not be `{:?}`-logged or cloned around.
+/// No `Debug` and no `Clone`: it carries only a credential.
 #[derive(Serialize, Deserialize)]
 pub struct OnePasswordConfig {
     pub encrypted_service_account_token: String,
 }
 
-/// A cached `op://` resolution. `value: None` is a negative cache entry (the
-/// reference resolved to nothing / failed) held for a shorter TTL.
-struct CachedRef {
-    value: Option<String>,
-    expires_at: Instant,
+/// The connect parameters.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ConnectParams {
+    service_account_token: Secret,
 }
 
-struct OnePasswordSession {
-    decrypted_sa_token: crypto::Secret,
-    /// The row generation this session was loaded at: the session is valid
-    /// only while the row still carries it.
-    generation: ExternalSourceGeneration,
-    /// `op://vault/item/field` → resolved value, with positive/negative TTLs.
-    ref_cache: DashMap<String, CachedRef>,
-    last_used: Mutex<Instant>,
-    last_error: Mutex<Option<String>>,
-    error_until: Mutex<Option<Instant>>,
-    /// Timestamp of the last successful connectivity check (positive `status` cache).
-    last_ok: Mutex<Option<Instant>>,
+struct OpSession {
+    token: Secret,
+    /// When the token last passed a check, for `status`.
+    checked_ok: Mutex<Option<Instant>>,
+    /// The levels browsed lately, names only.
+    listings: Listings,
 }
 
-impl OnePasswordSession {
-    /// Drop resolved values past their TTL, so a plaintext value does not
-    /// stay in memory after its last use just because the session is busy.
-    fn drop_expired(&self, now: Instant) {
-        self.ref_cache.retain(|_, c| c.expires_at > now);
+impl SessionState for OpSession {
+    fn same_connection(&self, other: &Self) -> bool {
+        self.token == other.token
     }
+}
 
-    /// Whether the session is still within its post-error cooldown window (set
-    /// when a `Transient` 1Password failure was last seen).
-    fn in_error_cooldown(&self) -> bool {
-        self.error_until
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some_and(|t| Instant::now() < t)
+impl OpSession {
+    fn token(&self) -> &str {
+        self.token.expose()
     }
 }
 
 pub struct OnePasswordSourceProvider {
     pool: PgPool,
     crypto: Arc<CryptoService>,
-    sessions: Arc<DashMap<String, Arc<OnePasswordSession>>>,
+    sessions: Sessions<OpSession>,
 }
-
-// ── Constructor with idle-session eviction ──────────────────────────────
 
 impl OnePasswordSourceProvider {
     pub fn new(pool: PgPool, crypto: Arc<CryptoService>) -> Self {
-        let sessions: Arc<DashMap<String, Arc<OnePasswordSession>>> = Arc::new(DashMap::new());
-
-        let sessions_clone = Arc::clone(&sessions);
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(EVICTION_INTERVAL).await;
-                let now = Instant::now();
-                let mut to_evict = Vec::new();
-                for entry in sessions_clone.iter() {
-                    entry.value().drop_expired(now);
-                    let last = *entry
-                        .value()
-                        .last_used
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if last.elapsed() > SESSION_IDLE_TIMEOUT {
-                        to_evict.push(entry.key().clone());
-                    }
-                }
-                for key in to_evict {
-                    if let Some((_, session)) = sessions_clone.remove(&key) {
-                        session.ref_cache.clear();
-                        info!(workspace_id = %key, "evicted idle 1Password session");
-                    }
-                }
-            }
-        });
-
+        let sessions = Sessions::new(PROVIDER, pool.clone(), crate::value_cache::ttl_from_env());
         Self {
             pool,
             crypto,
@@ -138,549 +119,497 @@ impl OnePasswordSourceProvider {
         }
     }
 
-    /// Load the workspace's session, or `None` if it is not paired.
-    ///
-    /// A cached session is served only after its row confirms it: gone means
-    /// disconnected (drop it, return `None`), a new generation means re-paired
-    /// (drop it and load the new token). A database error fails the call and
-    /// keeps the session — a credential is never served unverified.
-    /// Decrypts the SA token into memory (held for resolution).
-    async fn load_session(
+    /// The vault's session, or `None` when it has no 1Password connection.
+    async fn session(&self, vault_id: &str) -> Result<Option<Arc<Live<OpSession>>>, SourceError> {
+        self.sessions
+            .get_or_load(vault_id, || self.load(vault_id))
+            .await
+    }
+
+    async fn connected(&self, vault_id: &str) -> Result<Arc<Live<OpSession>>, SourceError> {
+        self.session(vault_id)
+            .await?
+            .ok_or(SourceError::NotConnected)
+    }
+
+    /// Read the row and open its token. Answers the row's generation too.
+    async fn load(
         &self,
-        workspace_id: &str,
-    ) -> Result<Option<Arc<OnePasswordSession>>, ExternalSourceError> {
-        // Clone out of the map so no shard lock is held across the await.
-        let cached = self
-            .sessions
-            .get(workspace_id)
-            .map(|entry| Arc::clone(entry.value()));
-        if let Some(session) = cached {
-            let check = check_session(&self.pool, workspace_id, PROVIDER, Some(session.generation))
-                .await
-                .map_err(|e| {
-                    warn!(workspace_id, error = %e, "1Password: session check failed");
-                    ExternalSourceError::Internal("failed to verify vault connection".into())
-                })?;
-            match check {
-                SessionCheck::Current => {
-                    *session
-                        .last_used
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
-                    return Ok(Some(session));
-                }
-                SessionCheck::Gone => {
-                    self.evict(workspace_id, &session);
-                    info!(
-                        workspace_id,
-                        "1Password: connection removed; session dropped"
-                    );
-                    return Ok(None);
-                }
-                SessionCheck::Superseded => {
-                    self.evict(workspace_id, &session);
-                    info!(
-                        workspace_id,
-                        "1Password: connection re-paired; reloading session"
-                    );
-                }
-            }
-        }
-
-        let row = match db::find_external_source(&self.pool, workspace_id, PROVIDER).await {
-            Ok(Some(row)) => row,
-            Ok(None) => return Ok(None),
-            Err(e) => {
-                return Err(ExternalSourceError::Internal(format!(
-                    "failed to load vault connection: {e}"
-                )))
-            }
-        };
-
-        let connection_data = row.connection_data.ok_or_else(|| {
-            ExternalSourceError::Internal("vault connection has no connection_data".into())
-        })?;
-        let config: OnePasswordConfig = serde_json::from_value(connection_data).map_err(|e| {
-            ExternalSourceError::Internal(format!("malformed connection_data: {e}"))
-        })?;
-
+        vault_id: &str,
+    ) -> Result<Option<(OpSession, ExternalSourceGeneration)>, SourceError> {
+        let row = db::find_external_source(&self.pool, vault_id, PROVIDER)
+            .await
+            .map_err(|e| {
+                warn!(vault_id, error = %e, "1Password: could not read the connection");
+                SourceError::Unavailable
+            })?;
+        let Some(row) = row else { return Ok(None) };
+        let config: OnePasswordConfig = row
+            .connection_data
+            .and_then(|data| serde_json::from_value(data).ok())
+            .ok_or_else(|| {
+                warn!(
+                    vault_id,
+                    "1Password: the connection holds no readable token"
+                );
+                SourceError::Unavailable
+            })?;
         let owner = owners::EXTERNAL_SOURCE_ONEPASSWORD_TOKEN.owner(&row.organization_id, &row.id);
-        let sa_token = self
+        let token = self
             .crypto
             .decrypt(&config.encrypted_service_account_token, &owner)
             .await
             .map_err(|e| {
-                warn!(workspace_id, "failed to decrypt service account token: {e}");
-                ExternalSourceError::Internal("token decryption failed; re-pair to fix".into())
+                warn!(vault_id, error = %e, "1Password: the token could not be opened");
+                SourceError::Unavailable
             })?;
-
-        let session = Arc::new(OnePasswordSession {
-            decrypted_sa_token: sa_token,
-            generation: row.generation,
-            ref_cache: DashMap::new(),
-            last_used: Mutex::new(Instant::now()),
-            last_error: Mutex::new(None),
-            error_until: Mutex::new(None),
-            last_ok: Mutex::new(None),
-        });
-        self.sessions
-            .insert(workspace_id.to_string(), Arc::clone(&session));
-        Ok(Some(session))
+        let session = OpSession {
+            token,
+            checked_ok: Mutex::new(None),
+            listings: Listings::default(),
+        };
+        Ok(Some((session, row.generation)))
     }
 
-    /// Drop `session` from the map — only if it is still the one there, so a
-    /// concurrent reload's fresh session is never removed in its place — and
-    /// release its resolved values.
-    fn evict(&self, workspace_id: &str, session: &Arc<OnePasswordSession>) {
-        self.sessions
-            .remove_if(workspace_id, |_, current| Arc::ptr_eq(current, session));
-        session.ref_cache.clear();
-    }
-
-    // ── Value-source resolution (the secret-injection path) ──────────────
-
-    /// Resolve an `op://vault/item/field` reference to its secret value for a
-    /// workspace's 1Password connection. Cached by `op_ref` with the same TTL /
-    /// cooldown as before. Errors classify so the caller can skip the secret the
-    /// same way it skips one whose stored value fails to decrypt.
-    ///
-    /// There is one 1Password connection per workspace, so the reference resolves
-    /// via that workspace's connection (the `workspace_id` session).
-    pub async fn resolve_ref(
-        &self,
-        workspace_id: &str,
-        op_ref: &str,
-    ) -> Result<String, ExternalSourceError> {
-        let session = self
-            .load_session(workspace_id)
-            .await?
-            .ok_or_else(|| ExternalSourceError::NotFound("1Password is not connected".into()))?;
-
-        if let Some(cached) = session.ref_cache.get(op_ref) {
-            if cached.expires_at > Instant::now() {
-                return cached.value.clone().ok_or_else(|| {
-                    ExternalSourceError::BadRequest(format!("cannot resolve {op_ref}"))
-                });
-            }
-            drop(cached);
-            session.ref_cache.remove(op_ref);
+    /// Whether the session's token passes a check now, trusted for
+    /// [`STATUS_OK_TTL`] after one does.
+    async fn live_problem(&self, live: &Live<OpSession>) -> Option<Problem> {
+        let now = Instant::now();
+        if let Some(error) = live.values.resting(now) {
+            return Some(problem_of(error));
         }
-
-        if session.in_error_cooldown() {
-            return Err(ExternalSourceError::Internal(
-                "1Password temporarily unavailable (cooldown)".into(),
-            ));
+        let fresh = live
+            .state
+            .checked_ok
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some_and(|at| now.duration_since(at) < STATUS_OK_TTL);
+        if fresh {
+            return None;
         }
-
-        match onepassword_api::resolve(session.decrypted_sa_token.expose(), op_ref).await {
-            Ok(value) if !value.is_empty() => {
-                *session
-                    .last_error
+        match onepassword_api::validate(live.state.token()).await {
+            Ok(()) => {
+                live.values.recovered();
+                *live
+                    .state
+                    .checked_ok
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-                session.ref_cache.insert(
-                    op_ref.to_string(),
-                    CachedRef {
-                        value: Some(value.clone()),
-                        expires_at: Instant::now() + RESOLVE_CACHE_TTL,
-                    },
-                );
-                Ok(value)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+                None
             }
-            Ok(_) => {
-                self.cache_negative(&session, op_ref);
-                Err(ExternalSourceError::BadRequest(format!(
-                    "{op_ref} resolved to an empty value"
-                )))
-            }
-            Err(OpError::NotFound(msg)) | Err(OpError::BadRequest(msg)) => {
-                self.cache_negative(&session, op_ref);
-                Err(ExternalSourceError::BadRequest(msg))
-            }
-            Err(OpError::Transient(msg)) => {
-                *session
-                    .last_error
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(msg.clone());
-                *session
-                    .error_until
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    Some(Instant::now() + ERROR_COOLDOWN);
-                Err(ExternalSourceError::Internal(msg))
+            Err(error) => {
+                let error = token_error(error);
+                live.values.rest(error, Instant::now());
+                Some(problem_of(error))
             }
         }
-    }
-
-    fn cache_negative(&self, session: &OnePasswordSession, op_ref: &str) {
-        session.ref_cache.insert(
-            op_ref.to_string(),
-            CachedRef {
-                value: None,
-                expires_at: Instant::now() + NEGATIVE_CACHE_TTL,
-            },
-        );
-    }
-
-    // ── Picker passthroughs (browse vaults → items → fields) ─────────────
-    // The browser never sees the SA token or field values — it gets only the
-    // labels/types the Node service returns.
-
-    pub async fn list_vaults(
-        &self,
-        workspace_id: &str,
-    ) -> Result<serde_json::Value, ExternalSourceError> {
-        let session = self.picker_session(workspace_id).await?;
-        onepassword_api::list_vaults(session.decrypted_sa_token.expose())
-            .await
-            .map_err(op_err_to_external_source)
-    }
-
-    pub async fn list_items(
-        &self,
-        workspace_id: &str,
-        vault_id: &str,
-    ) -> Result<serde_json::Value, ExternalSourceError> {
-        let session = self.picker_session(workspace_id).await?;
-        onepassword_api::list_items(session.decrypted_sa_token.expose(), vault_id)
-            .await
-            .map_err(op_err_to_external_source)
-    }
-
-    pub async fn list_fields(
-        &self,
-        workspace_id: &str,
-        vault_id: &str,
-        item_id: &str,
-    ) -> Result<serde_json::Value, ExternalSourceError> {
-        let session = self.picker_session(workspace_id).await?;
-        onepassword_api::list_fields(session.decrypted_sa_token.expose(), vault_id, item_id)
-            .await
-            .map_err(op_err_to_external_source)
-    }
-
-    /// Load a connected session for picker calls, or 404 if not paired. Returns
-    /// the session so callers borrow the SA token instead of cloning it.
-    async fn picker_session(
-        &self,
-        workspace_id: &str,
-    ) -> Result<Arc<OnePasswordSession>, ExternalSourceError> {
-        self.load_session(workspace_id)
-            .await?
-            .ok_or_else(|| ExternalSourceError::NotFound("1Password is not connected".into()))
     }
 }
 
-// ── ExternalSourceProvider implementation ─────────────────────────────────────────
+/// What a failed token check means: a refused token, or a limited rate or
+/// an outage, which say nothing about the token.
+fn token_error(error: OpError) -> SourceError {
+    match error {
+        OpError::Refused => SourceError::Rejected,
+        OpError::RateLimited => SourceError::RateLimited,
+        OpError::Unavailable => SourceError::Unavailable,
+    }
+}
+
+/// What a refused read means: the token passed when connected, so a refusal
+/// names something that cannot be read.
+fn read_error(error: OpError) -> SourceError {
+    match error {
+        OpError::Refused => SourceError::NotFound,
+        OpError::RateLimited => SourceError::RateLimited,
+        OpError::Unavailable => SourceError::Unavailable,
+    }
+}
+
+fn problem_of(error: SourceError) -> Problem {
+    match error {
+        SourceError::Rejected => Problem::Rejected,
+        _ => Problem::Unavailable,
+    }
+}
 
 #[async_trait]
-impl ExternalSourceProvider for OnePasswordSourceProvider {
-    fn provider_name(&self) -> &'static str {
+impl SourceProvider for OnePasswordSourceProvider {
+    fn id(&self) -> &'static str {
         PROVIDER
     }
 
-    async fn pair(&self, workspace_id: &str, params: &serde_json::Value) -> Result<PairResult> {
-        let token = params
-            .get("service_account_token")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow!("missing service_account_token"))?;
+    fn parse_ref(&self, raw: &str) -> Result<SourceRef, InvalidRef> {
+        parse_ref(raw)
+    }
 
-        // Validate the token via the Node SDK service before persisting it.
-        onepassword_api::validate(token)
+    async fn connect(
+        &self,
+        vault_id: &str,
+        params: &serde_json::Value,
+    ) -> Result<Connected, SourceError> {
+        let params = ConnectParams::deserialize(params).map_err(|_| SourceError::InvalidParams)?;
+        let token = params.service_account_token;
+        onepassword_api::validate(token.expose())
             .await
-            .map_err(|e| anyhow!("token validation failed: {e}"))?;
+            .map_err(token_error)?;
 
-        let (org_id, row_id) = db::find_external_source_owner(&self.pool, workspace_id, PROVIDER)
-            .await?
-            .ok_or_else(|| anyhow!("vault not found"))?;
+        let unavailable = |e: anyhow::Error| {
+            warn!(vault_id, error = %e, "1Password: could not store the connection");
+            SourceError::Unavailable
+        };
+        let (org_id, row_id) = db::find_external_source_owner(&self.pool, vault_id, PROVIDER)
+            .await
+            .map_err(unavailable)?
+            .ok_or(SourceError::NotFound)?;
         let encrypted = self
             .crypto
             .encrypt(
-                token,
+                token.expose(),
                 &owners::EXTERNAL_SOURCE_ONEPASSWORD_TOKEN.owner(&org_id, &row_id),
             )
             .await
-            .map_err(|e| anyhow!("encryption failed: {e}"))?;
-
-        let config = OnePasswordConfig {
+            .map_err(unavailable)?;
+        let data = serde_json::to_value(OnePasswordConfig {
             encrypted_service_account_token: encrypted,
-        };
-        let cd = serde_json::to_value(&config)?;
+        })
+        .map_err(|e| unavailable(e.into()))?;
         db::upsert_external_source(
             &self.pool,
             &row_id,
-            workspace_id,
+            vault_id,
             PROVIDER,
             "paired",
-            Some(&cd),
+            Some(&data),
         )
-        .await?;
+        .await
+        .map_err(unavailable)?;
 
-        // Drop this instance's copy now; every other instance retires its own
-        // on its next use, when the row's new generation no longer matches.
-        if let Some((_, old)) = self.sessions.remove(workspace_id) {
-            old.ref_cache.clear();
+        // This instance drops its copy now; every other one on its next use,
+        // when the row's new generation no longer matches.
+        self.sessions.remove(vault_id);
+        Ok(Connected { name: None })
+    }
+
+    async fn status(&self, vault_id: &str) -> SourceStatus {
+        match self.session(vault_id).await {
+            Ok(Some(live)) => match self.live_problem(&live).await {
+                None => SourceStatus::CONNECTED,
+                Some(problem) => SourceStatus::with_problem(problem),
+            },
+            Ok(None) => SourceStatus::with_problem(Problem::NotConnected),
+            Err(_) => SourceStatus::with_problem(Problem::Unavailable),
         }
-        Ok(PairResult {
-            display_name: Some("1Password".into()),
-        })
     }
 
-    /// 1Password is a value-source for explicit secrets (resolved via the
-    /// PolicyEngine secret-injection path), not a hostname-matched vault racer,
-    /// so it never participates in the Bitwarden-style credential race.
-    async fn request_credential(
-        &self,
-        _workspace_id: &str,
-        _hostname: &str,
-    ) -> Option<ExternalSourceCredential> {
-        None
+    async fn disconnect(&self, vault_id: &str) {
+        self.sessions.remove(vault_id);
     }
 
-    async fn status(&self, workspace_id: &str) -> ProviderStatus {
-        let session = match self.load_session(workspace_id).await {
-            Ok(Some(s)) => s,
-            Ok(None) => {
-                return ProviderStatus {
-                    connected: false,
-                    name: None,
-                    status_data: None,
-                }
-            }
-            Err(e) => {
-                return ProviderStatus {
-                    connected: false,
-                    name: None,
-                    status_data: Some(serde_json::json!({ "last_error": e.to_string() })),
-                }
-            }
+    async fn resolve(&self, vault_id: &str, source_ref: &SourceRef) -> Result<Secret, SourceError> {
+        let live = self.connected(vault_id).await?;
+        let fetch = || async {
+            onepassword_api::resolve(live.state.token(), source_ref.as_str())
+                .await
+                .map_err(read_error)
         };
+        self.sessions
+            .read(vault_id, &live, source_ref, || self.load(vault_id), fetch)
+            .await
+    }
 
-        let connected = live_check(&session).await;
-        let last_err = session
-            .last_error
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-
-        ProviderStatus {
-            connected,
-            name: None,
-            status_data: Some(serde_json::json!({ "last_error": last_err })),
+    fn forget_value(&self, vault_id: &str, source_ref: &SourceRef) {
+        if let Some(live) = self.sessions.peek(vault_id) {
+            live.values.forget(source_ref);
         }
     }
 
-    async fn disconnect(&self, workspace_id: &str) -> Result<()> {
-        if let Some((_, session)) = self.sessions.remove(workspace_id) {
-            session.ref_cache.clear();
-        }
-        Ok(())
+    async fn entries(
+        &self,
+        vault_id: &str,
+        parent: Option<&str>,
+    ) -> Result<Arc<[SourceEntry]>, SourceError> {
+        let level = Parent::of(parent)?;
+        let live = self.connected(vault_id).await?;
+        let token = live.state.token();
+        live.state
+            .listings
+            .get_or_list(parent.unwrap_or_default(), &live.values, || {
+                list(token, level)
+            })
+            .await
     }
 }
 
-// ── Helpers ──────────────────────────────────────────────────────────────
-
-/// Live connectivity check for `status`, gated by the error cooldown and a
-/// short positive TTL so dashboard polling doesn't hammer 1Password.
-async fn live_check(session: &OnePasswordSession) -> bool {
-    if session.in_error_cooldown() {
-        return false;
-    }
-    if session
-        .last_ok
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .is_some_and(|t| t.elapsed() < STATUS_OK_TTL)
-    {
-        return true;
-    }
-    match onepassword_api::validate(session.decrypted_sa_token.expose()).await {
-        Ok(()) => {
-            *session
-                .last_error
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-            *session
-                .last_ok
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
-            true
+/// The entries one level holds, asked of the API.
+async fn list(token: &str, parent: Parent<'_>) -> Result<Vec<SourceEntry>, SourceError> {
+    match parent {
+        Parent::Top => {
+            let vaults = onepassword_api::list_vaults(token)
+                .await
+                .map_err(read_error)?;
+            Ok(vaults
+                .into_iter()
+                .map(|v| SourceEntry {
+                    id: v.id,
+                    kind: EntryKind::Folder,
+                    name: v.title,
+                    detail: None,
+                    source_ref: None,
+                })
+                .collect())
         }
-        Err(e) => {
-            *session
-                .last_error
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(e.to_string());
-            *session
-                .error_until
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                Some(Instant::now() + ERROR_COOLDOWN);
-            false
+        Parent::Vault(vault) => {
+            let items = onepassword_api::list_items(token, vault)
+                .await
+                .map_err(read_error)?;
+            Ok(items
+                .into_iter()
+                .map(|i| SourceEntry {
+                    id: format!("{vault}/{}", i.id),
+                    kind: EntryKind::Item,
+                    name: i.title,
+                    detail: Some(i.category),
+                    source_ref: None,
+                })
+                .collect())
+        }
+        Parent::Item(vault, item) => {
+            let listed = onepassword_api::list_fields(token, vault, item)
+                .await
+                .map_err(read_error)?;
+            Ok(field_entries(vault, item, listed))
         }
     }
 }
 
-fn op_err_to_external_source(e: OpError) -> ExternalSourceError {
-    match e {
-        OpError::NotFound(m) => ExternalSourceError::NotFound(m),
-        OpError::BadRequest(m) => ExternalSourceError::BadRequest(m),
-        OpError::Transient(m) => ExternalSourceError::Internal(m),
+/// Where a listing starts, read from the opaque `parent` id.
+#[derive(Debug, PartialEq, Eq)]
+enum Parent<'a> {
+    Top,
+    Vault(&'a str),
+    Item(&'a str, &'a str),
+}
+
+impl<'a> Parent<'a> {
+    /// A parent that is not an id this provider gave answers `NotFound`,
+    /// as an unreadable one does.
+    fn of(parent: Option<&'a str>) -> Result<Self, SourceError> {
+        let Some(parent) = parent else {
+            return Ok(Self::Top);
+        };
+        let mut parts = parent.split('/');
+        let parsed = match (parts.next(), parts.next(), parts.next()) {
+            (Some(vault), None, None) => Self::Vault(vault),
+            (Some(vault), Some(item), None) => Self::Item(vault, item),
+            _ => return Err(SourceError::NotFound),
+        };
+        let ok = match parsed {
+            Self::Vault(vault) => segment_ok(vault),
+            Self::Item(vault, item) => segment_ok(vault) && segment_ok(item),
+            Self::Top => true,
+        };
+        ok.then_some(parsed).ok_or(SourceError::NotFound)
     }
 }
 
-// ── Tests ───────────────────────────────────────────────────────────────
+/// An item's fields as entries, each with the reference a key stores. A
+/// field whose reference would not parse is left out.
+fn field_entries(
+    vault: &str,
+    item: &str,
+    listed: onepassword_api::OpItemFields,
+) -> Vec<SourceEntry> {
+    listed
+        .fields
+        .into_iter()
+        .filter_map(|field| {
+            let source_ref = parse_ref(&format!("op://{vault}/{item}/{}", field.id)).ok()?;
+            let section = field.section_id.as_deref().and_then(|id| {
+                listed
+                    .sections
+                    .iter()
+                    .find(|s| s.id == id && !s.title.is_empty())
+            });
+            let detail = match section {
+                Some(section) => format!("{} \u{b7} {}", field.field_type, section.title),
+                None => field.field_type,
+            };
+            Some(SourceEntry {
+                id: field.id,
+                kind: EntryKind::Field,
+                name: field.title,
+                detail: Some(detail),
+                source_ref: Some(source_ref.as_str().to_string()),
+            })
+        })
+        .collect()
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// 1Password gives a value to a secret that names it. Asked by host,
-    /// as a password manager that fills in logins is, it answers nothing,
-    /// for any vault and any host.
-    #[tokio::test]
-    async fn asked_by_host_it_answers_nothing() {
-        // Nothing is read from the pool here: it never connects.
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgres://unused@127.0.0.1:1/unused")
-            .expect("a lazy pool");
-        let key = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [7u8; 32]);
-        let crypto = Arc::new(CryptoService::from_base64_key(&key).expect("a key"));
-        let provider = OnePasswordSourceProvider::new(pool, crypto);
-        for (vault, host) in [
-            ("v1", "api.example.com"),
-            ("v1", "my.1password.com"),
-            ("another-vault", "api.anthropic.com"),
-            ("", ""),
-        ] {
-            assert!(
-                provider.request_credential(vault, host).await.is_none(),
-                "{vault} {host}"
-            );
-        }
-    }
+    use crate::onepassword_api::{OpField, OpItemFields, OpSection};
 
     #[test]
-    fn config_round_trip() {
-        let config = OnePasswordConfig {
-            encrypted_service_account_token: "iv:tag:ct".into(),
-        };
-        let json = serde_json::to_value(&config).unwrap();
-        let back: OnePasswordConfig = serde_json::from_value(json).unwrap();
-        assert_eq!(back.encrypted_service_account_token, "iv:tag:ct");
-    }
-
-    #[test]
-    fn config_ignores_legacy_mappings() {
-        // Rows written before the value-source refactor carry a `mappings` key.
-        // It must deserialize cleanly (ignored) so existing connections keep working.
+    fn config_round_trip_ignores_older_keys() {
         let json = serde_json::json!({
             "encrypted_service_account_token": "iv:tag:ct",
-            "mappings": { "api.anthropic.com": "op://API Keys/Anthropic/credential" },
+            "mappings": { "api.example.com": "op://v/i/f" },
         });
         let config: OnePasswordConfig = serde_json::from_value(json).unwrap();
         assert_eq!(config.encrypted_service_account_token, "iv:tag:ct");
     }
 
     #[test]
-    fn op_error_maps_to_the_right_external_source_error_class() {
-        // This mapping is the contract that drives the HTTP status the picker
-        // returns (404 / 400 / 500), so pin each classification.
-        assert!(matches!(
-            op_err_to_external_source(OpError::NotFound("x".into())),
-            ExternalSourceError::NotFound(_)
-        ));
-        assert!(matches!(
-            op_err_to_external_source(OpError::BadRequest("x".into())),
-            ExternalSourceError::BadRequest(_)
-        ));
-        assert!(matches!(
-            op_err_to_external_source(OpError::Transient("x".into())),
-            ExternalSourceError::Internal(_)
-        ));
+    fn connect_params_take_the_token_and_nothing_else() {
+        assert!(
+            ConnectParams::deserialize(&serde_json::json!({ "serviceAccountToken": "ops_x" }))
+                .is_ok()
+        );
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!({ "service_account_token": "ops_x" }),
+            serde_json::json!({ "serviceAccountToken": "ops_x", "extra": 1 }),
+            serde_json::json!({ "serviceAccountToken": 1 }),
+        ] {
+            assert!(ConnectParams::deserialize(&bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
-    fn the_sweep_drops_only_expired_values() {
-        let session = OnePasswordSession {
-            decrypted_sa_token: crypto::Secret::new("t"),
-            generation: ExternalSourceGeneration(1),
-            ref_cache: DashMap::new(),
-            last_used: Mutex::new(Instant::now()),
-            last_error: Mutex::new(None),
-            error_until: Mutex::new(None),
-            last_ok: Mutex::new(None),
-        };
-        let now = Instant::now();
-        for (op_ref, expires_at) in [
-            ("op://v/old/f", now),
-            ("op://v/new/f", now + RESOLVE_CACHE_TTL),
-        ] {
-            session.ref_cache.insert(
-                op_ref.into(),
-                CachedRef {
-                    value: Some("x".into()),
-                    expires_at,
-                },
-            );
+    fn a_parent_is_a_vault_or_a_vault_and_item() {
+        assert_eq!(Parent::of(None), Ok(Parent::Top));
+        assert_eq!(Parent::of(Some("v1")), Ok(Parent::Vault("v1")));
+        assert_eq!(Parent::of(Some("v1/i1")), Ok(Parent::Item("v1", "i1")));
+        for bad in ["", "/", "v1/", "/i1", "v1/i1/f1", "..", "v1/..", "v1/i?x"] {
+            assert_eq!(Parent::of(Some(bad)), Err(SourceError::NotFound), "{bad}");
         }
-        session.drop_expired(now);
-        assert!(!session.ref_cache.contains_key("op://v/old/f"));
-        assert!(session.ref_cache.contains_key("op://v/new/f"));
+    }
+
+    #[test]
+    fn fields_carry_their_reference_and_section() {
+        let listed = OpItemFields {
+            fields: vec![
+                OpField {
+                    id: "credential".into(),
+                    title: "API key".into(),
+                    field_type: "Concealed".into(),
+                    section_id: None,
+                },
+                OpField {
+                    id: "f2".into(),
+                    title: "Host".into(),
+                    field_type: "Text".into(),
+                    section_id: Some("s1".into()),
+                },
+                OpField {
+                    id: "bad#id".into(),
+                    title: "Unusable".into(),
+                    field_type: "Text".into(),
+                    section_id: None,
+                },
+            ],
+            sections: vec![OpSection {
+                id: "s1".into(),
+                title: "Server".into(),
+            }],
+        };
+        let entries = field_entries("v1", "i1", listed);
+        assert_eq!(
+            entries.len(),
+            2,
+            "a field with no valid reference is left out"
+        );
+        assert_eq!(
+            entries[0].source_ref.as_deref(),
+            Some("op://v1/i1/credential")
+        );
+        assert_eq!(entries[0].detail.as_deref(), Some("Concealed"));
+        assert_eq!(entries[1].detail.as_deref(), Some("Text \u{b7} Server"));
+        assert!(entries.iter().all(|e| e.kind == EntryKind::Field));
+    }
+
+    #[test]
+    fn errors_map_by_where_they_happen() {
+        // A limited rate or an outage never reads as a refused token: not
+        // when connecting, not in a status.
+        assert_eq!(
+            problem_of(token_error(OpError::RateLimited)),
+            Problem::Unavailable
+        );
+        assert_eq!(problem_of(token_error(OpError::Refused)), Problem::Rejected);
+        assert_eq!(token_error(OpError::Refused), SourceError::Rejected);
+        assert_eq!(read_error(OpError::Refused), SourceError::NotFound);
+        for map in [token_error, read_error] {
+            assert_eq!(map(OpError::RateLimited), SourceError::RateLimited);
+            assert_eq!(map(OpError::Unavailable), SourceError::Unavailable);
+        }
     }
 
     // ── Cross-instance revocation, over a real Postgres ─────────────────
     //
-    // Two providers over one database stand in for two gateway instances. The
-    // pair/disconnect "through instance A" is the row write it performs, so
-    // these drive the row directly (pairing itself dials the 1Password
-    // service) and assert on what instance B serves.
+    // Two providers over one database stand in for two gateway instances.
+    // Connecting dials the API, so these write the row the way `connect`
+    // does and assert on what instance B serves.
 
     use crate::test_support::{seed_workspace, test_crypto, test_pool};
     use crate::ExternalSourceService;
 
-    /// Write the connection row the way `pair` does, for `token`.
-    async fn write_pairing(pool: &PgPool, crypto: &CryptoService, workspace_id: &str, token: &str) {
-        let (org_id, row_id) = db::find_external_source_owner(pool, workspace_id, PROVIDER)
+    async fn write_connection(pool: &PgPool, crypto: &CryptoService, vault_id: &str, token: &str) {
+        let (org_id, row_id) = db::find_external_source_owner(pool, vault_id, PROVIDER)
             .await
             .expect("owner")
-            .expect("workspace");
+            .expect("vault");
         let owner = owners::EXTERNAL_SOURCE_ONEPASSWORD_TOKEN.owner(&org_id, &row_id);
         let config = OnePasswordConfig {
             encrypted_service_account_token: crypto.encrypt(token, &owner).await.expect("encrypt"),
         };
-        let cd = serde_json::to_value(&config).expect("serialize");
-        db::upsert_external_source(pool, &row_id, workspace_id, PROVIDER, "paired", Some(&cd))
+        let data = serde_json::to_value(&config).expect("serialize");
+        db::upsert_external_source(pool, &row_id, vault_id, PROVIDER, "paired", Some(&data))
             .await
             .expect("upsert");
     }
 
-    async fn token_served(
-        provider: &OnePasswordSourceProvider,
-        workspace_id: &str,
-    ) -> Option<String> {
+    async fn token_served(provider: &OnePasswordSourceProvider, vault_id: &str) -> Option<String> {
         provider
-            .load_session(workspace_id)
+            .session(vault_id)
             .await
             .expect("load session")
-            .map(|s| s.decrypted_sa_token.expose().to_string())
+            .map(|live| live.state.token().to_string())
     }
 
     #[tokio::test]
-    async fn a_re_pair_on_another_instance_replaces_the_cached_token() {
+    async fn a_new_connection_on_another_instance_replaces_the_cached_token() {
         let Some(pool) = test_pool().await else {
             return;
         };
-        let ws = seed_workspace(&pool, "vop1").await;
+        let vault = seed_workspace(&pool, "vop1").await;
         let crypto = test_crypto();
         let b = OnePasswordSourceProvider::new(pool.clone(), Arc::clone(&crypto));
 
-        write_pairing(&pool, &crypto, &ws, "token-one").await;
-        assert_eq!(token_served(&b, &ws).await.as_deref(), Some("token-one"));
+        write_connection(&pool, &crypto, &vault, "token-one").await;
+        assert_eq!(token_served(&b, &vault).await.as_deref(), Some("token-one"));
 
-        // Re-paired through another instance: B's cached session is stale.
-        write_pairing(&pool, &crypto, &ws, "token-two").await;
-        assert_eq!(token_served(&b, &ws).await.as_deref(), Some("token-two"));
+        write_connection(&pool, &crypto, &vault, "token-two").await;
+        assert_eq!(token_served(&b, &vault).await.as_deref(), Some("token-two"));
+    }
+
+    #[tokio::test]
+    async fn a_token_sealed_again_keeps_its_session() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let vault = seed_workspace(&pool, "vop6").await;
+        let crypto = test_crypto();
+        let b = OnePasswordSourceProvider::new(pool.clone(), Arc::clone(&crypto));
+
+        write_connection(&pool, &crypto, &vault, "token-one").await;
+        let before = b.session(&vault).await.expect("load").expect("session");
+        // What the re-encrypt pass does: the same token, sealed anew.
+        write_connection(&pool, &crypto, &vault, "token-one").await;
+        let after = b.session(&vault).await.expect("load").expect("session");
+        assert!(Arc::ptr_eq(&before, &after));
     }
 
     #[tokio::test]
@@ -688,36 +617,31 @@ mod tests {
         let Some(pool) = test_pool().await else {
             return;
         };
-        let ws = seed_workspace(&pool, "vop2").await;
+        let vault = seed_workspace(&pool, "vop2").await;
         let crypto = test_crypto();
         let a = Arc::new(OnePasswordSourceProvider::new(
             pool.clone(),
             Arc::clone(&crypto),
         ));
         let b = OnePasswordSourceProvider::new(pool.clone(), Arc::clone(&crypto));
-        let service_a = ExternalSourceService::new(
-            vec![Arc::clone(&a) as Arc<dyn ExternalSourceProvider>],
-            pool.clone(),
-        );
+        let service_a = ExternalSourceService::new(vec![a], pool.clone());
 
-        write_pairing(&pool, &crypto, &ws, "token-one").await;
-        assert_eq!(token_served(&b, &ws).await.as_deref(), Some("token-one"));
+        write_connection(&pool, &crypto, &vault, "token-one").await;
+        assert_eq!(token_served(&b, &vault).await.as_deref(), Some("token-one"));
 
-        service_a
-            .disconnect(&ws, PROVIDER)
-            .await
-            .expect("disconnect");
+        assert_eq!(service_a.disconnect(&vault, PROVIDER).await, Ok(true));
+        assert_eq!(service_a.disconnect(&vault, PROVIDER).await, Ok(false));
 
-        assert_eq!(token_served(&b, &ws).await, None);
+        assert_eq!(token_served(&b, &vault).await, None);
         assert!(
-            !b.sessions.contains_key(&ws),
-            "the revoked token must not stay resident on B"
+            !b.sessions.holds(&vault),
+            "the revoked token must not stay on B"
         );
-        // And the resolve path refuses rather than reaching 1Password.
-        assert!(matches!(
-            b.resolve_ref(&ws, "op://v/i/f").await,
-            Err(ExternalSourceError::NotFound(_))
-        ));
+        let source_ref = parse_ref("op://v/i/f").expect("a reference");
+        assert_eq!(
+            b.resolve(&vault, &source_ref).await.err(),
+            Some(SourceError::NotConnected)
+        );
     }
 
     #[tokio::test]
@@ -725,55 +649,44 @@ mod tests {
         let Some(pool) = test_pool().await else {
             return;
         };
-        let ws = seed_workspace(&pool, "vop3").await;
+        let vault = seed_workspace(&pool, "vop3").await;
         let crypto = test_crypto();
         let b = OnePasswordSourceProvider::new(pool.clone(), Arc::clone(&crypto));
 
-        write_pairing(&pool, &crypto, &ws, "token-one").await;
-        let first = b.load_session(&ws).await.expect("load").expect("session");
-        let second = b.load_session(&ws).await.expect("load").expect("session");
-        assert!(
-            Arc::ptr_eq(&first, &second),
-            "an unchanged row must keep its session"
-        );
+        write_connection(&pool, &crypto, &vault, "token-one").await;
+        let first = b.session(&vault).await.expect("load").expect("session");
+        let second = b.session(&vault).await.expect("load").expect("session");
+        assert!(Arc::ptr_eq(&first, &second));
     }
 
     #[tokio::test]
-    async fn a_disconnect_never_reaches_another_workspaces_session() {
+    async fn a_disconnect_never_reaches_another_vaults_session() {
         let Some(pool) = test_pool().await else {
             return;
         };
-        let ws_x = seed_workspace(&pool, "vop5x").await;
-        let ws_y = seed_workspace(&pool, "vop5y").await;
+        let vault_x = seed_workspace(&pool, "vop5x").await;
+        let vault_y = seed_workspace(&pool, "vop5y").await;
         let crypto = test_crypto();
         let a = Arc::new(OnePasswordSourceProvider::new(
             pool.clone(),
             Arc::clone(&crypto),
         ));
         let b = OnePasswordSourceProvider::new(pool.clone(), Arc::clone(&crypto));
-        let service_a = ExternalSourceService::new(
-            vec![Arc::clone(&a) as Arc<dyn ExternalSourceProvider>],
-            pool.clone(),
-        );
+        let service_a = ExternalSourceService::new(vec![a], pool.clone());
 
-        write_pairing(&pool, &crypto, &ws_x, "token-x").await;
-        write_pairing(&pool, &crypto, &ws_y, "token-y").await;
-        let y_before = b.load_session(&ws_y).await.expect("load").expect("session");
-        assert_eq!(token_served(&b, &ws_x).await.as_deref(), Some("token-x"));
+        write_connection(&pool, &crypto, &vault_x, "token-x").await;
+        write_connection(&pool, &crypto, &vault_y, "token-y").await;
+        let y_before = b.session(&vault_y).await.expect("load").expect("session");
+        assert_eq!(token_served(&b, &vault_x).await.as_deref(), Some("token-x"));
 
-        // Workspace X disconnects; workspace Y's connection is untouched.
         service_a
-            .disconnect(&ws_x, PROVIDER)
+            .disconnect(&vault_x, PROVIDER)
             .await
             .expect("disconnect");
 
-        assert_eq!(token_served(&b, &ws_x).await, None);
-        let y_after = b.load_session(&ws_y).await.expect("load").expect("session");
-        assert_eq!(y_after.decrypted_sa_token, "token-y");
-        assert!(
-            Arc::ptr_eq(&y_before, &y_after),
-            "another workspace's session must not even be reloaded"
-        );
+        assert_eq!(token_served(&b, &vault_x).await, None);
+        let y_after = b.session(&vault_y).await.expect("load").expect("session");
+        assert!(Arc::ptr_eq(&y_before, &y_after));
     }
 
     #[tokio::test]
@@ -781,27 +694,24 @@ mod tests {
         let Some(pool) = test_pool().await else {
             return;
         };
-        let ws = seed_workspace(&pool, "vop4").await;
+        let vault = seed_workspace(&pool, "vop4").await;
         let crypto = test_crypto();
-        write_pairing(&pool, &crypto, &ws, "token-one").await;
+        write_connection(&pool, &crypto, &vault, "token-one").await;
 
-        // B on its own pool, so closing it simulates B losing the database.
+        // B on its own pool, so closing it stands for B losing the database.
         let url = std::env::var("GATEWAY_TEST_DATABASE_URL").expect("url");
         let b_pool = db::create_pool(&url).await.expect("pool");
         let b = OnePasswordSourceProvider::new(b_pool.clone(), Arc::clone(&crypto));
-        assert_eq!(token_served(&b, &ws).await.as_deref(), Some("token-one"));
+        assert_eq!(token_served(&b, &vault).await.as_deref(), Some("token-one"));
 
         b_pool.close().await;
         assert!(
-            matches!(
-                b.load_session(&ws).await,
-                Err(ExternalSourceError::Internal(_))
-            ),
+            matches!(b.session(&vault).await, Err(SourceError::Unavailable)),
             "an unverifiable session must not be served"
         );
         assert!(
-            b.sessions.contains_key(&ws),
-            "a database blip must not tear the session down"
+            b.sessions.holds(&vault),
+            "a database blip must not tear it down"
         );
     }
 }

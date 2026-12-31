@@ -17,22 +17,29 @@ const INPUTS = [
   "NEXT_PUBLIC_EDITION",
   "APP_VERSION",
   "ONECLI_COMPRESS",
+  "ONECLI_EXTERNAL_URL",
+  "APP_URL",
+  "NEXT_PUBLIC_APP_URL",
 ] as const;
 
 const orig: Record<string, string | undefined> = {};
 for (const key of INPUTS) orig[key] = process.env[key];
 
-const loadBake = async (
-  env: Partial<Record<(typeof INPUTS)[number], string>>,
-) => {
+type Env = Partial<Record<(typeof INPUTS)[number], string>>;
+
+const loadConfig = async (env: Env, nodeEnv?: string) => {
   vi.resetModules();
+  if (nodeEnv) vi.stubEnv("NODE_ENV", nodeEnv);
   for (const key of INPUTS) delete process.env[key];
   for (const [key, value] of Object.entries(env)) process.env[key] = value;
-  const config = (await import("../next.config.js")).default;
-  return config.env as Record<string, string>;
+  return (await import("../next.config.js")).default;
 };
 
+const loadBake = async (env: Env) =>
+  (await loadConfig(env)).env as Record<string, string>;
+
 afterEach(() => {
+  vi.unstubAllEnvs();
   for (const key of INPUTS) {
     if (orig[key] === undefined) delete process.env[key];
     else process.env[key] = orig[key];
@@ -74,22 +81,13 @@ describe("next.config.js env bake", () => {
 });
 
 describe("next.config.js build flags", () => {
-  const load = async (
-    env: Partial<Record<(typeof INPUTS)[number], string>>,
-  ) => {
-    vi.resetModules();
-    for (const key of INPUTS) delete process.env[key];
-    for (const [key, value] of Object.entries(env)) process.env[key] = value;
-    return (await import("../next.config.js")).default;
-  };
-
   it("compresses by default and not when the build turns it off", async () => {
-    expect((await load({})).compress).toBe(true);
-    expect((await load({ ONECLI_COMPRESS: "0" })).compress).toBe(false);
+    expect((await loadConfig({})).compress).toBe(true);
+    expect((await loadConfig({ ONECLI_COMPRESS: "0" })).compress).toBe(false);
   });
 
   it("fails the build on a value it does not know", async () => {
-    await expect(load({ ONECLI_COMPRESS: "off" })).rejects.toThrow(
+    await expect(loadConfig({ ONECLI_COMPRESS: "off" })).rejects.toThrow(
       /ONECLI_COMPRESS must be/,
     );
   });
@@ -112,7 +110,7 @@ describe("next.config.js build flags", () => {
         ),
       );
       expect(set).toEqual({ ONECLI_COMPRESS: "0" });
-      const config = await load({
+      const config = await loadConfig({
         ...set,
         NEXT_PUBLIC_API_URL: "https://api.onecli.sh",
         NEXT_PUBLIC_GATEWAY_API_URL: "https://api.onecli.sh",
@@ -126,21 +124,6 @@ describe("next.config.js build flags", () => {
 });
 
 describe("next.config.js rewrites guard", () => {
-  const loadConfig = async (
-    env: Partial<Record<(typeof INPUTS)[number], string>>,
-    nodeEnv?: string,
-  ) => {
-    vi.resetModules();
-    if (nodeEnv) vi.stubEnv("NODE_ENV", nodeEnv);
-    for (const key of INPUTS) delete process.env[key];
-    for (const [key, value] of Object.entries(env)) process.env[key] = value;
-    return (await import("../next.config.js")).default;
-  };
-
-  afterEach(() => {
-    vi.unstubAllEnvs();
-  });
-
   // The single-origin dev proxy is edition-agnostic on purpose — cloud dev
   // behind one tunnel needs it exactly like onprem dev — while production of
   // BOTH editions must never bake it. The guard is solely `!isDev`, so pin
@@ -162,6 +145,84 @@ describe("next.config.js rewrites guard", () => {
       (await loadConfig({ NEXT_PUBLIC_EDITION: "cloud" }, "development"))
         .rewrites,
     ).toBeTypeOf("function");
+  });
+
+  // The dev proxy's hand list of the api's paths, held to the one definition
+  // (`api-surface.ts`): a new api prefix must be proxied in dev too.
+  it("proxies every path of the api to the api in development", async () => {
+    const {
+      API_SURFACE_PREFIXES,
+      OAUTH_AUTHORIZATION_SERVER_PATH,
+      OAUTH_PROTECTED_RESOURCE_PREFIX,
+    } = await import("@onecli/api/lib/api-surface");
+    const { BETTER_AUTH_BASE_PATH } =
+      await import("@onecli/api/lib/better-auth-contract");
+    vi.stubEnv("INTERNAL_API_URL", "http://api.test");
+    const { rewrites } = await loadConfig({}, "development");
+    const answer = await rewrites?.();
+    const afterFiles =
+      !answer || Array.isArray(answer) ? [] : (answer.afterFiles ?? []);
+    const toApi = afterFiles
+      .filter((rule) => rule.destination.startsWith("http://api.test/"))
+      .map((rule) => rule.source);
+
+    expect(API_SURFACE_PREFIXES).toContain("/mcp");
+    expect(toApi.sort()).toEqual(
+      [
+        ...[
+          ...API_SURFACE_PREFIXES,
+          BETTER_AUTH_BASE_PATH,
+          OAUTH_PROTECTED_RESOURCE_PREFIX,
+        ].map((prefix) => `${prefix}/:path*`),
+        OAUTH_AUTHORIZATION_SERVER_PATH,
+      ].sort(),
+    );
+  });
+});
+
+describe("next.config.js dev server hosts", () => {
+  const allowed = async (env: Env, nodeEnv = "development") =>
+    (await loadConfig(env, nodeEnv)).allowedDevOrigins;
+
+  // The rule is the shared resolver's, copied (see the config's comment): the
+  // dev server must let in the very host the rest of the stack advertises.
+  it.each<Env>([
+    { ONECLI_EXTERNAL_URL: "https://tunnel.example.com:8443" },
+    { ONECLI_EXTERNAL_URL: " HTTPS://Tunnel.Example.com/ " },
+    { ONECLI_EXTERNAL_URL: "http://192.0.2.10:10254" },
+    { ONECLI_EXTERNAL_URL: "http://127.0.0.1:10254" },
+    { APP_URL: "https://old.example.com" },
+    { NEXT_PUBLIC_APP_URL: "https://older.example.com" },
+    {
+      ONECLI_EXTERNAL_URL: "https://tunnel.example.com",
+      APP_URL: "https://old.example.com",
+      NEXT_PUBLIC_APP_URL: "https://older.example.com",
+    },
+    {
+      ONECLI_EXTERNAL_URL: " ",
+      APP_URL: "",
+      NEXT_PUBLIC_APP_URL: "https://older.example.com",
+    },
+  ])("lets in only the host the shared resolver answers: %j", async (env) => {
+    const hosts = await allowed(env);
+    const { resolveOriginsFromEnv } =
+      await import("@onecli/api/lib/public-origins");
+    expect(hosts).toEqual([new URL(resolveOriginsFromEnv().app).hostname]);
+  });
+
+  it("lets in no extra host when none is named", async () => {
+    expect(await allowed({})).toEqual([]);
+    expect(await allowed({ APP_URL: "tunnel.example.com" })).toEqual([]);
+    expect(await allowed({ APP_URL: "tunnel.example.com:8443" })).toEqual([]);
+  });
+
+  it("lets in no extra host outside development", async () => {
+    expect(
+      await allowed(
+        { ONECLI_EXTERNAL_URL: "https://tunnel.example.com" },
+        "production",
+      ),
+    ).toEqual([]);
   });
 });
 

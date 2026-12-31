@@ -38,7 +38,7 @@ use tracing::{info, warn};
 
 use cache::CacheStore;
 
-use crate::connect::{connect_cache_prefix, connection_injection_cache_prefix, PolicyEngine};
+use crate::connect::{connection_injection_cache_prefix, drop_connect_cache, PolicyEngine};
 use crate::mitm::ResolvedRules;
 use crate::refresh::{refresh_oauth_token, OAuthRefresh, RefreshOutcome};
 
@@ -57,6 +57,7 @@ const RECOVERED_TOKEN_TTL_SECS: u64 = 10 * 60;
 #[derive(Clone, Copy)]
 pub struct Recoverable<'a> {
     pub connection_id: &'a str,
+    pub account_version: i32,
     pub provider: &'a str,
     pub config: &'static apps::RefreshConfig,
 }
@@ -74,6 +75,7 @@ pub fn applies(rules: &ResolvedRules, injection_count: usize) -> Option<Recovera
     let config = refresh_config(provider)?;
     (!config.stale_token_error_codes.is_empty()).then_some(Recoverable {
         connection_id,
+        account_version: rules.winning_account_version,
         provider,
         config,
     })
@@ -164,6 +166,7 @@ pub async fn recover(
 ) -> Recovery {
     let Recoverable {
         connection_id,
+        account_version,
         provider,
         config,
     } = target;
@@ -184,6 +187,7 @@ pub async fn recover(
         engine,
         OAuthRefresh {
             connection_id,
+            account_version,
             provider,
             workspace_id,
             config,
@@ -204,9 +208,7 @@ pub async fn recover(
             connection_id,
         ))
         .await;
-    cache
-        .del_by_prefix(&connect_cache_prefix(organization_id, workspace_id))
-        .await;
+    drop_connect_cache(cache, organization_id, workspace_id).await;
 
     match outcome {
         RefreshOutcome::Token { access_token, .. } if access_token != rejected => {

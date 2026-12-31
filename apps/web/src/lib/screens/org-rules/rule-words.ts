@@ -321,3 +321,7 @@ export const updateBody = (
   ...(send.applies ? { identities: identitiesOf(form) } : {}),
   ...(send.target ? { targets: [targetOf(form)] } : {}),
 });
+
+/** The rules tab's line, shared by the tab and its skeleton. */
+export const RULES_LINE =
+  "Rules on top of every vault's permissions. The strictest one wins: a rule can block or ask, never allow more.";

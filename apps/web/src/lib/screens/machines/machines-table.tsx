@@ -1,6 +1,5 @@
 "use client";
 
-import Link from "next/link";
 import { Badge } from "@onecli/ui/components/badge";
 import { Skeleton } from "@onecli/ui/components/skeleton";
 import {
@@ -13,11 +12,12 @@ import {
 } from "@onecli/ui/components/table";
 import { cn } from "@onecli/ui/lib/utils";
 import type { Machine } from "@/lib/api/v2-machines";
-import { TEXT_LINK_CLASS } from "@/lib/components/text-link-class";
+import { ExactTimeTip } from "@/lib/components/exact-time-tip";
+import { RowName } from "@/lib/components/row-name";
 import { machinePath } from "@/lib/navigation";
-import { lastUsed, momentOf } from "@/lib/screens/sessions/session-words";
+import { lastUsed } from "@/lib/screens/sessions/session-words";
 import { MachineTile } from "./machine-tile";
-import { UNUSED_AFTER_DAYS, isUnused, madeByLabel } from "./machine-words";
+import { UNUSED_AFTER_DAYS, connectorLabel, isUnused } from "./machine-words";
 
 export interface MachinesTableProps {
   orgId: string;
@@ -38,7 +38,7 @@ export interface MachinesTableProps {
 const SHOWN = {
   authKeys: "hidden @md:table-cell",
   lastUsed: "hidden @xl:table-cell",
-  madeBy: "hidden @4xl:table-cell",
+  connectedBy: "hidden @4xl:table-cell",
 } as const;
 
 const SKELETON_ROWS = [0, 1, 2];
@@ -72,7 +72,9 @@ export const MachinesTable = ({
           <TableHead className={cn("w-36", SHOWN.lastUsed)}>
             Last used
           </TableHead>
-          <TableHead className={cn("w-56", SHOWN.madeBy)}>Made by</TableHead>
+          <TableHead className={cn("w-56", SHOWN.connectedBy)}>
+            Connected by
+          </TableHead>
         </TableRow>
       </TableHeader>
       <TableBody>
@@ -94,28 +96,23 @@ export const MachinesTable = ({
                 <TableCell className={SHOWN.lastUsed}>
                   <Skeleton className="h-4 w-20" />
                 </TableCell>
-                <TableCell className={SHOWN.madeBy}>
+                <TableCell className={SHOWN.connectedBy}>
                   <Skeleton className="h-4 w-32" />
                 </TableCell>
               </TableRow>
             ))
           : machines.map((machine) => (
               <TableRow key={machine.id}>
-                <TableCell className="max-w-0 whitespace-normal">
-                  <div className="flex min-w-0 items-center gap-3">
-                    <MachineTile id={machine.id} className="hidden sm:flex" />
-                    <div className="flex min-w-0 flex-col gap-0.5">
-                      <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-                        <Link
-                          href={machinePath(orgId, vaultId, machine.id)}
-                          className={cn(
-                            TEXT_LINK_CLASS,
-                            "line-clamp-2 min-w-0 text-sm font-medium break-words",
-                          )}
-                          title={machine.name}
-                        >
-                          {machine.name}
-                        </Link>
+                <TableCell className="max-w-0">
+                  <RowName
+                    name={machine.name}
+                    href={machinePath(orgId, vaultId, machine.id)}
+                    lines={2}
+                    tile={
+                      <MachineTile id={machine.id} className="hidden sm:flex" />
+                    }
+                    tags={
+                      <>
                         {machine.paused ? (
                           <Badge variant="ask">Paused</Badge>
                         ) : null}
@@ -124,17 +121,15 @@ export const MachinesTable = ({
                             Unused for {UNUSED_AFTER_DAYS} days
                           </Badge>
                         ) : null}
-                      </div>
-                      {machine.description ? (
-                        <span
-                          className="text-muted-foreground truncate text-xs"
-                          title={machine.description}
-                        >
-                          {machine.description}
-                        </span>
-                      ) : null}
-                    </div>
-                  </div>
+                      </>
+                    }
+                  >
+                    {machine.description ? (
+                      <span className="text-muted-foreground truncate text-xs">
+                        {machine.description}
+                      </span>
+                    ) : null}
+                  </RowName>
                 </TableCell>
                 <TableCell>
                   {machine.liveSessionCount.toLocaleString()}
@@ -146,12 +141,9 @@ export const MachinesTable = ({
                   className={cn("text-muted-foreground", SHOWN.lastUsed)}
                 >
                   {machine.lastUsedAt ? (
-                    <time
-                      dateTime={machine.lastUsedAt}
-                      title={momentOf(machine.lastUsedAt)}
-                    >
+                    <ExactTimeTip iso={machine.lastUsedAt}>
                       {lastUsed(machine, now)}
-                    </time>
+                    </ExactTimeTip>
                   ) : (
                     lastUsed(machine, now)
                   )}
@@ -159,10 +151,10 @@ export const MachinesTable = ({
                 <TableCell
                   className={cn(
                     "text-muted-foreground max-w-56 break-words whitespace-normal",
-                    SHOWN.madeBy,
+                    SHOWN.connectedBy,
                   )}
                 >
-                  {madeByLabel(machine)}
+                  {connectorLabel(machine)}
                 </TableCell>
               </TableRow>
             ))}

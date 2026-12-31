@@ -1,10 +1,7 @@
 "use client";
 
-import { useSyncExternalStore } from "react";
-import { API_ORIGIN } from "@/lib/api-fetch";
 import { buildConnectPrompt } from "./connect-prompt";
-
-const noopSubscribe = () => () => {};
+import { useBrowserApiOrigin } from "./use-browser-api-origin";
 
 export interface ConnectPrompt {
   /** False on the server and in the first client render. */
@@ -14,19 +11,10 @@ export interface ConnectPrompt {
   prompt: string | null;
 }
 
-/**
- * The sign-in prompt for the address this browser reaches the API on. Only
- * the browser knows that address (a dev stack and a tunnel answer on the
- * address the page was opened at), so until hydration there is no prompt,
- * the server HTML matches the first client render, and nothing offers a
- * copy before it works.
- */
+/** The sign-in prompt for the address this browser reaches the API on
+ *  (`useBrowserApiOrigin`): none until hydration. */
 export const useConnectPrompt = (): ConnectPrompt => {
-  const origin = useSyncExternalStore(
-    noopSubscribe,
-    () => API_ORIGIN,
-    () => null,
-  );
+  const origin = useBrowserApiOrigin();
   return {
     hydrated: origin !== null,
     prompt: origin === null ? null : buildConnectPrompt(origin),

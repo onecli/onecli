@@ -6,8 +6,9 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // Migration `20261201134500_rename_tables_v3` gave seven tables and sixteen
-// columns new names, and `20261201185042_drop_api_keys` and
-// `20261210183914_remove_access_requests` each removed a table.
+// columns new names, and `20261201185042_drop_api_keys`,
+// `20261210183914_remove_access_requests` and
+// `20261215132058_drop_demo_sandboxes` each removed a table.
 // Raw SQL is a string, so the compiler does not notice a statement that
 // still says an old name: it fails when it runs. This fails first, on:
 //
@@ -42,8 +43,15 @@ const MIGRATIONS = "packages/db/prisma/migrations/";
 const RENAME = `${MIGRATIONS}20261201134500_rename_tables_v3/migration.sql`;
 const DROP = `${MIGRATIONS}20261201185042_drop_api_keys/migration.sql`;
 const REMOVE_ACCESS_REQUESTS = `${MIGRATIONS}20261210183914_remove_access_requests/migration.sql`;
-/** The migrations that drop a table and nothing else of note. */
-const DROPS = [DROP, REMOVE_ACCESS_REQUESTS];
+const DROP_DEMO_SANDBOXES = `${MIGRATIONS}20261215132058_drop_demo_sandboxes/migration.sql`;
+const LONG_LIVED_AGENTS = `${MIGRATIONS}20261220184750_long_lived_agents/migration.sql`;
+/** The migrations that drop a table. */
+const DROPS = [
+  DROP,
+  REMOVE_ACCESS_REQUESTS,
+  DROP_DEMO_SANDBOXES,
+  LONG_LIVED_AGENTS,
+];
 const SERVICES = `${MIGRATIONS}20261207194257_services_agent_sessions/migration.sql`;
 const SCHEMA = "packages/db/prisma/schema.prisma";
 
@@ -81,6 +89,18 @@ const NAMES_A_DROPPED_TABLE = new Map([
   ],
   [
     "packages/api/src/services/remove-access-requests-migration.pg.test.ts",
+    "the proof of the migration that drops the table",
+  ],
+  [
+    "packages/api/src/services/drop-demo-sandboxes-migration.pg.test.ts",
+    "the proof of the migration that drops the table",
+  ],
+  [
+    "packages/api/src/services/services-agent-sessions-migration.pg.test.ts",
+    "the proof of an older migration, run on the tables as they were",
+  ],
+  [
+    "packages/api/src/services/long-lived-agents-migration.pg.test.ts",
     "the proof of the migration that drops the table",
   ],
 ]);
@@ -338,7 +358,12 @@ test("the migration's renames are read", () => {
 });
 
 test("the dropped tables are read", () => {
-  assert.deepEqual(dropped, ["api_keys", "access_requests"]);
+  assert.deepEqual(dropped, [
+    "api_keys",
+    "access_requests",
+    "demo_sandboxes",
+    "agent_session_requests",
+  ]);
 });
 
 test("the Prisma schema maps nothing to a retired name", () => {
@@ -442,10 +467,10 @@ test("the check sees a dropped table, and leaves the rest alone", () => {
   assert.equal(hits("insert into api_keys (id, key) values ($1, $2)"), 1);
   assert.equal(hits("LEFT JOIN public.api_keys k ON k.user_id = u.id"), 1);
   assert.equal(hits('UPDATE "access_requests" SET "status" = $1'), 1);
-  // The table every key is stored in today, and the one that starts a
-  // session.
+  // The table every key is stored in today, and the one a session lives in.
   assert.equal(hits("SELECT id FROM managing_keys WHERE id = $1"), 0);
-  assert.equal(hits("SELECT id FROM agent_session_requests"), 0);
+  assert.equal(hits("SELECT id FROM agent_sessions"), 0);
+  assert.equal(hits("SELECT id FROM agent_session_requests"), 1);
   // The same word in code, as a value, and in a comment.
   assert.equal(hits('  api_keys: ["key"],'), 0);
   assert.equal(hits("AND c.relname LIKE 'api\\_keys%'"), 0);

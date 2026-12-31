@@ -8,14 +8,7 @@ import {
 import { toast } from "sonner";
 import { useQueryKeys } from "@/hooks/use-query-keys";
 import { firstPage } from "@/lib/api/pagination";
-import {
-  confirm,
-  create,
-  list,
-  revoke,
-  type Key,
-  type NewKey,
-} from "@/lib/api/v2-keys";
+import { create, list, revoke, type Key, type NewKey } from "@/lib/api/v2-keys";
 import { isNotFound, retryUnlessRefused } from "@/lib/screens/refusals";
 
 /**
@@ -111,13 +104,3 @@ export const useRevokeApiKey = () => {
     },
   });
 };
-
-/**
- * "Confirm it's you" (`POST /v2/session/confirmation`). The password is
- * sent once and kept nowhere: the mutation's variables are dropped with it.
- */
-export const useConfirmItsYou = () =>
-  useMutation({
-    mutationFn: (password: string) => confirm(password),
-    gcTime: 0,
-  });

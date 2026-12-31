@@ -17,10 +17,9 @@ import { buildSecretCreate } from "./secret-service";
  * transaction. The caller catches and logs any failure: a seed never fails
  * sign-up.
  *
- * The fresh bootstrap arms call this, and a build may call it for a
- * person's first vault that has no Test key left when a first call needs
- * one. The value is random, kept in memory
- * until sealed, and never returned, logged or audited.
+ * Only the fresh bootstrap arms call this. A joining member's vault and an
+ * existing account get nothing. The value is random, kept in memory until
+ * sealed, and never returned, logged or audited.
  *
  * It runs under the default transaction limit on purpose. The vault is new
  * and holds this one service, so publishing it is small, and sign-up waits on
@@ -68,7 +67,7 @@ export const seedTestKey = async (
         [],
         tx,
       ),
-    (serviceId) => ({
+    ({ id: serviceId }) => ({
       organizationId,
       workspaceId: vaultId,
       userId,

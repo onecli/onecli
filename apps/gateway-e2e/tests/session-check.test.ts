@@ -3,8 +3,9 @@ import { describe, expect } from "vitest";
 import { DOOR_ENV, DOOR_SECRET, askCheck } from "../src/api.js";
 import { decideApproval, waitForApproval } from "../src/control.js";
 import type { WorldSpec } from "../src/fixtures.js";
+import { GATEWAY_APP_URL } from "../src/gateway.js";
 import type { GatewayHandle } from "../src/gateway.js";
-import { startHeldRequest, throughProxy } from "../src/proxy.js";
+import { keepRequest, throughProxy } from "../src/proxy.js";
 import { scenario, type Cx } from "../src/scenario.js";
 
 /**
@@ -25,8 +26,6 @@ import { scenario, type Cx } from "../src/scenario.js";
  */
 
 const VALUE = "e2e-check-value-7c1d";
-const HOLD_MS = 300;
-
 const WORLD: WorldSpec = {
   withApiKey: true,
   secrets: [
@@ -165,22 +164,18 @@ describe("the gateway's check for the api", () => {
     });
     expect(upstream.requests()).toHaveLength(1);
 
-    // Needs approval: the real request is held, for the same rule.
-    const inFlight = await startHeldRequest(
-      gw.origin,
-      {
-        method: "POST",
-        url: upstream.url("/v1/send"),
-        token: cx.ids.sessionToken,
-        body: "{}",
-      },
-      HOLD_MS,
-    );
+    // Needs approval: the real request is kept for a person, for the same rule.
+    const inFlight = await keepRequest(gw.origin, {
+      method: "POST",
+      url: upstream.url("/v1/send"),
+      token: cx.ids.sessionToken,
+      body: "{}",
+    });
     const approval = await waitForApproval(gw, cx.ids.apiKey);
     expect(approval.url).toContain("/v1/send");
     expect(upstream.requests()).toHaveLength(1);
     await decideApproval(gw, cx.ids.apiKey, approval.id, "deny");
-    await inFlight.response;
+    await inFlight.collect();
 
     // No service: the real request leaves with no credential.
     const plain = await send("GET", "/other/thing");
@@ -320,6 +315,8 @@ describe("the gateway's check for the api", () => {
           name: "no-admin",
         },
         service,
+        // The session's page, the link the real refusal carries.
+        url: `${GATEWAY_APP_URL}/v/${cx.ids.vault}?session=${cx.ids.session}`,
       },
     ];
     const answers = [

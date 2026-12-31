@@ -1,6 +1,11 @@
 import { Hono } from "hono";
 import type { ApiEnv } from "../types";
 import { auth } from "../middleware/auth";
+import {
+  keyConnecting,
+  SAVE_FAILED,
+  serviceConnectReport,
+} from "../services/service-connect-report";
 import { getResourceHooks } from "../providers";
 import {
   listSecrets,
@@ -9,7 +14,11 @@ import {
   updateSecret,
   deleteSecret,
 } from "../services/secret-service";
-import { createSecretSchema, updateSecretSchema } from "../validations/secret";
+import {
+  createSecretSchema,
+  fromV1Secret,
+  updateSecretSchema,
+} from "../validations/secret";
 import {
   withAudit,
   AUDIT_ACTIONS,
@@ -46,9 +55,19 @@ export const orgSecretRoutes = () => {
       );
     }
 
+    // An organization's key is in no vault, so a 1Password reference in it
+    // is refused (`createSecret`): a source is connected to one vault.
+    const input = fromV1Secret(parsed.data);
+    const report = serviceConnectReport({
+      userId: authCtx.userId,
+      vaultId: null,
+      service: keyConnecting(input),
+    });
     const secret = await withAudit(
       () =>
-        createSecret({ organizationId: authCtx.organizationId }, parsed.data),
+        report.during(SAVE_FAILED, () =>
+          createSecret({ organizationId: authCtx.organizationId }, input),
+        ),
       (s) => ({
         organizationId: authCtx.organizationId,
         userId: authCtx.userId,
@@ -63,6 +82,7 @@ export const orgSecretRoutes = () => {
         },
       }),
     );
+    report.connected();
     return c.json(secret, 201);
   });
 
@@ -78,12 +98,13 @@ export const orgSecretRoutes = () => {
       );
     }
 
+    const input = fromV1Secret(parsed.data);
     await withAudit(
       () =>
         updateSecret(
           { organizationId: authCtx.organizationId },
           secretId,
-          parsed.data,
+          input,
           { userId: authCtx.userId },
         ),
       () => ({
@@ -91,9 +112,7 @@ export const orgSecretRoutes = () => {
         userId: authCtx.userId,
         userEmail: authCtx.userEmail,
         // A new value is a rotation.
-        action: isRotation(parsed.data)
-          ? AUDIT_ACTIONS.ROTATE
-          : AUDIT_ACTIONS.UPDATE,
+        action: isRotation(input) ? AUDIT_ACTIONS.ROTATE : AUDIT_ACTIONS.UPDATE,
         resource: AUDIT_RESOURCES.SECRET,
         source: AUDIT_SOURCE.API,
         metadata: {
