@@ -179,6 +179,7 @@ export const GOOGLE_ENABLE_APIS_URL =
     "sheets",
     "slides",
     "tasks",
+    "workspaceevents",
     "youtube",
   ]
     .map((api) => `${api}.googleapis.com`)
