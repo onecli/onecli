@@ -603,6 +603,15 @@ describe("running the connect script", () => {
     ).toHaveLength(1);
   });
 
+  it("a profile with no trailing newline keeps its last line", async () => {
+    const p = place();
+    writeFileSync(p.profile, "export EDITOR=vim");
+    expect((await run(p)).status).toBe(0);
+    expect(readFileSync(p.profile, "utf8")).toBe(
+      `export EDITOR=vim\n[ -r '${p.envFile}' ] && . '${p.envFile}'\n`,
+    );
+  });
+
   it("writes the session's id and its vault's id when both are given, and the same file without them", async () => {
     const without = place();
     expect((await run(without)).status).toBe(0);

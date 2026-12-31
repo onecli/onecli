@@ -1,3 +1,7 @@
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   afterAll,
   beforeAll,
@@ -131,6 +135,27 @@ describe("GET /cli — script shape", () => {
       'alias openclaw=\\"onecli run -- openclaw gateway run\\"',
     );
     expect(script).toContain("After that, just run: openclaw");
+  });
+
+  it("the shortcut command keeps the last line of a file with no trailing newline", async () => {
+    const { output } = runServedScript(
+      await fetchScript(`key=${KEY}&tool=openclaw`),
+    );
+    const command = output.split("\n").find((line) => line.includes(">> ~/"));
+    expect(command).toBeDefined();
+    const home = mkdtempSync(join(tmpdir(), "onecli-alias-"));
+    try {
+      const rc = join(home, command!.split(">> ~/")[1]!.trim());
+      writeFileSync(rc, "export EDITOR=vim");
+      execFileSync("sh", ["-c", command!], {
+        env: { ...process.env, HOME: home },
+      });
+      expect(readFileSync(rc, "utf8")).toBe(
+        'export EDITOR=vim\nalias openclaw="onecli run -- openclaw gateway run"\n',
+      );
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 
   it("keeps accepting legacy github-copilot without offering it anywhere new", async () => {
