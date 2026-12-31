@@ -8,9 +8,14 @@
 //!
 //! Registered as the `"gmail"` summarizer in [`super::summarizer`].
 
+use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+use base64::Engine;
+use serde_json::Value;
+
+use super::change::{safe_path, CurrentShape};
 use super::{
-    last_segment, mime, parse_json, path_segment_before, ApprovalSummary, RequestSummarizer,
-    SummaryKind, SummaryRequest, MAX_SNIPPET_LEN,
+    last_segment, mime, parse_json, path_segment_before, ApprovalSummary, ChangeHint,
+    RequestSummarizer, SummaryKind, SummaryRequest, MAX_SNIPPET_LEN,
 };
 
 pub(super) struct Gmail;
@@ -46,7 +51,7 @@ impl RequestSummarizer for Gmail {
         }
 
         if m == "POST" && base.ends_with("/drafts/send") {
-            return Some(ApprovalSummary::new("Send existing draft"));
+            return Some(send_draft(req));
         }
 
         if m == "POST" && base.ends_with("/trash") {
@@ -164,6 +169,82 @@ fn read_draft_or_thread(req: &SummaryRequest<'_>) -> Option<ApprovalSummary> {
         }
     }
     Some(s)
+}
+
+fn send_draft(req: &SummaryRequest<'_>) -> ApprovalSummary {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged, deny_unknown_fields)]
+    enum Draft {
+        Saved { id: String },
+        Updated { id: String, message: Message },
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Message {
+        raw: String,
+        thread_id: Option<String>,
+    }
+
+    let mut s = ApprovalSummary::new("Send existing draft");
+    let body = req.body.unwrap_or_default();
+    match serde_json::from_slice::<Draft>(body) {
+        Ok(Draft::Saved { id }) => {
+            s.push("Draft", &id);
+            if body.len() < super::BODY_PEEK {
+                s.change = stored_draft(req.base_path(), &id);
+            }
+        }
+        Ok(Draft::Updated { id, message }) => {
+            s.action = "Send updated draft".into();
+            s.push("Draft", id);
+            show_draft_message(&mut s, &message.raw, message.thread_id.is_some());
+            if s.kind.is_none() {
+                s.push("Note", "email contents not in preview");
+            }
+        }
+        Err(_) => s.push("Note", "email contents not in preview"),
+    }
+    s
+}
+
+fn stored_draft(base: &str, id: &str) -> Option<ChangeHint> {
+    let user = base
+        .strip_prefix("/gmail/v1/users/")?
+        .strip_suffix("/drafts/send")?;
+    let path = format!("/gmail/v1/users/{user}/drafts/{id}");
+    let plain_id = !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+    (plain_id && !user.contains('/') && safe_path(&path)).then(|| ChangeHint {
+        read_path: format!("{path}?format=raw"),
+        shape: CurrentShape::GmailDraft,
+    })
+}
+
+pub(super) fn show_stored_draft(s: &mut ApprovalSummary, body: &Value, current: &Value) {
+    if !body["id"].is_string() || body["id"] != current["id"] {
+        return;
+    }
+    if let Some(raw) = current["message"]["raw"].as_str() {
+        // Gmail assigns a threadId even to a new draft. Only reply headers indicate a reply.
+        show_draft_message(s, raw, false);
+    }
+}
+
+fn show_draft_message(s: &mut ApprovalSummary, raw: &str, has_thread_id: bool) {
+    const CONFIG: GeneralPurposeConfig =
+        GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent);
+    let mail = GeneralPurpose::new(&base64::alphabet::URL_SAFE, CONFIG)
+        .decode(raw)
+        .or_else(|_| GeneralPurpose::new(&base64::alphabet::STANDARD, CONFIG).decode(raw));
+    if let Ok(mail) = mail {
+        let before = s.details.len();
+        populate_from_mime(s, &mail, has_thread_id);
+        if s.details.len() > before {
+            s.kind = Some(SummaryKind::Email);
+        }
+    }
 }
 
 /// Map a parsed RFC822 message onto the summary's detail fields. `has_thread_id`
