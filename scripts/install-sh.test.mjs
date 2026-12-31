@@ -2,11 +2,13 @@
 // (--provision-url-env writes to $HOME/.onecli/.env with no Docker;
 // --print-resolved prints the addresses the stack would advertise), and its
 // upgrade of a database from before 3.2 (--upgrade-database and
-// --fix-gateway-data-owner, against a stub docker on PATH). Each case runs
-// against a scratch HOME, so nothing touches a real install.
+// --fix-gateway-data-owner, against a stub docker on PATH). The last tests
+// run a whole install or update, on stubs. Each case runs against a scratch
+// HOME, so nothing touches a real install.
 
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
+  existsSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -20,21 +22,23 @@ import assert from "node:assert/strict";
 
 const SCRIPT = new URL("./install.sh", import.meta.url).pathname;
 
-const run = (args, env = {}) => {
+const run = (args, env = {}, envFile) => {
   const home = mkdtempSync(join(tmpdir(), "onecli-install-test-"));
-  const result = { home, envPath: join(home, ".onecli", ".env") };
-  try {
-    result.stdout = execFileSync("sh", [SCRIPT, ...args], {
-      env: { PATH: process.env.PATH, HOME: home, ...env },
-      encoding: "utf8",
-    });
-    result.status = 0;
-  } catch (err) {
-    result.status = err.status;
-    result.stdout = err.stdout ?? "";
-    result.stderr = err.stderr ?? "";
+  if (envFile !== undefined) {
+    mkdirSync(join(home, ".onecli"));
+    writeFileSync(join(home, ".onecli", ".env"), envFile);
   }
-  return result;
+  const { status, stdout, stderr } = spawnSync("sh", [SCRIPT, ...args], {
+    env: { PATH: process.env.PATH, HOME: home, ...env },
+    encoding: "utf8",
+  });
+  return {
+    home,
+    envPath: join(home, ".onecli", ".env"),
+    status,
+    stdout,
+    stderr,
+  };
 };
 
 const readEnv = (r) => readFileSync(r.envPath, "utf8");
@@ -698,4 +702,271 @@ test("the gateway's files are checked with the target gateway image, as root", (
   assert.equal(fresh.status, 0);
   rmSync(fresh.home, { recursive: true, force: true });
   rmSync(none.bin, { recursive: true, force: true });
+});
+
+/**
+ * A PATH that runs the whole install offline. `docker` logs each call, reports
+ * a running stack when `running` (until `down`), and keeps the volumes named.
+ * The requested version's `compose pull` exits with `pullCode`, 3.1.0's with
+ * `movePullCode`, and `docker volume ls` with `lsCode`. Reading a pre-2.0
+ * volume runs the script's own command on a folder that stands in for it, then
+ * exits with `runCode` when set. The folder holds `key` in the key's file, or
+ * a folder by that name, which is there and cannot be read, when `unreadable`.
+ * With a database volume, its
+ * postgres answers `tables` (see stubDatabase) once `up` or while the old
+ * stack runs, unless `askable` is false, when only a started one answers.
+ * `curl` writes a stub compose file and exits with `curlCode` for 3.1.0's.
+ * The port tools find nothing. `steps()` lists the compose subcommands in the
+ * order they ran, 3.1.0's with a "3.1.0 " in front, the database's questions
+ * left out.
+ */
+const stubUpdate = ({
+  running,
+  pullCode = 0,
+  volumes = [],
+  tables = "t|t|t",
+  applied = 1,
+  askable = true,
+  movePullCode = 0,
+  curlCode = 0,
+  lsCode = 0,
+  key,
+  unreadable = false,
+  runCode = 0,
+}) => {
+  const bin = mkdtempSync(join(tmpdir(), "onecli-update-stub-"));
+  const data = join(bin, "data");
+  const keyFile = join(data, "secret-encryption-key");
+  mkdirSync(data);
+  if (unreadable) mkdirSync(keyFile);
+  else if (key !== undefined) writeFileSync(keyFile, key);
+  const log = join(bin, "docker.log");
+  const up = join(bin, "up");
+  const postgres = join(bin, "postgres");
+  const moved = join(bin, "moved");
+  if (running) writeFileSync(up, "");
+  if (running && askable) writeFileSync(postgres, "");
+  writeFileSync(
+    join(bin, "docker"),
+    `#!/bin/sh
+case "$*" in
+  *"exec -T postgres"*)
+    [ -f "${postgres}" ] || { echo 'service "postgres" is not running' >&2; exit 1; }
+    sql=$(cat)
+    case "$sql" in
+      *to_regclass*) if [ -f "${moved}" ]; then echo "t|t|t"; else echo "${tables}"; fi ;;
+      *_prisma_migrations*) echo "${applied}" ;;
+      *) echo 0 ;;
+    esac
+    exit 0 ;;
+esac
+case "$*" in
+  *vault-move.yml*) echo "3.1.0 $*" >> "${log}" ;;
+  *) echo "$*" >> "${log}" ;;
+esac
+case "$*" in
+  "ps -"*) [ -f "${up}" ] && echo deadbeef; exit 0 ;;
+  "volume ls"*) [ ${lsCode} -eq 0 ] || exit ${lsCode}; printf '%s\\n' ${volumes.join(" ")} ;;
+  "volume inspect"*) case " ${volumes.join(" ")} " in *" $3 "*) exit 0 ;; esac; exit 1 ;;
+  "run "*"_app-data:/data:ro"*)
+    for last in "$@"; do :; done
+    sh -c "$(printf '%s' "$last" | sed 's#/data#${data}#g')"
+    code=$?
+    [ ${runCode} -eq 0 ] || exit ${runCode}
+    exit $code ;;
+  *vault-move.yml*" pull "*) exit ${movePullCode} ;;
+  *" pull") exit ${pullCode} ;;
+  *" down"*) rm -f "${up}" "${postgres}" ;;
+  *"vault-move.mjs"*) : > "${moved}" ;;
+  *" up "*) : > "${up}"; : > "${postgres}" ;;
+esac
+exit 0
+`,
+    { mode: 0o755 },
+  );
+  writeFileSync(
+    join(bin, "curl"),
+    `#!/bin/sh
+for a in "$@"; do case "$a" in *bd105989*) [ ${curlCode} -eq 0 ] || exit ${curlCode} ;; esac; done
+while [ $# -gt 0 ]; do [ "$1" = -o ] && printf "services: {}\\n" > "$2"; shift; done
+`,
+    { mode: 0o755 },
+  );
+  for (const tool of ["lsof", "ss", "netstat"])
+    writeFileSync(join(bin, tool), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  const steps = () =>
+    readFileSync(log, "utf8")
+      .split("\n")
+      .map((line) => line.match(/^(3\.1\.0 )?compose -p \S+ -f \S+ (\S+)/))
+      .filter(Boolean)
+      .map(([, step = "", command]) => `${step}${command}`);
+  const volumeRead = () => readFileSync(log, "utf8").includes(":/data:ro");
+  return { bin, PATH: `${bin}:${process.env.PATH}`, steps, volumeRead };
+};
+
+/**
+ * A whole install or update against a stub, on top of `envFile` when given:
+ * what it did, with its scratch files gone.
+ */
+const update = ({ envFile, ...fixture }) => {
+  const stub = stubUpdate(fixture);
+  const r = run(
+    [],
+    { PATH: stub.PATH, ONECLI_BIND_HOST: "127.0.0.1" },
+    envFile,
+  );
+  const env = readEnv(r);
+  const key = env.match(/^SECRET_ENCRYPTION_KEY=(.*)$/m)?.[1];
+  const leftover = existsSync(
+    join(r.home, ".onecli", "docker-compose.vault-move.yml"),
+  );
+  const steps = stub.steps();
+  const volumeRead = stub.volumeRead();
+  rmSync(r.home, { recursive: true, force: true });
+  rmSync(stub.bin, { recursive: true, force: true });
+  return { ...r, key, leftover, steps, volumeRead };
+};
+
+test("a failed pull exits before it stops a running install", () => {
+  const r = update({ running: true, pullCode: 1 });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /Failed to pull OneCLI images/);
+  assert.match(r.stderr, /Your running OneCLI was not stopped/);
+  assert.deepEqual(r.steps, ["pull"]);
+});
+
+test("a failed pull with nothing running does not speak of a running install", () => {
+  const r = update({ running: false, pullCode: 1 });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /Failed to pull OneCLI images/);
+  assert.doesNotMatch(r.stderr, /not stopped/);
+  assert.deepEqual(r.steps, ["pull"]);
+});
+
+test("an update pulls, then stops the running stack, then starts it", () => {
+  const r = update({ running: true });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.steps, ["pull", "down", "up"]);
+});
+
+test("an update with a current database checks it after the stop, and fetches no 3.1.0", () => {
+  const r = update({ running: true, volumes: ["onecli_pgdata"] });
+  assert.equal(r.status, 0, r.stderr);
+  // The first `up` is the database alone, for the check.
+  assert.deepEqual(r.steps, ["pull", "down", "up", "up"]);
+});
+
+const OLD_DATABASE = {
+  running: true,
+  volumes: ["onecli_pgdata"],
+  tables: "t|f|f",
+  applied: 0,
+};
+
+test("an update from before 3.2 has every image before it stops anything", () => {
+  const r = update(OLD_DATABASE);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.steps, [
+    "pull",
+    "3.1.0 pull",
+    "down",
+    "up",
+    "3.1.0 up",
+    "3.1.0 exec",
+    "3.1.0 down",
+    "up",
+  ]);
+  assert.ok(!r.leftover);
+});
+
+test("failing to fetch 3.1.0 leaves an install from before 3.2 running", () => {
+  for (const failure of [{ movePullCode: 1 }, { curlCode: 22 }]) {
+    const r = update({ ...OLD_DATABASE, ...failure });
+    assert.equal(r.status, 1, JSON.stringify(failure));
+    assert.match(r.stderr, /Failed to (pull|download) the .*3\.1\.0/);
+    assert.match(r.stderr, /Your running OneCLI was not stopped/);
+    assert.ok(!r.steps.includes("down"), r.steps.join());
+    assert.ok(!r.leftover);
+  }
+});
+
+test("a database that cannot be asked before the stop is asked after it", () => {
+  const r = update({ ...OLD_DATABASE, askable: false });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.steps, [
+    "pull",
+    "down",
+    "up",
+    "3.1.0 pull",
+    "3.1.0 up",
+    "3.1.0 exec",
+    "3.1.0 down",
+    "up",
+  ]);
+  assert.doesNotMatch(r.stderr, /not running/);
+});
+
+test("an unreadable pre-2.0 key stops the update before anything else changes", () => {
+  const r = update({
+    ...OLD_DATABASE,
+    volumes: ["onecli_pgdata", "onecli_app-data"],
+    runCode: 125,
+  });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /No new key was made/);
+  assert.match(r.stderr, /Your running OneCLI was not stopped/);
+  assert.equal(r.key, undefined);
+  assert.deepEqual(r.steps, []);
+});
+
+const FAKE_KEY = Buffer.alloc(32, 9).toString("base64");
+
+test("a pre-2.0 volume's encryption key is carried over, and never printed", () => {
+  const r = update({ volumes: ["onecli_app-data"], key: `${FAKE_KEY}\n` });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.key, FAKE_KEY);
+  assert.ok(!(r.stdout + r.stderr).includes(FAKE_KEY));
+});
+
+test("a new encryption key is made only when no volume holds one", () => {
+  for (const [volumes, reads, key] of [
+    [["onecli_app-data"], true],
+    // An empty file is no key: those images made a new one over it too.
+    [["onecli_app-data"], true, ""],
+    [["old_onecli_app-data"], false],
+    [[], false],
+  ]) {
+    const r = update({ volumes, key });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(Buffer.from(r.key, "base64").length, 32);
+    assert.equal(r.volumeRead, reads, volumes.join());
+  }
+});
+
+test("a volume that could not be read stops the install and writes no key", () => {
+  for (const fixture of [
+    { volumes: ["onecli_app-data"], runCode: 125 },
+    { volumes: ["onecli_app-data"], unreadable: true },
+    // The key came out before the failure: still not a key to trust.
+    { volumes: ["onecli_app-data"], key: FAKE_KEY, runCode: 1 },
+    { lsCode: 1 },
+  ]) {
+    const r = update(fixture);
+    assert.equal(r.status, 1, JSON.stringify(fixture));
+    assert.match(r.stderr, /Could not check the Docker volume onecli_app-data/);
+    assert.ok(!(r.stdout + r.stderr).includes(FAKE_KEY));
+    assert.equal(r.key, undefined);
+    assert.deepEqual(r.steps, []);
+  }
+});
+
+test("an encryption key already in the .env is kept, and the volume not read", () => {
+  const r = update({
+    volumes: ["onecli_app-data"],
+    key: `${FAKE_KEY}\n`,
+    envFile: "SECRET_ENCRYPTION_KEY=kept\n",
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.key, "kept");
+  assert.ok(!r.volumeRead);
 });

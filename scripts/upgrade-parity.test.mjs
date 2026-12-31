@@ -64,3 +64,11 @@ test("the door-mismatch probe uses a docker ps template that actually works", ()
     "index .Labels is a runtime error in docker ps templates",
   );
 });
+
+test("both doors read a pre-2.0 encryption key with the same command", () => {
+  const command = read("scripts/setup/detect.mjs").match(
+    /const READ_LEGACY_KEY =\s*'([^']+)'/,
+  )?.[1];
+  assert.ok(command, "READ_LEGACY_KEY not found in detect.mjs");
+  assert.ok(read("scripts/install.sh").includes(`sh -c '${command}'`));
+});

@@ -55,11 +55,13 @@ const run = (t, { script, args = [], envPath, content, choice }) => {
   writeFileSync(join(root, "scripts/setup/ui.mjs"), UI);
   mkdirSync(join(root, "docker"));
   mkdirSync(join(root, "bin"));
-  // Docker answers that it is up and refuses the rest, so a run that gets past
-  // the env file ends at its first real use of docker.
-  writeFileSync(join(root, "bin/docker"), '#!/bin/sh\n[ "$1" = info ]\n', {
-    mode: 0o755,
-  });
+  // Docker answers that it is up and has no volumes, and refuses the rest, so
+  // a run that gets past the env file ends at its first real use of docker.
+  writeFileSync(
+    join(root, "bin/docker"),
+    '#!/bin/sh\n[ "$1" = info ] || [ "$1 $2" = "volume ls" ]\n',
+    { mode: 0o755 },
+  );
   const path = join(root, envPath);
   writeFileSync(path, content);
   const r = spawnSync(process.execPath, [join(root, script), ...args], {

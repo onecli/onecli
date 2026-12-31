@@ -190,6 +190,94 @@ test("a set database password is never replaced", async () => {
   rmSync(dir, { recursive: true, force: true });
 });
 
+/**
+ * Run `body` with a `docker` on PATH that lists the given volumes, answers
+ * `docker run` with `key` and `runCode`, and logs each call. `lsCode` is how
+ * listing the volumes exits.
+ */
+const withDocker = async (
+  { volumes = [], key = "", runCode = 0, lsCode = 0 },
+  body,
+) => {
+  const bin = mkdtempSync(join(tmpdir(), "onecli-docker-stub-"));
+  const log = join(bin, "calls.log");
+  writeFileSync(
+    join(bin, "docker"),
+    `#!/bin/sh
+echo "$*" >> "${log}"
+case "$1" in
+  volume) [ ${lsCode} -eq 0 ] || exit ${lsCode}; printf '%s\\n' ${volumes.join(" ")} ;;
+  run) printf '%s\\n' "${key}"; exit ${runCode} ;;
+esac
+`,
+    { mode: 0o755 },
+  );
+  const path = process.env.PATH;
+  process.env.PATH = `${bin}:${path}`;
+  try {
+    await body(() => readFileSync(log, "utf8"));
+  } finally {
+    process.env.PATH = path;
+    rmSync(bin, { recursive: true, force: true });
+  }
+};
+
+const keylessEnv = () => {
+  const made = makeEnv();
+  writeFileSync(made.env.path, SEED.replace(/^SECRET_ENCRYPTION_KEY=.*\n/, ""));
+  const env = new EnvFile(made.env.path, { label: "steps.test" });
+  assert.equal(env.get("SECRET_ENCRYPTION_KEY"), undefined);
+  return { dir: made.dir, env };
+};
+
+test("setup carries over the encryption key a pre-2.0 volume holds", async () => {
+  const key = Buffer.alloc(32, 9).toString("base64");
+  await withDocker({ volumes: ["onecli_app-data"], key }, async () => {
+    const { dir, env } = keylessEnv();
+    await provisionEnv(env, { bind: "127.0.0.1" });
+    assert.equal(env.get("SECRET_ENCRYPTION_KEY"), key);
+    rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+test("setup makes a key when the volume holds none, or there is no volume", async () => {
+  for (const volumes of [["onecli_app-data"], ["old_onecli_app-data"]])
+    await withDocker({ volumes }, async (calls) => {
+      const { dir, env } = keylessEnv();
+      await provisionEnv(env, { bind: "127.0.0.1" });
+      const made = env.get("SECRET_ENCRYPTION_KEY");
+      assert.equal(Buffer.from(made, "base64").length, 32);
+      assert.equal(/^run /m.test(calls()), volumes[0] === "onecli_app-data");
+      rmSync(dir, { recursive: true, force: true });
+    });
+});
+
+test("setup stops, writing no key, when the volume could not be read", async () => {
+  const key = Buffer.alloc(32, 9).toString("base64");
+  for (const fixture of [
+    { volumes: ["onecli_app-data"], runCode: 125 },
+    // The key came out before the failure: still not a key to trust.
+    { volumes: ["onecli_app-data"], key, runCode: 1 },
+    { lsCode: 1 },
+  ])
+    await withDocker(fixture, async () => {
+      const { dir, env } = keylessEnv();
+      const before = readFileSync(env.path, "utf8");
+      await assert.rejects(
+        () => provisionEnv(env, { bind: "127.0.0.1" }),
+        (err) => {
+          assert.equal(err.name, "SetupError");
+          assert.match(err.message, /Could not check the Docker volume/);
+          assert.ok(![err.message, ...err.hints].join().includes(key));
+          return true;
+        },
+      );
+      assert.equal(env.get("SECRET_ENCRYPTION_KEY"), undefined);
+      assert.equal(readFileSync(env.path, "utf8"), before);
+      rmSync(dir, { recursive: true, force: true });
+    });
+});
+
 // The comments setup writes hold apostrophes, so one unclosed quote above them
 // used to swallow the secrets between: setup made new ones and printed the old.
 test("an unclosed quote above a file setup wrote hides none of its secrets", async () => {
