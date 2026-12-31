@@ -280,6 +280,9 @@ pub fn refusal_response(refusal: Refusal) -> Response<axum::body::Body> {
 pub async fn serve(
     upgraded: hyper::upgrade::Upgraded,
     mut upstream: TcpStream,
+    // Marked by the client's socket, under any TLS the client reached the
+    // gateway with. The upstream has none of the gateway's TLS to look under.
+    activity: &relay::Activity,
     proxy_ctx: &ProxyContext,
     host: &str,
     pool: &sqlx::PgPool,
@@ -303,7 +306,7 @@ pub async fn serve(
     };
 
     tokio::select! {
-        outcome = relay::relay(&mut client, &mut upstream, relay::IDLE_TIMEOUT, &meter) => {
+        outcome = relay::relay(&mut client, &mut upstream, relay::IDLE_TIMEOUT, activity, &meter) => {
             match outcome {
                 Ok(()) => info!(
                     host = %host,

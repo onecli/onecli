@@ -52,6 +52,7 @@ use cache::CacheStore;
 use context::auth::AuthUser;
 use proxy::connect::PolicyEngineExt as _;
 use proxy::connect::{self, AppConnectionResult, ConnectError, PolicyEngine};
+use proxy::relay;
 
 /// Pause before retrying a failed `accept`, so a persistent error (a truly
 /// exhausted fd table) cannot spin the loop at full tilt.
@@ -536,7 +537,7 @@ impl GatewayServer {
                         let hop = Hop::Plain {
                             session_token_refused: refuse_session_token_on_plain,
                         };
-                        if let Err(e) = handle_connection(
+                        if let Err(e) = handle_plain_connection(
                             stream,
                             peer_addr,
                             hop,
@@ -1141,22 +1142,19 @@ async fn serve_tls(
             }
         },
     };
-    let handshake = tokio::time::timeout(hop::CLIENT_HELLO_TIMEOUT, start.into_stream(config));
-    let tls = match handshake.await {
-        Ok(Ok(tls)) => tls,
-        Ok(Err(e)) => {
-            debug!(peer = %peer_addr, error = %e, "TLS handshake failed");
-            return;
-        }
-        Err(_) => {
-            debug!(peer = %peer_addr, "TLS handshake took too long");
-            return;
-        }
-    };
     match lane {
         hop::Lane::Proxy => {
+            let activity = Arc::default();
+            let start = tokio_rustls::StartHandshake::from_parts(
+                start.accepted,
+                relay::Watched::new(start.io, Arc::clone(&activity)),
+            );
+            let Some(tls) = finish_handshake(start, config, peer_addr).await else {
+                return;
+            };
             if let Err(e) = handle_connection(
                 tls,
+                activity,
                 peer_addr,
                 Hop::Tls,
                 forwarded::Listener::Main,
@@ -1169,9 +1167,49 @@ async fn serve_tls(
             }
         }
         hop::Lane::PostgresPublic | hop::Lane::PostgresOwn => {
-            postgres.serve_tls(tls, peer_addr).await;
+            if let Some(tls) = finish_handshake(start, config, peer_addr).await {
+                postgres.serve_tls(tls, peer_addr).await;
+            }
         }
     }
+}
+
+/// The rest of a TLS handshake whose ClientHello was read. `None` when it
+/// failed or took too long, which is logged here.
+async fn finish_handshake<IO>(
+    start: tokio_rustls::StartHandshake<IO>,
+    config: Arc<rustls::ServerConfig>,
+    peer_addr: SocketAddr,
+) -> Option<tokio_rustls::server::TlsStream<IO>>
+where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    match tokio::time::timeout(hop::CLIENT_HELLO_TIMEOUT, start.into_stream(config)).await {
+        Ok(Ok(tls)) => Some(tls),
+        Ok(Err(e)) => {
+            debug!(peer = %peer_addr, error = %e, "TLS handshake failed");
+            None
+        }
+        Err(_) => {
+            debug!(peer = %peer_addr, "TLS handshake took too long");
+            None
+        }
+    }
+}
+
+/// [`handle_connection`] for a connection that arrives without TLS of ours:
+/// its socket is watched as it is.
+async fn handle_plain_connection(
+    stream: TcpStream,
+    peer_addr: SocketAddr,
+    hop: Hop,
+    listener: forwarded::Listener,
+    state: GatewayState,
+    router: Router,
+) -> Result<()> {
+    let activity = Arc::default();
+    let stream = relay::Watched::new(stream, Arc::clone(&activity));
+    handle_connection(stream, activity, peer_addr, hop, listener, state, router).await
 }
 
 /// Accept connections until shutdown, serving each on its own task under a
@@ -1218,7 +1256,8 @@ async fn serve_forwarded(
                 session_token_refused,
             };
             let listener = forwarded::Listener::Forwarded;
-            if let Err(e) = handle_connection(stream, peer_addr, hop, listener, state, router).await
+            if let Err(e) =
+                handle_plain_connection(stream, peer_addr, hop, listener, state, router).await
             {
                 warn!(peer = %peer_addr, error = ?e, "forwarded port: connection error");
             }
@@ -1238,7 +1277,8 @@ async fn serve_internal(listener: TcpListener, state: GatewayState, router: Rout
                 session_token_refused: true,
             };
             let listener = forwarded::Listener::Internal;
-            if let Err(e) = handle_connection(stream, peer_addr, hop, listener, state, router).await
+            if let Err(e) =
+                handle_plain_connection(stream, peer_addr, hop, listener, state, router).await
             {
                 warn!(peer = %peer_addr, error = ?e, "internal port: connection error");
             }
@@ -1273,7 +1313,7 @@ async fn serve_tls_ended(
                 Some(_) => {
                     let listener = forwarded::Listener::Main;
                     if let Err(e) =
-                        handle_connection(stream, peer_addr, Hop::Tls, listener, state, router)
+                        handle_plain_connection(stream, peer_addr, Hop::Tls, listener, state, router)
                             .await
                     {
                         warn!(peer = %peer_addr, error = ?e, "TLS-ended port: connection error");
@@ -1374,8 +1414,13 @@ fn is_postgres_opening(byte: u8) -> bool {
 /// Uses a `service_fn` wrapper that intercepts CONNECT requests before they reach
 /// the Axum router (CONNECT URIs like `host:port` don't match Axum's path-based routing).
 /// All other HTTP routes (vault API, healthz, etc.) go through the Axum router.
+///
+/// `activity` is marked by the socket under `stream` and travels with each
+/// request: a connection becomes at most one tunnel or WebSocket, whose relay
+/// asks it whether bytes still move.
 async fn handle_connection<S>(
     stream: S,
+    activity: Arc<relay::Activity>,
     peer_addr: SocketAddr,
     hop: Hop,
     listener: forwarded::Listener,
@@ -1392,9 +1437,10 @@ where
         .title_case_headers(true)
         .serve_connection(
             io,
-            service_fn(move |req: Request<Incoming>| {
+            service_fn(move |mut req: Request<Incoming>| {
                 let state = state.clone();
                 let router = router.clone();
+                req.extensions_mut().insert(Arc::clone(&activity));
                 async move {
                     let address_form = req.method() != Method::CONNECT
                         && !is_http_proxy_request(&req)
@@ -1481,10 +1527,13 @@ where
 /// On the plain port the proxy credential is sent in the clear. The same
 /// handler serves the TLS hop.
 async fn handle_connect(
-    req: Request<Incoming>,
+    mut req: Request<Incoming>,
     peer_addr: SocketAddr,
     state: GatewayState,
 ) -> Result<Response<axum::body::Body>, anyhow::Error> {
+    // Put there by `handle_connection`.
+    let activity: Arc<relay::Activity> = req.extensions_mut().remove().unwrap_or_default();
+
     // First, before the token: the host judged and the host dialed both come
     // from this one parse (see `common::proxy_target`), never the raw string.
     let target = req
@@ -1653,6 +1702,7 @@ async fn handle_connect(
                             proxy::tunnel::serve(
                                 upgraded,
                                 upstream,
+                                &activity,
                                 &proxy_ctx,
                                 &host,
                                 &state.policy_engine.pool,
@@ -1662,6 +1712,7 @@ async fn handle_connect(
                         Session::Mitm => {
                             let result = proxy::mitm::mitm(
                                 upgraded,
+                                activity,
                                 &host,
                                 &ca,
                                 http_client,
@@ -2453,6 +2504,10 @@ async fn handle_address_form(
 pub use common::util::strip_port;
 
 // ── Tests ───────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+#[path = "client_activity_tests.rs"]
+mod client_activity_tests;
 
 #[cfg(test)]
 mod tests {

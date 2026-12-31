@@ -7,10 +7,14 @@
 //! other does not.
 
 use std::future::Future;
+use std::io::IoSlice;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 // tokio's, not std's: the same clock `timeout` runs on, so a paused test
 // clock advances both together.
 use tokio::time::Instant;
@@ -47,31 +51,112 @@ impl Meter {
     }
 }
 
-/// When either direction last moved a byte. Shared by the two copies so each
-/// can tell "I am quiet" from "the pipe is quiet".
-struct Activity {
+/// When the pipe last moved a byte, in either direction. Shared by the two
+/// copies, so each can tell "I am quiet" from "the pipe is quiet", and by the
+/// [`Watched`] sockets under the pipe's TLS, which see bytes move while the
+/// relay only waits.
+#[derive(Debug)]
+pub struct Activity {
     started: Instant,
     last_ms: AtomicU64,
 }
 
-impl Activity {
-    fn new() -> Self {
+impl Default for Activity {
+    fn default() -> Self {
         Self {
             started: Instant::now(),
             last_ms: AtomicU64::new(0),
         }
     }
+}
 
+impl Activity {
     fn touch(&self) {
         // u64 millis is 584 million years; the cast cannot truncate.
         self.last_ms
             .store(self.started.elapsed().as_millis() as u64, Ordering::Relaxed);
     }
 
-    fn idle_for(&self) -> Duration {
+    /// How long ago the last byte moved.
+    #[must_use]
+    pub fn idle_for(&self) -> Duration {
         self.started
             .elapsed()
             .saturating_sub(Duration::from_millis(self.last_ms.load(Ordering::Relaxed)))
+    }
+}
+
+/// A socket that marks `activity` whenever bytes cross it.
+///
+/// It goes UNDER a TLS layer. TLS takes a whole record from the relay at once
+/// and sends it while the relay waits in `flush`, and hands a record up only
+/// once all of it is in. Seen from above, a peer that needs longer than the
+/// idle time for one record looks silent in both cases.
+#[derive(Debug)]
+pub struct Watched<IO> {
+    io: IO,
+    activity: Arc<Activity>,
+}
+
+impl<IO> Watched<IO> {
+    pub fn new(io: IO, activity: Arc<Activity>) -> Self {
+        Self { io, activity }
+    }
+
+    fn mark(&self, written: Poll<std::io::Result<usize>>) -> Poll<std::io::Result<usize>> {
+        if matches!(written, Poll::Ready(Ok(n)) if n > 0) {
+            self.activity.touch();
+        }
+        written
+    }
+}
+
+impl<IO: AsyncRead + Unpin> AsyncRead for Watched<IO> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let read = Pin::new(&mut self.io).poll_read(cx, buf);
+        if buf.filled().len() > before {
+            self.activity.touch();
+        }
+        read
+    }
+}
+
+impl<IO: AsyncWrite + Unpin> AsyncWrite for Watched<IO> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let written = Pin::new(&mut self.io).poll_write(cx, buf);
+        self.mark(written)
+    }
+
+    // Passed on, not left to the default: TLS sends its records in one
+    // vectored write, and the default would send them one at a time.
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let written = Pin::new(&mut self.io).poll_write_vectored(cx, bufs);
+        self.mark(written)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
     }
 }
 
@@ -83,10 +168,13 @@ impl Activity {
 /// ends), and the other direction keeps going until it ends on its own. An
 /// error in either direction ends the relay at once: the caller drops the
 /// streams, which closes what is left.
+///
+/// `activity` is the clock the [`Watched`] sockets under these streams mark.
 pub async fn relay<C, S>(
     client: &mut C,
     server: &mut S,
     idle: Duration,
+    activity: &Activity,
     meter: &Meter,
 ) -> std::io::Result<()>
 where
@@ -95,11 +183,12 @@ where
 {
     let (client_read, client_write) = tokio::io::split(client);
     let (server_read, server_write) = tokio::io::split(server);
-    let activity = Activity::new();
+    // Older than this pipe when a socket under it is: the idle time starts now.
+    activity.touch();
 
     tokio::try_join!(
-        copy_direction(client_read, server_write, idle, &activity, &meter.to_server),
-        copy_direction(server_read, client_write, idle, &activity, &meter.to_client),
+        copy_direction(client_read, server_write, idle, activity, &meter.to_server),
+        copy_direction(server_read, client_write, idle, activity, &meter.to_client),
     )?;
     Ok(())
 }
@@ -137,6 +226,10 @@ where
                 }
                 // A peer that takes its bytes slowly is still using the pipe.
                 activity.touch();
+                // Counted as taken, so a piece cut short still counts what
+                // went. A TLS writer has taken bytes once they are in its
+                // buffer, which can be before they are on the wire.
+                moved.fetch_add(taken as u64, Ordering::Relaxed);
                 rest = &rest[taken..];
             }
             // A TLS writer holds bytes it was given until flushed; without this the
@@ -149,7 +242,6 @@ where
             return Ok(());
         };
         written?;
-        moved.fetch_add(n as u64, Ordering::Relaxed);
         activity.touch();
     }
     // EOF: pass the half-close on. Best effort: a peer that has already
@@ -180,11 +272,24 @@ async fn unless_idle<F: Future>(step: F, idle: Duration, activity: &Activity) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::pin::Pin;
-    use std::task::{Context, Poll};
-    use tokio::io::duplex;
+    use std::io::{Read, Write};
+    use tokio::io::{duplex, BufStream, DuplexStream};
 
     const IDLE: Duration = Duration::from_secs(5);
+
+    /// The relay over streams with no socket under them to watch.
+    async fn relay<C, S>(
+        client: &mut C,
+        server: &mut S,
+        idle: Duration,
+        meter: &Meter,
+    ) -> std::io::Result<()>
+    where
+        C: AsyncRead + AsyncWrite + Unpin,
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        super::relay(client, server, idle, &Activity::default(), meter).await
+    }
 
     /// Two duplex pairs: the relay sits between `client_far`/`server_far`'s
     /// near ends; the test speaks from the far ends.
@@ -381,6 +486,22 @@ mod tests {
         }
     }
 
+    /// The part of a piece a peer took before it stopped is in the count,
+    /// though the piece never went out whole.
+    #[tokio::test(start_paused = true)]
+    async fn counts_what_a_peer_took_before_it_stopped_reading() {
+        let (mut client_near, mut client_far) = duplex(64 * 1024);
+        let (mut server_near, _server_never_reads) = duplex(16);
+        let meter = Meter::default();
+        client_far.write_all(&[b'x'; 200]).await.unwrap();
+
+        relay(&mut client_near, &mut server_near, IDLE, &meter)
+            .await
+            .expect("idle is a clean end");
+        assert_eq!(meter.to_server(), 16);
+        assert_eq!(meter.to_client(), 0);
+    }
+
     /// A message that arrives when the idle time is nearly over still gets
     /// through to a peer that is slow to take it, even one with no room for
     /// its first byte yet.
@@ -509,5 +630,190 @@ mod tests {
         .await
         .expect("the relay gave up on the stuck close")
         .expect("idle is a clean end");
+    }
+
+    type NearTls = tokio_rustls::client::TlsStream<Watched<DuplexStream>>;
+    type FarTls = tokio_rustls::server::TlsStream<DuplexStream>;
+
+    /// The relay's end of a TLS connection and the peer's, over a pipe that
+    /// holds 16 bytes, and the clock the pipe marks.
+    async fn tls_to_a_peer() -> (NearTls, FarTls, Arc<Activity>) {
+        use rustls::pki_types::{pem::PemObject as _, CertificateDer, ServerName};
+        const HOST: &str = "peer.example.com";
+
+        ca::install_crypto_provider();
+        let dir = std::env::temp_dir().join(format!("onecli-relay-{}", uuid::Uuid::new_v4()));
+        let authority = ca::CertificateAuthority::load_or_generate(&dir)
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from_pem_slice(authority.ca_cert_pem().as_bytes()).unwrap())
+            .unwrap();
+        let config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+
+        let mut accepts = (*authority.server_config_for_host(HOST).unwrap()).clone();
+        // Sent after the handshake, when nobody reads this narrow pipe yet.
+        accepts.send_tls13_tickets = 0;
+
+        let activity = Arc::default();
+        let (near, far) = duplex(16);
+        let (near, far) = tokio::join!(
+            tokio_rustls::TlsConnector::from(Arc::new(config)).connect(
+                ServerName::try_from(HOST).unwrap(),
+                Watched::new(near, Arc::clone(&activity)),
+            ),
+            tokio_rustls::TlsAcceptor::from(Arc::new(accepts)).accept(far),
+        );
+        (near.unwrap(), far.unwrap(), activity)
+    }
+
+    /// A TLS peer that takes one record a few bytes at a time gets all of it.
+    /// The record left the relay in one write, so only the socket under the
+    /// TLS can tell this peer from one that stopped reading.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_tls_reader_gets_the_whole_record() {
+        let (mut client_near, mut client_far) = duplex(64 * 1024);
+        let (mut server_near, mut server_far, activity) = tls_to_a_peer().await;
+        let meter = Meter::default();
+
+        let relayed = super::relay(&mut client_near, &mut server_near, IDLE, &activity, &meter);
+        let traffic = async {
+            client_far.write_all(&[b'x'; 160]).await.unwrap();
+            let (socket, session) = server_far.get_mut();
+            let mut got = Vec::new();
+            while got.len() < 160 {
+                tokio::time::sleep(IDLE / 2).await;
+                let mut piece = [0u8; 16];
+                let n = socket.read(&mut piece).await.unwrap();
+                assert_ne!(n, 0, "closed with {} of 160 bytes through", got.len());
+                session.read_tls(&mut &piece[..n]).unwrap();
+                session.process_new_packets().unwrap();
+                // `WouldBlock` until the record is whole.
+                let _ = session.reader().read_to_end(&mut got);
+            }
+            assert_eq!(got, [b'x'; 160]);
+        };
+        tokio::select! {
+            biased;
+            () = traffic => {}
+            _ = relayed => panic!("the relay gave up on a peer that was still reading"),
+        }
+    }
+
+    /// The same record the other way: a TLS peer that sends it a few bytes at
+    /// a time is not silent, though nothing can be read until it is whole.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_tls_sender_gets_its_whole_record_through() {
+        let (mut client_near, mut client_far) = duplex(64 * 1024);
+        let (mut server_near, mut server_far, activity) = tls_to_a_peer().await;
+        let meter = Meter::default();
+
+        let relayed = super::relay(&mut client_near, &mut server_near, IDLE, &activity, &meter);
+        let traffic = async {
+            let (socket, session) = server_far.get_mut();
+            session.writer().write_all(&[b'x'; 160]).unwrap();
+            let mut record = Vec::new();
+            while session.wants_write() {
+                session.write_tls(&mut record).unwrap();
+            }
+            for piece in record.chunks(16) {
+                tokio::time::sleep(IDLE / 2).await;
+                socket.write_all(piece).await.unwrap();
+            }
+            let mut got = [0u8; 160];
+            client_far.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, [b'x'; 160]);
+        };
+        tokio::select! {
+            biased;
+            () = traffic => {}
+            _ = relayed => panic!("the relay gave up on a peer that was still sending"),
+        }
+    }
+
+    /// A TLS peer that takes some of a record and then stops is given up on
+    /// one idle spell after the last byte it took, and no later.
+    #[tokio::test(start_paused = true)]
+    async fn a_tls_peer_that_stops_reading_is_closed_after_the_idle_time() {
+        let (mut client_near, mut client_far) = duplex(64 * 1024);
+        let (mut server_near, mut server_far, activity) = tls_to_a_peer().await;
+        let meter = Meter::default();
+        client_far.write_all(&[b'x'; 160]).await.unwrap();
+
+        let relayed = async {
+            super::relay(&mut client_near, &mut server_near, IDLE, &activity, &meter)
+                .await
+                .expect("idle is a clean end");
+            Instant::now()
+        };
+        let reads_once = async {
+            tokio::time::sleep(IDLE / 2).await;
+            let taken = server_far.get_mut().0.read(&mut [0u8; 16]).await.unwrap();
+            assert_ne!(taken, 0);
+            Instant::now()
+        };
+        let (closed, last_read) =
+            tokio::time::timeout(IDLE * 10, async { tokio::join!(relayed, reads_once) })
+                .await
+                .expect("the relay gave up on the stuck peer");
+        let waited = closed - last_read;
+        assert!(waited >= IDLE, "closed after {waited:?}, before idle");
+        assert!(
+            waited < IDLE * 2,
+            "closed after {waited:?}, long after idle"
+        );
+        assert_eq!(meter.to_server(), 160, "the TLS writer took all of it");
+    }
+
+    /// A plain write under a buffer is marked as a vectored one is.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_reader_behind_a_buffer_gets_the_whole_message() {
+        let (mut client_near, mut client_far) = duplex(64 * 1024);
+        let (server_near, mut server_far) = duplex(16);
+        let activity = Arc::default();
+        let mut server_near = BufStream::new(Watched::new(server_near, Arc::clone(&activity)));
+        let meter = Meter::default();
+
+        let relayed = super::relay(&mut client_near, &mut server_near, IDLE, &activity, &meter);
+        let traffic = async {
+            client_far.write_all(&[b'x'; 160]).await.unwrap();
+            for _ in 0..10 {
+                tokio::time::sleep(IDLE / 2).await;
+                server_far.read_exact(&mut [0u8; 16]).await.unwrap();
+            }
+            client_far.shutdown().await.unwrap();
+            server_far.shutdown().await.unwrap();
+        };
+        let (result, ()) =
+            tokio::time::timeout(IDLE * 10, async { tokio::join!(relayed, traffic) })
+                .await
+                .expect("every byte arrived");
+        result.expect("relay ends cleanly");
+        assert_eq!(meter.to_server(), 160);
+    }
+
+    /// A clock older than the pipe does not cost the pipe any idle time: a
+    /// connection can wait a long while before it becomes a tunnel.
+    #[tokio::test(start_paused = true)]
+    async fn the_idle_time_starts_with_the_relay_not_with_the_clock() {
+        let (mut client_near, _client_far, mut server_near, _server_far) = pipes();
+        let activity = Activity::default();
+        tokio::time::sleep(IDLE * 3).await;
+
+        let started = Instant::now();
+        super::relay(
+            &mut client_near,
+            &mut server_near,
+            IDLE,
+            &activity,
+            &Meter::default(),
+        )
+        .await
+        .expect("idle is a clean end");
+        assert!(started.elapsed() >= IDLE);
     }
 }
