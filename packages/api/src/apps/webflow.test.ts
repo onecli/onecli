@@ -162,3 +162,83 @@ describe("webflow code exchange", () => {
     ).rejects.toThrow(/^Webflow token exchange failed: 400/);
   });
 });
+
+describe("webflow sites", () => {
+  const person = {
+    email: "sam@acme.example",
+    username: "sam@acme.example",
+    name: "Sam Lee",
+  };
+
+  const exchangeWith = async (sites: () => Response) => {
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      switch (String(input)) {
+        case "https://api.webflow.com/oauth/access_token":
+          return Response.json({ access_token: "tok-1" });
+        case "https://api.webflow.com/v2/token/authorized_by":
+          return Response.json({
+            email: "sam@acme.example",
+            firstName: "Sam",
+            lastName: "Lee",
+          });
+        case "https://api.webflow.com/v2/sites":
+          return sites();
+        default:
+          return new Response("unexpected", { status: 500 });
+      }
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const result = await method.exchangeCode({
+      appCredentials: creds,
+      callbackParams: { code: "code-1" },
+      redirectUri: REDIRECT,
+    });
+    expect(result.credentials.access_token).toBe("tok-1");
+    return { metadata: result.metadata, fetchMock };
+  };
+
+  it("saves the one site picked, and its name", async () => {
+    const { metadata, fetchMock } = await exchangeWith(() =>
+      Response.json({ sites: [{ id: "site-a", displayName: "Acme" }] }),
+    );
+    expect(metadata).toEqual({
+      ...person,
+      siteIds: ["site-a"],
+      workspaceName: "Acme",
+    });
+    expect(fetchMock.mock.calls[2]?.[1]?.headers).toEqual({
+      Authorization: "Bearer tok-1",
+    });
+  });
+
+  it("saves several sites sorted, each once, under one short name", async () => {
+    const { metadata } = await exchangeWith(() =>
+      Response.json({
+        sites: [
+          { id: "site-b", displayName: "Acme" },
+          { id: "site-a", displayName: "Side project" },
+          { id: "site-b", displayName: "Acme" },
+        ],
+      }),
+    );
+    expect(metadata).toEqual({
+      ...person,
+      siteIds: ["site-a", "site-b"],
+      workspaceName: "Side project and 1 more",
+    });
+  });
+
+  it.each([
+    ["an empty list", () => Response.json({ sites: [] })],
+    ["an error status", () => new Response("nope", { status: 403 })],
+    ["a body that is not JSON", () => new Response("<html>")],
+    [
+      "a thrown fetch",
+      () => {
+        throw new TypeError("fetch failed");
+      },
+    ],
+  ])("still signs in, with no sites, on %s", async (_name, answer) => {
+    expect((await exchangeWith(answer)).metadata).toEqual(person);
+  });
+});

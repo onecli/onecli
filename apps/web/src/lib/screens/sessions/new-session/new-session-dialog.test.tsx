@@ -749,6 +749,11 @@ describe("My computer", () => {
           vaultId: "v1",
           sessionId: "s9",
           sessionName: "claude-ada",
+          sessionStartedBy: {
+            person: "Ada Lovelace",
+            identity: null,
+            mcpApp: null,
+          },
           method: "GET",
           host: "api.stripe.com",
           path: "/v1/charges",

@@ -6,6 +6,7 @@ import type {
   startAgentSessionBodySchema,
   startedAgentSessionSchema,
 } from "@onecli/api/lib/openapi/agent-sessions";
+import { inOrganization } from "./in-organization";
 import {
   v2Delete,
   v2Get,
@@ -27,8 +28,13 @@ import {
 export type AgentSessionSummary = z.infer<typeof agentSessionSummarySchema>;
 /** A session with the services it may use, by name. */
 export type AgentSession = z.infer<typeof agentSessionSchema>;
-/** One thing a session may use: a service of its vault, or a source. */
+/** Who started a session, and how. */
 export type AgentSessionStartedBy = AgentSessionSummary["startedBy"];
+/** The part of it that names them: all a request of the session carries. */
+export type SessionStarter = Pick<
+  AgentSessionStartedBy,
+  "person" | "identity" | "mcpApp"
+>;
 /** The answer of a start: the session, and its token, once. */
 export type StartedAgentSession = z.infer<typeof startedAgentSessionSchema>;
 export type StartAgentSession = z.input<typeof startAgentSessionBodySchema>;
@@ -118,9 +124,19 @@ export const change = (
 /** Ends a session: its token stops at once (204). */
 export const end = (id: string): Promise<void> => v2Delete(sessionUrl(id));
 
-/** Lets a live session use one more service of its vault, or a source. */
-export const addService = (id: string, serviceId: string): Promise<void> =>
-  v2Put<void>(serviceUrl(id, serviceId), undefined);
+/** Lets a live session use one more service of its vault, or a source.
+ *  `organizationId`: for a page whose address names no organization (the
+ *  one a connect ends on). Left out: the screen's own. */
+export const addService = (
+  id: string,
+  serviceId: string,
+  organizationId?: string,
+): Promise<void> =>
+  v2Put<void>(
+    serviceUrl(id, serviceId),
+    undefined,
+    organizationId === undefined ? undefined : inOrganization(organizationId),
+  );
 
 /** Takes a service away from a live session. */
 export const removeService = (id: string, serviceId: string): Promise<void> =>

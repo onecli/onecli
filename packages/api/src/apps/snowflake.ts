@@ -1,3 +1,4 @@
+import { ConnectInputError } from "./connect-input-error";
 import type { AppDefinition } from "./types";
 
 /** Normalize a pasted account host: accept a bare identifier, a full host, or
@@ -27,7 +28,7 @@ const resolveMetadata = async (
   // attacker-controlled origin via the URL fragment. The gateway normalizes
   // scheme/path/port away, so a pasted URL is fine.
   if (!/^[a-z0-9][a-z0-9.-]*\.snowflakecomputing\.com$/.test(host)) {
-    throw new Error(
+    throw new ConnectInputError(
       "Account Host must be a full Snowflake host ending in .snowflakecomputing.com (e.g. myorg-myaccount.snowflakecomputing.com)",
     );
   }

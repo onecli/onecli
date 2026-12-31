@@ -320,31 +320,24 @@ async fn a_vault_with_no_connection_answers_so_on_every_read() {
 
     // A reference out of the provider's grammar is told apart first.
     let bad_ref = format!(
-        r#"{{"organizationId":"{org}","vaultId":"{vault}","provider":"bitwarden","ref":"bw://../password"}}"#
+        r#"{{"organizationId":"{org}","vaultId":"{vault}","provider":"bitwarden","ref":"bw://not-a-secret-id"}}"#
     );
     let (_, answer) = post(&state, "check", &bad_ref, true).await;
     assert_eq!(answer, serde_json::json!({ "result": "invalid_ref" }));
-
-    // Bitwarden finds by website only.
-    let browse =
-        format!(r#"{{"organizationId":"{org}","vaultId":"{vault}","provider":"bitwarden"}}"#);
-    let (status, answer) = post(&state, "entries", &browse, true).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(code(&answer), Some("NOT_SUPPORTED"));
 }
 
 #[tokio::test]
-async fn a_malformed_pairing_code_is_refused_and_writes_nothing() {
+async fn a_malformed_access_token_is_refused_and_writes_nothing() {
     let Some((state, pool, org, vault)) = world("srcdoor4").await else {
         return;
     };
     let body = format!(
-        r#"{{"organizationId":"{org}","vaultId":"{vault}","provider":"bitwarden","params":{{"pairingCode":"not-a-code"}}}}"#
+        r#"{{"organizationId":"{org}","vaultId":"{vault}","provider":"bitwarden","params":{{"accessToken":"not-a-token"}}}}"#
     );
     let (status, answer) = post(&state, "connect", &body, true).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(code(&answer), Some("CONNECTION_REJECTED"));
-    assert!(!answer.to_string().contains("not-a-code"));
+    assert!(!answer.to_string().contains("not-a-token"));
     assert!(
         db::find_external_source_generation(&pool, &vault, "bitwarden")
             .await

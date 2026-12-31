@@ -1,5 +1,6 @@
 import type { AppDefinition } from "./types";
 import {
+  GOOGLE_SCOPE,
   buildGoogleAuthUrl,
   exchangeGoogleCode,
   googleConfigFields,
@@ -55,6 +56,17 @@ export const youtube: AppDefinition = {
         access: "read",
       },
     ],
+    // Any of the three reads. Videos are changed with either of the two
+    // that manage, and a comment only with the comments one.
+    toolScopes: {
+      read: [
+        `${GOOGLE_SCOPE}youtube.readonly`,
+        `${GOOGLE_SCOPE}youtube`,
+        `${GOOGLE_SCOPE}youtube.force-ssl`,
+      ],
+      write: [`${GOOGLE_SCOPE}youtube`, `${GOOGLE_SCOPE}youtube.force-ssl`],
+      tools: { insert_comment: [`${GOOGLE_SCOPE}youtube.force-ssl`] },
+    },
     buildAuthUrl: buildGoogleAuthUrl,
     exchangeCode: exchangeGoogleCode,
   },

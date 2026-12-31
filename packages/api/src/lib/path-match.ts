@@ -66,7 +66,7 @@ const matchesFolded = (requestPath: string, rawPattern: string): boolean => {
  * decoded however deep it is nested (control characters dropped), in lower
  * case. An encoded slash or backslash becomes `%2f`; `%2a` and `%3f` stay.
  */
-const readLeniently = (path: string): string => {
+export const readLeniently = (path: string): string => {
   const read = decodeEscapes(path, (char) => !"/\\*?".includes(char));
   return asciiLower(read).replaceAll("%5c", "%2f");
 };

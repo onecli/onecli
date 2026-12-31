@@ -1,3 +1,4 @@
+import { CALENDAR_LIMIT_MAX } from "../lib/calendar-limit";
 import { networkHostPatternShapeError } from "./secret";
 import { z } from "zod";
 import { ruleConditionSchema } from "./policy-rule";
@@ -85,12 +86,14 @@ const rateLimitWindowSchema = z.enum(["minute", "hour", "day"]);
 
 // An access limit a CONNECTION target can
 // carry: an object keyed by the provider's resource axis — GitHub → repos,
-// Dropbox → folders, Google Drive → driveFolders. It rides in `conditions`
+// Dropbox → folders, Google Drive → driveFolders, Google Calendar →
+// calendars. It rides in `conditions`
 // (the exact shape the equipment materialization persists and the gateway's
 // request scope hook reads, source-agnostically), distinct from the
 // behavioral RuleCondition[] (body contains X) the block/allow engine
 // evaluates. Structural bounds only; the per-provider deep checks (repos exist
-// on the installation, absolute Dropbox paths, Drive folder-ID chains) + the
+// on the installation, absolute Dropbox paths, Drive folder-ID chains, calendar
+// ids) + the
 // entitlement gate run in the build's policy validator. Absent = all.
 //
 // An EMPTY list is refused: it reads as "reach nothing", which is a scope no
@@ -108,11 +111,14 @@ export const accessLimitSchema = z.union([
   // Sized for Drive's deepest legal chain (100 levels
   // of ~33-char IDs); the build's shape check reads each ID and the depth.
   z.object({ driveFolders: resourceList(100, 8192) }).strict(),
+  // Google Calendar: each entry is a real calendar id, never the `primary`
+  // alias.
+  z.object({ calendars: resourceList(CALENDAR_LIMIT_MAX, 1024) }).strict(),
 ]);
 export type AccessLimitInput = z.infer<typeof accessLimitSchema>;
 
 /** A rule's `conditions`: EITHER behavioral (body-contains) rules OR a connection
- * target's access limit (repos/folders). An array is behavioral, an
+ * target's access limit (repos/folders/calendars). An array is behavioral, an
  * object is an access limit; they never mix on one rule. */
 const ruleConditionsSchema = z.union([
   z.array(ruleConditionSchema).max(10),
@@ -161,7 +167,7 @@ const accessLimitNeedsConnection = {
     !isAccessLimit(d.conditions) ||
     (d.targets ?? []).some((t) => t.kind === "connection"),
   message:
-    "an access limit (repositories/folders) requires a connection target",
+    "an access limit (repositories/folders/calendars) requires a connection target",
 };
 
 export const createPolicyRuleSchema = z

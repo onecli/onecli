@@ -12,37 +12,25 @@ import {
  * to the gateway's own list).
  *
  * `browse`: its entries can be listed level by level (1Password: vaults,
- * items, fields). `search`: an item is found by a word, here a website
- * (Bitwarden). Either way the answer carries names, never a value.
+ * items, fields. Bitwarden: projects, secrets). Names, never a value.
  */
 export interface SourceProviderSpec {
-  capabilities: { browse: boolean; search: boolean };
+  browse: boolean;
 }
 
 export const SOURCE_PROVIDERS: Record<SourceProvider, SourceProviderSpec> = {
-  onepassword: {
-    capabilities: { browse: true, search: false },
-  },
-  bitwarden: {
-    capabilities: { browse: false, search: true },
-  },
+  onepassword: { browse: true },
+  bitwarden: { browse: true },
 };
 
 export { SOURCE_PROVIDER_IDS, isSourceProvider, type SourceProvider };
 
 /**
- * What a provider the build does not know can do: nothing. A row the
- * gateway wrote for a provider this build lost is listed, and offers no
- * picker.
+ * Whether a person can browse `provider`. A row the gateway wrote for a
+ * provider this build does not know is listed, and offers no picker.
  */
-const NO_CAPABILITIES = { browse: false, search: false } as const;
-
-export const sourceCapabilities = (
-  provider: string,
-): SourceProviderSpec["capabilities"] =>
-  isSourceProvider(provider)
-    ? SOURCE_PROVIDERS[provider].capabilities
-    : NO_CAPABILITIES;
+export const canBrowse = (provider: string): boolean =>
+  isSourceProvider(provider) && SOURCE_PROVIDERS[provider].browse;
 
 /**
  * The issue of a session write that still names a secret manager. Agent

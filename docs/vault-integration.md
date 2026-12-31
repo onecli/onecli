@@ -4,10 +4,10 @@ A vault can connect a **secret manager** (1Password or Bitwarden). A key of that
 
 Two providers are supported:
 
-| Provider                           | Connects with                                                                                                   | Reference                                                                 | Finding an item                        |
-| ---------------------------------- | --------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- | -------------------------------------- |
-| [1Password](https://1password.com) | a [Service Account](https://developer.1password.com/docs/service-accounts/) token                               | `op://vault/item/field` or `op://vault/item/section/field`, by name or id | browse vaults, items and fields        |
-| [Bitwarden](https://bitwarden.com) | a pairing code from the [Agent Access](https://github.com/bitwarden/agent-access) listener (`aac listen --psk`) | `bw://<item id>/password` or `bw://<item id>/username`                    | search by website, or paste an item id |
+| Provider                           | Connects with                                                                                       | Reference                                                                 | Finding an item                 |
+| ---------------------------------- | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- | ------------------------------- |
+| [1Password](https://1password.com) | a [Service Account](https://developer.1password.com/docs/service-accounts/) token                   | `op://vault/item/field` or `op://vault/item/section/field`, by name or id | browse vaults, items and fields |
+| [Bitwarden](https://bitwarden.com) | a [Secrets Manager](https://bitwarden.com/products/secrets-manager/) machine account's access token | `bw://<secret id>`                                                        | browse projects and secrets     |
 
 ## The model
 
@@ -19,9 +19,9 @@ What a key reads from a secret manager:
 
 - **Bound to its destination.** The value goes only to the key's host and path, like a pasted value.
 - **Header safe.** A value must be printable ASCII (bytes `0x21` to `0x7E`), 1 to 8192 bytes. Anything else is never sent. A key whose injection puts the value in the URL path also needs a value that is safe in a path.
-- **Cached for a short while.** A value found is kept in memory for `SOURCE_VALUE_CACHE_SECS` (300 seconds by default). A reference that finds nothing is remembered for 30 seconds. After the provider fails (unreachable, rate limited, refused), the secret manager rests for 60 seconds. A host's answer that went out without a key, because its secret manager gave no value, is kept for 5 seconds instead of the usual 60, so the key comes back soon after the secret manager does (a re-pair included).
+- **Cached for a short while.** A value found is kept in memory for `SOURCE_VALUE_CACHE_SECS` (300 seconds by default). A reference that finds nothing is remembered for 30 seconds. After the provider fails (unreachable, rate limited, refused), the secret manager rests for 60 seconds. A host's answer that went out without a key, because its secret manager gave no value, is kept for 5 seconds instead of the usual 60, so the key comes back soon after the secret manager does (a reconnect included).
 - **Read again when refused.** When the destination answers 401 or 403 to a request that carried a source value, the gateway drops the cached value, at most once per 30 seconds per reference, so a rotated value is picked up on the next request.
-- **Fail closed.** When the secret manager is disconnected or unreachable, or the reference finds nothing, the key sends nothing and the agent is told its credential could not be read. A value whose read was still waiting when the secret manager was disconnected or connected again (a Bitwarden approval, say) is not sent either.
+- **Fail closed.** When the secret manager is disconnected or unreachable, or the reference finds nothing, the key sends nothing and the agent is told its credential could not be read. A value whose read was still waiting when the secret manager was disconnected or connected again is not sent either.
 
 A key that reads from a secret manager stays in its vault: moving it to another vault is refused. Organization-level keys take pasted values only.
 
@@ -29,7 +29,7 @@ A key that reads from a secret manager stays in its vault: moving it to another 
 
 **Dashboard.** Open the vault's **Secret managers** page and press **Connect**. The page shows whether each one works now and links to the keys that use it. Then, in the value field of an API key or an LLM key (when adding one, or with **Replace value**), the secret manager's logo opens its picker. **Check** asks whether the reference reads a usable value, without showing it.
 
-**CLI.** `onecli vaults sources connect`, `list` and `disconnect` manage secret managers. Keys take `--from 1password --ref <op://...>`, or `--from bitwarden --item <id> [--field password|username]` or `--find <website>`.
+**CLI.** `onecli vaults sources connect`, `list` and `disconnect` manage secret managers. Keys take `--from 1password --ref <op://...>` or `--from bitwarden --ref <bw://...>`.
 
 **API** (`/v2`):
 
@@ -39,29 +39,33 @@ A key that reads from a secret manager stays in its vault: moving it to another 
 | `POST /v2/vaults/{id}/sources`            | Connect (`201`) or replace (`200`) the vault's source of one provider         |
 | `GET /v2/sources/{id}`                    | One source, and whether the gateway reaches it now                            |
 | `DELETE /v2/sources/{id}`                 | Disconnect it. Keys that point at it send nothing until it is connected again |
-| `GET /v2/sources/{id}/entries`            | Browse (`parent`) or search (`search`) names and references, never values     |
+| `GET /v2/sources/{id}/entries`            | Browse (`parent`), narrowed by `search`: names and references, never values   |
 | `POST /v2/sources/{id}/checks`            | Whether a reference reads a usable value                                      |
 | `POST /v2/vaults/{id}/services`           | `api_key` and `llm_key` take `value` or `source: { provider, ref, label? }`   |
 | `PUT /v2/services/{id}/value`             | Replace a key's value with `{ value }` or `{ source }`                        |
 | `GET /v2/vaults/{id}/services?source=...` | The keys that read from one provider                                          |
 
-Errors carry an `issue` in `details[0]`: `connection_rejected` (422, the provider refused the token or pairing code), `not_found`, `not_header_safe`, `invalid_ref` and `not_supported` (422), `not_connected` and `source_not_connected` (409), `source_key_not_movable` (422), `value_or_source` (422, a key write with both or neither of `value` and `source`), and `source_not_listable` (422, a session write that still names a source), plus `503` when the source cannot be reached and `429` when it limits requests.
+Errors carry an `issue` in `details[0]`: `connection_rejected` (422, the provider refused the token), `not_found`, `not_header_safe`, `invalid_ref` and `not_supported` (422), `not_connected` and `source_not_connected` (409), `source_key_not_movable` (422), `value_or_source` (422, a key write with both or neither of `value` and `source`), and `source_not_listable` (422, a session write that still names a source), plus `503` when the source cannot be reached and `429` when it limits requests.
 
 ## Bitwarden
 
-Bitwarden is reached through the Agent Access protocol: the gateway pairs with an `aac` listener that a person runs, over an encrypted Noise channel through a relay.
+Bitwarden is reached through [Secrets Manager](https://bitwarden.com/help/secrets-manager-overview/), with a machine account's access token. Nothing runs on anyone's computer.
 
-1. Run `aac listen --psk` and keep it running. It prints a pairing code.
-2. Connect Bitwarden to the vault with that code. A wrong, used or expired code is refused after about 10 seconds, and a refused code leaves a working connection as it was.
-3. Point keys at items by item id. The listener may ask the person to approve each request.
+1. In Bitwarden Secrets Manager, make a machine account, give it **read** access to the projects the vault's agents need (or to single secrets), and make an access token for it.
+2. Connect Bitwarden to the vault with that token. The gateway signs in with it first: a token Bitwarden refuses is not stored, and leaves a working connection as it was.
+3. Point keys at secrets. A reference names the secret by its id (`bw://<secret id>`), so renaming the secret or moving it to another project does not break the key. Secrets shared with the machine account one by one, outside its projects, are under **Shared directly**. The picker shows up to 10,000 names at a time, and its search looks through every name of the project.
 
-Find by website asks the listener for one login whose name, username or URI contains the website's host (a pasted URL is cut to its host). The listener answers only when exactly one login matches: a site with two logins finds nothing, so name the item by its id. A request the person denies, and a listener whose vault is locked, also read as not found.
+The gateway talks to Bitwarden itself, with a client of its own (no Bitwarden SDK is in the build). The token is sealed at rest. A secret's name and value are sealed by Bitwarden with the organization's key, which only the token can open, and the gateway opens them in memory when a request needs them. It asks `bitwarden.com` first and `bitwarden.eu` second, and remembers which one took the token.
 
-When the listener stops, keys that read from Bitwarden send nothing until it runs again. The relay cannot tell the gateway whether a listener is up, and the gateway never asks a question just to find out (the listener could prompt the person). So the Secret managers page says **Listener offline** once a real request went unanswered, on every gateway (the mark lives in the cache store), and Connected again after the next answer, a new pairing or 15 minutes. A session the gateway holds is dropped after 30 minutes unused and restored from the stored pairing on the next request. If the listener's identity changes (a reinstall), disconnect and pair again.
+The gateway signs in once and keeps that sign-in for as long as Bitwarden gives it (about an hour), or until the vault has sent nothing for 30 minutes. A token revoked in Bitwarden can still read for up to that hour. A sign-in that fails is not tried again for a minute. **Disconnect** stops it at once. A token Bitwarden no longer accepts shows as **Rejected** on the Secret managers page: connect again with a new one.
 
-| Variable              | Default                     | Description                                |
-| --------------------- | --------------------------- | ------------------------------------------ |
-| `BITWARDEN_PROXY_URL` | `wss://ap.lesspassword.dev` | The relay the gateway reaches listeners by |
+A vault connected to Bitwarden before access tokens (through the Agent Access listener) also shows as **Rejected**, and its keys send nothing until it is connected again with an access token and each key is pointed at a secret. Such a key says so on its page.
+
+Secrets Manager is a Bitwarden product of its own, with [its own plans](https://bitwarden.com/help/secrets-manager-plans/): a Password Manager login is not a secret, and cannot be read this way. Without paying Bitwarden, an organization has unlimited secrets, for up to 2 users, 3 projects and 3 machine accounts.
+
+| Variable               | Default | Description                                                                                                                                                                                                                                                                  |
+| ---------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `BITWARDEN_SERVER_URL` | unset   | A self-hosted Bitwarden server (`https://vault.example.com`), asked instead of Bitwarden's cloud. `https` only, except `localhost`, with a certificate from a public authority: a private one is not trusted. A value that is not such an address stops the gateway at start |
 
 ## 1Password
 
@@ -89,7 +93,10 @@ Agent ──► Gateway CONNECT host:443
 | `apps/gateway/crates/external-source/src/session.rs`              | One session per vault, checked against its row, idle eviction           |
 | `apps/gateway/crates/external-source/src/value_cache.rs`          | The value cache, negative cache and error rest                          |
 | `apps/gateway/crates/external-source/src/onepassword.rs`          | The 1Password provider                                                  |
+| `apps/gateway/crates/external-source/src/listings.rs`             | A short memory of what a source lists, for browsing                     |
 | `apps/gateway/crates/external-source/src/bitwarden.rs`            | The Bitwarden provider                                                  |
+| `apps/gateway/crates/external-source/src/bitwarden_api.rs`        | Bitwarden's servers: sign-in, projects, secrets                         |
+| `apps/gateway/crates/external-source/src/bitwarden_crypto.rs`     | The access token, its key, and opening what Bitwarden sealed            |
 | `apps/gateway/crates/server/src/internal_sources.rs`              | The internal door the API calls                                         |
 | `apps/gateway/crates/proxy/src/source_refresh.rs`                 | Dropping a refused value                                                |
 | `packages/api/src/validations/source-ref.ts`                      | The reference grammar, as the API checks it                             |
@@ -101,11 +108,11 @@ Agent ──► Gateway CONNECT host:443
 
 A provider is one module per layer and one row in each registry. Nothing else changes: the session map, the cache, the door, the routes, the key forms and the injection path are shared.
 
-1. **Gateway module** in `apps/gateway/crates/external-source/src/`: a `pub const PROVIDER` id and a type that implements `SourceProvider` (`parse_ref`, `connect`, `status`, `disconnect`, `resolve`, `forget_value`, and `entries` when it can browse or search). What it can do (browse, search) is the API's to say, in step 5, not the gateway's. Keep one session per vault with `session.rs` and its values in `value_cache.rs`. Map every provider failure to a `SourceError`, never to the provider's own text.
-2. **Seal what it stores**: a new cell in `apps/gateway/crates/crypto/src/owners.rs` for its connection data.
+1. **Gateway module** in `apps/gateway/crates/external-source/src/`: a `pub const PROVIDER` id and a type that implements `SourceProvider` (`parse_ref`, `connect`, `status`, `disconnect`, `resolve`, `forget_value` and `entries`). `entries` answers a whole level: the search, the cap and the length of a name are applied to it in `lib.rs`. Keep one session per vault with `session.rs` and its values in `value_cache.rs`. Map every provider failure to a `SourceError`, never to the provider's own text.
+2. **Seal what it stores**: a new cell in `apps/gateway/crates/crypto/src/owners.rs` for its connection data, and the same cell in `packages/api/src/lib/ciphertext-owners.ts` and `packages/api/src/services/ciphertext-rewrap/rows.ts`, so the re-encrypt pass moves it when the encryption key is rotated.
 3. **Register it** where the running gateway builds `ExternalSourceService` (`apps/gateway/crates/onecli-gateway/src/lib.rs`). The test engine in `apps/gateway/crates/context/src/lib.rs` builds its own list, so add it there too when tests should reach it.
 4. **References**: its grammar in `source_ref.rs` and `packages/api/src/validations/source-ref.ts`, with valid and invalid vectors in `source_ref_vectors.json`. Both test suites read the file.
-5. **API row** in `packages/api/src/services/source-providers.ts` (name and capabilities; `source-providers.test.ts` holds it to the gateway's ids) and its connect body in `packages/api/src/lib/openapi/sources.ts`. Run `pnpm --filter @onecli/api openapi:write`.
+5. **API row** in `packages/api/src/services/source-providers.ts` (its id, and whether it is browsed; `source-providers.test.ts` holds it to the gateway's ids) and its connect body in `packages/api/src/lib/openapi/sources.ts`. Run `pnpm --filter @onecli/api openapi:write`.
 6. **Dashboard row** in `apps/web/src/lib/screens/sources/source-providers.ts` and `source-provider-ui.ts`: its words and logo, a connect form, and a picker.
 
 Rules every provider keeps:

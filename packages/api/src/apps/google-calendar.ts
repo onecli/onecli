@@ -1,5 +1,6 @@
 import type { AppDefinition } from "./types";
 import {
+  GOOGLE_SCOPE,
   buildGoogleAuthUrl,
   exchangeGoogleCode,
   googleConfigFields,
@@ -49,6 +50,22 @@ export const googleCalendar: AppDefinition = {
         access: "read",
       },
     ],
+    // The events permission reads events too, but not the list of calendars
+    // nor a calendar itself.
+    toolScopes: {
+      read: [`${GOOGLE_SCOPE}calendar.readonly`],
+      write: [`${GOOGLE_SCOPE}calendar.events`],
+      tools: {
+        list_events: [
+          `${GOOGLE_SCOPE}calendar.readonly`,
+          `${GOOGLE_SCOPE}calendar.events`,
+        ],
+        get_event: [
+          `${GOOGLE_SCOPE}calendar.readonly`,
+          `${GOOGLE_SCOPE}calendar.events`,
+        ],
+      },
+    },
     buildAuthUrl: buildGoogleAuthUrl,
     exchangeCode: exchangeGoogleCode,
   },

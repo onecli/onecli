@@ -6,6 +6,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { useState } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { queryKeysFor } from "@/lib/api/keys";
 import type { V2Page } from "@/lib/api/v2-client";
 import type { App } from "@/lib/api/v2-apps";
 import type {
@@ -28,6 +29,7 @@ const hasPrivate = existsSync(
 vi.mock("sonner", () => ({
   toast: { success: vi.fn(), error: vi.fn() },
 }));
+import { toast } from "sonner";
 
 const vaultsApi = vi.hoisted(() => ({
   pick: vi.fn<(q: string) => Promise<V2Page<Vault>>>(),
@@ -95,6 +97,7 @@ const KEY: Service = {
   id: "svc7",
   vaultId: "v1",
   source: null,
+  keyPermissions: null,
   kind: "api_key",
   name: "Stripe test key",
   app: null,
@@ -213,6 +216,8 @@ const closed = () =>
   waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
 
 afterEach(() => {
+  vi.mocked(toast.success).mockClear();
+  vi.mocked(toast.error).mockClear();
   vaultsApi.pick.mockReset();
   appsApi.list.mockReset();
   for (const fn of Object.values(servicesApi)) fn.mockReset();
@@ -566,20 +571,20 @@ describe("Add service: the tiles", () => {
       dialog.getByText(/Finish in the window that opened/),
     ).toBeInTheDocument();
     expect(dialog.getByRole("button", { name: /Connecting/ })).toBeDisabled();
+    // Nothing to press but the way to the window: no way back, no retry.
     expect(
-      dialog.getByRole("button", { name: "Back to the apps" }),
-    ).toBeDisabled();
+      dialog.queryByRole("button", { name: "Back to the apps" }),
+    ).not.toBeInTheDocument();
+    expect(
+      dialog.queryByRole("button", { name: "Try again" }),
+    ).not.toBeInTheDocument();
     await user.click(dialog.getByRole("button", { name: "Show the window" }));
     expect(win.focus).toHaveBeenCalledTimes(1);
     expect(servicesApi.create).not.toHaveBeenCalled();
 
-    // Once the window is closed, the way back is open again.
+    // Once the window is closed, the person is back on their services.
     win.closed = true;
-    expect(
-      await dialog.findByText(/The window was closed before/),
-    ).toBeInTheDocument();
-    await user.click(dialog.getByRole("button", { name: "Back to the apps" }));
-    expect(dialog.getByText("App 01")).toBeInTheDocument();
+    await closed();
     opened.mockRestore();
   });
 });
@@ -703,6 +708,7 @@ const APP_SERVICE: Service = {
   id: "conn-9",
   vaultId: "v1",
   source: null,
+  keyPermissions: null,
   kind: "app",
   name: "App 02",
   app: "app-2",
@@ -742,6 +748,8 @@ describe("Add service: connecting an app", () => {
     expect(url.pathname).toBe("/app-connect/app-2");
     expect(url.searchParams.get("vaultId")).toBe("v1");
     expect(url.searchParams.get("orgId")).toBeNull();
+    // A pasted key is one more, never a new value for the one that is there.
+    expect(url.searchParams.get("another")).toBe("1");
     expect(dialog.getByRole("status")).toHaveTextContent(
       /^Finish in the window that opened\. This dialog closes when App 02 is connected\.$/,
     );
@@ -754,6 +762,26 @@ describe("Add service: connecting an app", () => {
     await closed();
     expect(servicesApi.get).toHaveBeenCalledWith("conn-9");
     expect(servicesApi.create).not.toHaveBeenCalled();
+    opened.mockRestore();
+  });
+
+  // After a partial sign-in the window stays open and offers the sign-in
+  // once more, when this dialog has closed on the first answer.
+  it("reads the permissions again on a later answer of the same window, with no second toast", async () => {
+    ready();
+    const opened = opensWindow(fakeWindow());
+    servicesApi.get.mockResolvedValue(APP_SERVICE);
+    const { client, user, dialog } = await show();
+    await pickApp(user, dialog);
+    connectedMessage("app-2", "conn-9");
+    await closed();
+    const permissions = queryKeysFor({}).v2.permissions.detail("conn-9");
+    client.setQueryData(permissions, {});
+    expect(client.getQueryState(permissions)?.isInvalidated).toBe(false);
+
+    connectedMessage("app-2");
+    expect(client.getQueryState(permissions)?.isInvalidated).toBe(true);
+    expect(toast.success).toHaveBeenCalledTimes(1);
     opened.mockRestore();
   });
 
@@ -771,14 +799,12 @@ describe("Add service: connecting an app", () => {
     expect(url.searchParams.get("vaultId")).toBe("v2");
 
     connectedMessage("app-2", "conn-9");
-    expect(
-      await dialog.findByText(
-        "App 02 was not added to Staging. Try again from here.",
-      ),
-    ).toBeInTheDocument();
-    // Not taken: the dialog stays open, with a way to try again.
-    expect(screen.getByRole("dialog")).toBeInTheDocument();
-    expect(dialog.getByRole("button", { name: "Try again" })).toBeEnabled();
+    // Not taken: nothing was added, so the dialog closes and says so.
+    await closed();
+    expect(toast.error).toHaveBeenCalledWith(
+      "App 02 was not added to Staging.",
+    );
+    expect(toast.success).not.toHaveBeenCalled();
     opened.mockRestore();
   });
 
@@ -806,26 +832,24 @@ describe("Add service: connecting an app", () => {
       app: "app-2",
     });
     connectedMessage("app-2", KEY.id);
-    expect(
-      await dialog.findByText(
-        "App 02 was not added to Engineering. Try again from here.",
-      ),
-    ).toBeInTheDocument();
+    await closed();
+    expect(toast.error).toHaveBeenLastCalledWith(
+      "App 02 was not added to Engineering.",
+    );
 
     // The id of another app's connection in the picked vault: not taken.
-    await user.click(dialog.getByRole("button", { name: "Try again" }));
+    await user.click(screen.getByRole("button", { name: "Open it" }));
+    const again = within(await screen.findByRole("dialog"));
+    await pickApp(user, again);
     servicesApi.get.mockResolvedValueOnce({
       ...APP_SERVICE,
       id: "conn-github",
       app: "github",
     });
     connectedMessage("app-2", "conn-github");
-    expect(
-      await dialog.findByText(
-        "App 02 was not added to Engineering. Try again from here.",
-      ),
-    ).toBeInTheDocument();
-    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    await closed();
+    expect(toast.error).toHaveBeenCalledTimes(2);
+    expect(toast.success).not.toHaveBeenCalled();
     expect(servicesApi.get.mock.calls.map(([id]) => id)).toEqual([
       KEY.id,
       "conn-github",
@@ -833,47 +857,48 @@ describe("Add service: connecting an app", () => {
     opened.mockRestore();
   });
 
-  it("a closed window leaves the dialog where it was, with Try again", async () => {
+  it("a closed window takes the person back to their services, with no screen and no word", async () => {
     ready();
     const win = fakeWindow();
     const opened = opensWindow(win);
     const { user, dialog } = await show();
     await pickApp(user, dialog);
     win.closed = true;
-    expect(
-      await dialog.findByText(
-        "The window was closed before App 02 was connected. Nothing was added.",
-      ),
-    ).toBeInTheDocument();
+    await closed();
+    // They closed it themselves: nothing to explain, nothing was read.
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(toast.success).not.toHaveBeenCalled();
     expect(servicesApi.get).not.toHaveBeenCalled();
-    expect(
-      dialog.getByRole("heading", { name: "Connect App 02 to Engineering" }),
-    ).toBeInTheDocument();
-    win.closed = false;
-    await user.click(dialog.getByRole("button", { name: "Try again" }));
-    expect(opened).toHaveBeenCalledTimes(2);
+    expect(opened).toHaveBeenCalledTimes(1);
+    // The next opening starts on the apps again, not on the stopped step.
+    await user.click(screen.getByRole("button", { name: "Open it" }));
+    const again = within(await screen.findByRole("dialog"));
+    expect(await again.findByRole("button", { name: "App 02" })).toBeEnabled();
     opened.mockRestore();
   });
 
-  it("an account already in the vault is not taken for a new one", async () => {
+  it("an account already in the vault is not taken for a new one, and its permissions are read again", async () => {
     ready();
     const opened = opensWindow(fakeWindow());
-    const { user, dialog } = await show();
+    const { client, user, dialog } = await show();
     await pickApp(user, dialog);
+    const permissions = queryKeysFor({}).v2.permissions.detail("conn-9");
+    client.setQueryData(permissions, {});
 
     // The window names only a connection it created.
     connectedMessage("app-2");
-    expect(
-      await dialog.findByText(
-        "This App 02 account was already in Engineering. It was updated, and nothing new was added.",
-      ),
-    ).toBeInTheDocument();
+    await closed();
+    // The sign-in may have added some.
+    expect(client.getQueryState(permissions)?.isInvalidated).toBe(true);
+    expect(toast.success).toHaveBeenCalledWith(
+      "This App 02 account was already in Engineering. It was updated.",
+    );
+    expect(toast.error).not.toHaveBeenCalled();
     expect(servicesApi.get).not.toHaveBeenCalled();
-    expect(dialog.getByRole("button", { name: "Try again" })).toBeEnabled();
     opened.mockRestore();
   });
 
-  it("a blocked window, a failed read, and another app's message each leave the dialog where it was", async () => {
+  it("a blocked window leaves the apps where they are, and a failed read closes with its reason", async () => {
     ready();
     const win = fakeWindow();
     const opened = vi.spyOn(window, "open").mockReturnValueOnce(null);
@@ -881,32 +906,30 @@ describe("Add service: connecting an app", () => {
     const { user, dialog } = await show();
     await pickApp(user, dialog);
     expect(opened).toHaveBeenCalledTimes(1);
-    expect(
-      dialog.getByText(/The browser blocked the connect window/),
-    ).toBeInTheDocument();
+    // Blocked: said in a toast, and the apps are still there to press
+    // Connect again once pop-ups are allowed.
+    expect(toast.error).toHaveBeenCalledWith(
+      "The browser blocked the connect window. Allow pop-ups for this site, then try again.",
+    );
     expect(
       dialog.queryByText(/Finish in the window that opened/),
     ).not.toBeInTheDocument();
-    // Blocked: nothing to wait on, so the way back is open.
-    expect(
-      dialog.getByRole("button", { name: "Back to the apps" }),
-    ).toBeEnabled();
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
 
     opened.mockReturnValue(asWindow(win));
-    await user.click(dialog.getByRole("button", { name: "Try again" }));
+    await user.click(dialog.getByRole("button", { name: "Connect" }));
+    expect(opened).toHaveBeenCalledTimes(2);
     // Another app's window is not this one's answer: the step waits on,
     // and the ids read, listed at the end, hold no "conn-1".
     connectedMessage("app-3", "conn-1");
     expect(dialog.getByRole("button", { name: /Connecting/ })).toBeDisabled();
 
     connectedMessage("app-2", "conn-9");
-    expect(
-      await dialog.findByText(
-        "Could not connect App 02. Nothing was added to Engineering. Try again.",
-      ),
-    ).toBeInTheDocument();
-    expect(dialog.queryByText(API_SENTENCE)).not.toBeInTheDocument();
-    expect(dialog.getByRole("button", { name: "Try again" })).toBeEnabled();
+    await closed();
+    expect(toast.error).toHaveBeenLastCalledWith(
+      "Could not connect App 02. Nothing was added to Engineering.",
+    );
+    expect(screen.queryByText(API_SENTENCE)).not.toBeInTheDocument();
     // The one id read is this app's, and its failed read is tried once more.
     expect(servicesApi.get.mock.calls.map(([id]) => id)).toEqual([
       "conn-9",

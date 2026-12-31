@@ -1,4 +1,5 @@
 import { createSign } from "crypto";
+import { ConnectInputError } from "./connect-input-error";
 import type { AppDefinition, OAuthExchangeResult } from "./types";
 
 const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
@@ -75,13 +76,22 @@ const exchangeServiceAccount = async (
 ): Promise<OAuthExchangeResult> => {
   const { privateKey, clientEmail, projectId } = fields;
   if (!privateKey || !clientEmail) {
-    throw new Error("Service account email and private key are required");
+    throw new ConnectInputError(
+      "Service account email and private key are required",
+    );
   }
   if (!projectId) {
-    throw new Error("GCP Project ID is required");
+    throw new ConnectInputError("GCP Project ID is required");
   }
 
-  const jwt = signJwt(privateKey, clientEmail);
+  let jwt: string;
+  try {
+    jwt = signJwt(privateKey, clientEmail);
+  } catch {
+    throw new ConnectInputError(
+      "The private key could not be read. Paste it whole, with its BEGIN and END lines.",
+    );
+  }
 
   const { accessToken, expiresAt } = await requestGoogleToken(
     {
@@ -113,7 +123,9 @@ const exchangeAuthorizedUser = async (
 ): Promise<OAuthExchangeResult> => {
   const { refreshToken, clientId, clientSecret, quotaProjectId } = fields;
   if (!refreshToken || !clientId || !clientSecret) {
-    throw new Error("Refresh token, client ID, and client secret are required");
+    throw new ConnectInputError(
+      "Refresh token, client ID, and client secret are required",
+    );
   }
 
   const { accessToken, expiresAt } = await requestGoogleToken(

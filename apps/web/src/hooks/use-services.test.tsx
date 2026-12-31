@@ -71,6 +71,7 @@ const SERVICE: Service = {
   id: "svc1",
   vaultId: "v1",
   source: null,
+  keyPermissions: null,
   kind: "api_key",
   name: "Stripe test key",
   app: null,

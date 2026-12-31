@@ -1,5 +1,13 @@
 # Changelog
 
+## [3.6.0](https://github.com/onecli/onecli/compare/v3.5.1...v3.6.0) (2026-12-31)
+
+
+### Features
+
+* chat apps over MCP, approvals that do not hang, live requests ([#710](https://github.com/onecli/onecli/issues/710)) ([dfe3aa8](https://github.com/onecli/onecli/commit/dfe3aa844b6a9381786280e206a6e096806a4c2d))
+* connect several accounts of an app, Bitwarden access tokens, clearer approvals ([#722](https://github.com/onecli/onecli/issues/722)) ([6c16056](https://github.com/onecli/onecli/commit/6c16056fa2e485b17b29c1709c16cfb6ae1b64b7))
+
 ## [3.5.1](https://github.com/onecli/onecli/compare/v3.5.0...v3.5.1) (2026-12-22)
 
 

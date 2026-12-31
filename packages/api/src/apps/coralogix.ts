@@ -1,3 +1,4 @@
+import { ConnectInputError } from "./connect-input-error";
 import type { AppDefinition } from "./types";
 
 // Coralogix with an API key sent as a standard Bearer (coralogix.com/docs,
@@ -61,6 +62,7 @@ export const coralogixApiHost = (region: CoralogixRegion): string =>
 
 /** `GET /aaa/identity/v1/whoami`: the team behind the key, as read here. */
 interface CoralogixWhoAmIResponse {
+  teamId?: number;
   teamName?: string;
   teamUrl?: string;
   username?: string;
@@ -136,7 +138,7 @@ export const coralogix: AppDefinition = {
       const apiKey = fields.apiKey?.trim() ?? "";
       const region = normalizeCoralogixRegion(fields.region ?? "");
       if (!region) {
-        throw new Error(
+        throw new ConnectInputError(
           "Region must be one of us1, us2, us3, eu1, eu2, ap1, ap2, ap3 (your Coralogix domain).",
         );
       }
@@ -174,6 +176,8 @@ export const coralogix: AppDefinition = {
         ...fallback,
         name: teamName,
         username: teamName,
+        organizationId: me.teamId,
+        organizationName: teamName,
         ...(me.username ? { email: me.username } : {}),
         ...(isCoralogixTeamUrl(me.teamUrl) ? { url: me.teamUrl } : {}),
       };

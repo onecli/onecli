@@ -42,8 +42,9 @@ export const dynamic = "force-dynamic";
 // Dev: the dev server proxies `/v1`, `/auth` and `/gw` under its own origin
 // (`next.config.js` rewrites), so the browser must call the origin it is
 // already on — whatever that is. `location.origin` resolves it in the browser,
-// which is what makes an ngrok tunnel work with zero config: the injected
-// value cannot name a tunnel hostname the server does not know.
+// so one tunnel to the dev server carries the API and the gateway too. The
+// tunnel's own host is named in ONECLI_EXTERNAL_URL (`devAllowedHosts` in
+// `next.config.js`).
 //
 // Production: the absolute env-configured URLs, injected per request because a
 // prebuilt image cannot bake a deployment's addresses. Browsers talk to the

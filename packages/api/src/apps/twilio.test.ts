@@ -312,3 +312,317 @@ describe("twilio permission catalog", () => {
     expect(approve.some((id) => readIds.has(id))).toBe(false);
   });
 });
+
+describe("twilio, what a key may do", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  const method = twilio.connectionMethod;
+  if (method.type !== "credentials_import" || !method.grant)
+    throw new Error("twilio must have a grant");
+  const readGrant = method.grant.read;
+
+  const SECRET = "s3cret-value";
+  const stored = { access_token: `${KEY}:${SECRET}`, region: "us1" };
+  const keyAnswer = (policy: unknown, sid = KEY) =>
+    json(200, { sid, friendly_name: "a key", policy });
+  const FULL = [
+    "twilio:checked",
+    ...twilioPermissions.groups
+      .flatMap((group) => group.tools.map((tool) => tool.id))
+      .filter((id) => id !== "read_usage")
+      .map((id) => `twilio:${id}`),
+  ];
+
+  it("asks Twilio for the key's own resource, with the key, bounded", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(keyAnswer(null));
+    vi.stubGlobal("fetch", fetchMock);
+    await readGrant(stored);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledWith(
+      `https://iam.twilio.com/v1/Keys/${KEY}`,
+      {
+        headers: {
+          Authorization: `Basic ${Buffer.from(`${KEY}:${SECRET}`).toString("base64")}`,
+        },
+        redirect: "error",
+        signal: expect.any(AbortSignal),
+      },
+    );
+  });
+
+  // Twilio's page shows `policy: null` for a key that is not Restricted.
+  it("keeps every entry for a key with no policy", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(keyAnswer(null)));
+    const grant = await readGrant(stored);
+    expect([...(grant ?? [])].sort()).toEqual([...FULL].sort());
+  });
+
+  it("keeps the tools a Restricted key's permissions reach, and no other", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        keyAnswer({
+          allow: [
+            "/twilio/messaging/messages/read",
+            "twilio/messaging/messages/create",
+            "/twilio/lookup/phone-numbers/read",
+            // Of a product the app has no tool for.
+            "/twilio/studio/flows/list",
+          ],
+        }),
+      ),
+    );
+    expect(await readGrant(stored)).toEqual([
+      "twilio:checked",
+      "twilio:read_messages",
+      "twilio:lookup_phone_number",
+      "twilio:send_message",
+    ]);
+  });
+
+  it.each([
+    ["/twilio/messaging/messages/list", "read_messages"],
+    ["/twilio/messaging/messages.media/read", "read_messages"],
+    ["/twilio/messaging/messages/delete", "manage_messages"],
+    ["/twilio/voice/calls/list", "read_calls"],
+    ["/twilio/voice/recordings/read", "read_calls"],
+    ["/twilio/voice/calls/create", "place_call"],
+    ["/twilio/voice/calls/update", "manage_calls"],
+    ["/twilio/voice/recordings/delete", "manage_calls"],
+    ["twilio/phone-numbers/active-numbers/list", "read_phone_numbers"],
+    ["twilio/phone-numbers/available-numbers/list", "read_phone_numbers"],
+    ["/twilio/voice/outgoing-caller-ids/list", "read_phone_numbers"],
+    ["twilio/phone-numbers/active-numbers/create", "manage_phone_numbers"],
+    ["twilio/messaging/services/list", "read_messaging_services"],
+    ["twilio/messaging/services.phonenumbers/read", "read_messaging_services"],
+    ["twilio/messaging/services/update", "manage_messaging_services"],
+    ["twilio/verify/service/list", "read_verify_services"],
+    ["twilio/verify/verification/read", "read_verify_services"],
+    ["twilio/verify/verification/create", "send_verification"],
+    ["twilio/verify/verification-check/create", "send_verification"],
+    ["twilio/verify/verification/update", "update_verification"],
+    ["twilio/verify/service/delete", "manage_verify_services"],
+    ["/twilio/conversations-classic/messages/list", "read_conversations"],
+    ["/twilio/conversations-classic/messages/create", "manage_conversations"],
+    // A chat service is listed and made on the path the tools match too.
+    ["/twilio/conversations-classic/services/list", "read_conversations"],
+    ["/twilio/conversations-classic/services/read", "read_conversations"],
+    ["/twilio/conversations-classic/services/create", "manage_conversations"],
+    ["/twilio/conversations-classic/services/delete", "manage_conversations"],
+  ])("%s alone keeps only %s", async (permission, tool) => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(keyAnswer({ allow: [permission] })),
+    );
+    expect(await readGrant(stored)).toEqual([
+      "twilio:checked",
+      `twilio:${tool}`,
+    ]);
+  });
+
+  // Permissions for calls no tool makes: keys, a verify safe list,
+  // conversation credentials.
+  it("keeps only the mark for permissions no tool is waiting on", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        keyAnswer({
+          allow: [
+            "/twilio/iam/api-keys/read",
+            "twilio/verify/safelist/create",
+            "/twilio/conversations-classic/credentials/list",
+          ],
+        }),
+      ),
+    );
+    expect(await readGrant(stored)).toEqual(["twilio:checked"]);
+  });
+
+  it("answers an empty policy as a key that holds nothing", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(keyAnswer({ allow: [] })));
+    expect(await readGrant(stored)).toEqual(["twilio:checked"]);
+  });
+
+  // A permission under a product a tool is in that the sheets did not name
+  // when they were read is one Twilio added since. What it opens is not
+  // known, so the key is not taken to lack anything.
+  it.each([
+    "/twilio/messaging/messages.bulk/create",
+    "twilio/voice/calls/transfer",
+    "/twilio/verify/passkeys/create",
+    "twilio/conversations-classic/services/archive",
+  ])("concludes nothing of a key that holds %s", async (permission) => {
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValue(
+          keyAnswer({ allow: ["/twilio/messaging/messages/list", permission] }),
+        ),
+    );
+    expect(await readGrant(stored)).toBeNull();
+  });
+
+  it("reads past a permission of a product no tool is in", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        keyAnswer({
+          allow: [
+            "/twilio/studio/flows/read",
+            "/twilio/some-new-product/things/create",
+            "/twilio/messaging/messages/list",
+          ],
+        }),
+      ),
+    );
+    expect(await readGrant(stored)).toEqual([
+      "twilio:checked",
+      "twilio:read_messages",
+    ]);
+  });
+
+  // 401 and 403: a Standard key, or a Restricted one without the
+  // permission to read keys. The key is not known to hold or lack
+  // anything, and a grant read while it could still be asked is no longer
+  // known to be true, so the answer is the empty grant, which replaces it.
+  it.each([401, 403])("answers a %i with the empty grant", async (status) => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(json(status, { code: 20003 })),
+    );
+    expect(await readGrant(stored)).toEqual([]);
+  });
+
+  // 404 and 5xx say nothing, and what is stored stays.
+  it.each([404, 429, 500, 503])(
+    "concludes nothing from a %i",
+    async (status) => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockResolvedValue(json(status, { code: 20003 })),
+      );
+      expect(await readGrant(stored)).toBeNull();
+    },
+  );
+
+  it("concludes nothing when Twilio does not answer in time", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockRejectedValue(new DOMException("timed out", "TimeoutError")),
+    );
+    expect(await readGrant(stored)).toBeNull();
+  });
+
+  it.each([
+    ["not JSON", new Response("<html>", { status: 200 })],
+    ["null", json(200, null)],
+    ["a list", json(200, [])],
+    ["no policy", json(200, { sid: KEY })],
+    ["another key's answer", keyAnswer(null, `SK${"c".repeat(32)}`)],
+    ["a policy that is a string", keyAnswer("allow")],
+    ["a policy that is a list", keyAnswer([])],
+    ["a policy with no allow", keyAnswer({})],
+    ["a policy with more than allow", keyAnswer({ allow: [], deny: [] })],
+    ["an allow that is no list", keyAnswer({ allow: "x" })],
+    ["an entry that is no string", keyAnswer({ allow: [1] })],
+    ["a pattern", keyAnswer({ allow: ["/twilio/messaging/*"] })],
+    ["an entry that is no permission", keyAnswer({ allow: ["messages"] })],
+  ])("concludes nothing from an answer it cannot read: %s", async (_, res) => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(res));
+    expect(await readGrant(stored)).toBeNull();
+  });
+
+  it("asks nothing for the Account SID with the Auth Token", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    expect(
+      await readGrant({ access_token: `${ACCOUNT}:token`, region: "us1" }),
+    ).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  // The Key resource is documented on iam.twilio.com alone.
+  it.each(["ie1", "au1"])("asks nothing for a key of %s", async (region) => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    expect(await readGrant({ ...stored, region })).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [{}],
+    [{ access_token: KEY, region: "us1" }],
+    [{ access_token: `${KEY}:`, region: "us1" }],
+    [{ access_token: `${KEY}:${SECRET}` }],
+    [{ access_token: `${KEY}:${SECRET}`, region: "evil.example" }],
+    [{ access_token: `x/../y:${SECRET}`, region: "us1" }],
+    [{ access_token: 7, region: "us1" }],
+  ])("asks nothing with stored credentials it cannot use: %j", async (c) => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    expect(await readGrant(c)).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("never returns anything of the secret", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        json(200, {
+          sid: KEY,
+          secret: SECRET,
+          policy: { allow: ["/twilio/messaging/messages/read"] },
+        }),
+      ),
+    );
+    expect(JSON.stringify(await readGrant(stored))).not.toContain(SECRET);
+  });
+
+  describe("at connect", () => {
+    const answers = (key: Response) =>
+      vi.fn(async (url: string) =>
+        url.includes("iam.twilio.com")
+          ? key
+          : json(200, { account_sid: ACCOUNT }),
+      );
+
+    it("keeps the grant of a key that can read itself", async () => {
+      const fetchMock = answers(
+        keyAnswer({ allow: ["/twilio/messaging/messages/create"] }),
+      );
+      vi.stubGlobal("fetch", fetchMock);
+      const result = await exchange({ region: "us1", sid: KEY, secret: "s" });
+      expect(result.scopes).toEqual(["twilio:checked", "twilio:send_message"]);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(JSON.stringify(result.scopes)).not.toContain(':s"');
+    });
+
+    it("keeps nothing for a key that may not read itself", async () => {
+      vi.stubGlobal("fetch", answers(json(401, { code: 20003 })));
+      const result = await exchange({ region: "us1", sid: KEY, secret: "s" });
+      expect(result.scopes).toEqual([]);
+      expect(result.metadata).toEqual({ name: ACCOUNT, tags: ["US1"] });
+    });
+
+    it("asks only the balance for an Auth Token, another region, or a Twilio that did not answer", async () => {
+      const fetchMock = answers(keyAnswer(null));
+      vi.stubGlobal("fetch", fetchMock);
+      const token = await exchange({
+        region: "us1",
+        sid: ACCOUNT,
+        secret: "t",
+      });
+      const dublin = await exchange({ region: "ie1", sid: KEY, secret: "s" });
+      expect(token.scopes).toEqual([]);
+      expect(dublin.scopes).toEqual([]);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+
+      const down = vi.fn().mockResolvedValue(json(503, {}));
+      vi.stubGlobal("fetch", down);
+      const result = await exchange({ region: "us1", sid: KEY, secret: "s" });
+      expect(result.scopes).toEqual([]);
+      expect(down).toHaveBeenCalledTimes(1);
+    });
+  });
+});

@@ -1,4 +1,13 @@
+import { z } from "zod";
+import { sitesMetadata } from "./oauth/sites";
+import { lookUpToken } from "./oauth/token-lookup";
 import type { AppDefinition } from "./types";
+
+const sitesSchema = z.object({
+  sites: z.array(
+    z.object({ id: z.string(), displayName: z.string().nullish() }),
+  ),
+});
 
 // Webflow Data API v2 (https://developers.webflow.com/data/reference/oauth-app).
 // Authorization Code Grant; access tokens do not expire and there is no
@@ -238,6 +247,20 @@ export const webflow: AppDefinition = {
       } catch {
         // User info fetch failed: continue without metadata.
       }
+
+      // The person picks sites at sign-in, so one address can hold several
+      // tokens. Webflow lists every site of a token in one answer.
+      const answer = await lookUpToken(
+        "webflow",
+        "https://api.webflow.com/v2/sites",
+        sitesSchema,
+        { headers: authHeader },
+      );
+      const sites = (answer?.sites ?? []).map(({ id, displayName }) => ({
+        id,
+        name: displayName,
+      }));
+      Object.assign(metadata, sitesMetadata(sites));
 
       return { credentials, scopes, metadata };
     },

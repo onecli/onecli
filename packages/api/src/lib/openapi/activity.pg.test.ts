@@ -41,6 +41,11 @@ interface Row {
   vaultId: string;
   sessionId: string;
   sessionName: string | null;
+  sessionStartedBy: {
+    person: string | null;
+    identity: { name: string; kind: string; deleted: boolean } | null;
+    mcpApp: { name: string } | null;
+  } | null;
   method: string;
   host: string;
   path: string;
@@ -260,6 +265,8 @@ describe.skipIf(!PROOF_URL)("GET /v2/activity (real PostgreSQL)", () => {
       vaultId: V1,
       sessionId: A1,
       sessionName: `bot-${A1}`,
+      // Its starter has no account: nobody is named.
+      sessionStartedBy: { person: null, identity: null, mcpApp: null },
       method: "POST",
       host: "api.example.com",
       path: "/things/7",
@@ -283,6 +290,92 @@ describe.skipIf(!PROOF_URL)("GET /v2/activity (real PostgreSQL)", () => {
       [L(8), null],
       [L(6), `bot-${OA}`],
     ]);
+  });
+
+  it("a row says who started its session: a person, a machine, a deleted one, a device, a chat app", async () => {
+    const [CI, OLD, MAC] = [`${P}ci`, `${P}old-ci`, `${P}mac`];
+    const FOREIGN = `${P}foreign`;
+    await db.identity.createMany({
+      data: [
+        { id: CI, organizationId: ORG, vaultId: V1, name: "ci" },
+        {
+          id: OLD,
+          organizationId: ORG,
+          vaultId: V1,
+          name: "old-ci",
+          deletedAt: new Date(),
+        },
+        { id: MAC, organizationId: ORG, userId: MEMBER, name: "mac" },
+        { id: FOREIGN, organizationId: OTHER_ORG, vaultId: OV, name: PLANTED },
+      ],
+    });
+    const starters = [
+      { startedVia: "dashboard", startedByUserId: OWNER },
+      { startedVia: "identity", startedByIdentityId: CI },
+      { startedVia: "identity", startedByIdentityId: OLD },
+      { startedVia: "identity", startedByIdentityId: MAC },
+      {
+        startedVia: "mcp",
+        startedByUserId: OWNER,
+        startedByMcpClient: "https://claude.ai/oauth/mcp-oauth-client-metadata",
+      },
+      // A row that names another organization's machine: it is not read.
+      { startedVia: "identity", startedByIdentityId: FOREIGN },
+    ];
+    for (const [n, starter] of starters.entries()) {
+      const id = `${P}by-${n}`;
+      await db.agentSession.create({
+        data: {
+          id,
+          organizationId: ORG,
+          vaultId: V1,
+          name: id,
+          tokenId: `${id}-token`,
+          secretHash: `${id}-hash`,
+          ...starter,
+        },
+      });
+      await db.requestLog.create({ data: log(20 + n, V1, id, "allowed") });
+    }
+    // A session deleted since: no name, and nobody named.
+    await db.requestLog.create({
+      data: log(26, V1, `${P}deleted`, "allowed"),
+    });
+    const { data } = await page();
+    const starterOf = (n: number) =>
+      data.find((row) => row.id === L(n))?.sessionStartedBy;
+    const machine = { kind: "machine", paused: false, deleted: false };
+    expect([20, 21, 22, 23, 24, 25, 26].map(starterOf)).toEqual([
+      { person: `${OWNER}@example.com`, identity: null, mcpApp: null },
+      {
+        person: null,
+        identity: { ...machine, id: CI, name: "ci" },
+        mcpApp: null,
+      },
+      {
+        person: null,
+        identity: { ...machine, id: OLD, name: "old-ci", deleted: true },
+        mcpApp: null,
+      },
+      {
+        person: `${MEMBER}@example.com`,
+        identity: { ...machine, id: MAC, name: "mac", kind: "device" },
+        mcpApp: null,
+      },
+      {
+        person: `${OWNER}@example.com`,
+        identity: null,
+        mcpApp: { id: "claude", name: "Claude" },
+      },
+      { person: null, identity: null, mcpApp: null },
+      null,
+    ]);
+    // This organization's session, named on the other one's vault: who
+    // started it is not read across the fence.
+    const other = await page("", OTHER, OTHER_ORG);
+    expect(
+      other.data.find((row) => row.id === L(8))?.sessionStartedBy,
+    ).toBeNull();
   });
 
   it("?vault= is checked like reading that vault", async () => {
@@ -561,6 +654,7 @@ describe.skipIf(!PROOF_URL)("GET /v2/activity (real PostgreSQL)", () => {
         "services",
         "sessionId",
         "sessionName",
+        "sessionStartedBy",
         "status",
         "vaultId",
       ].sort(),

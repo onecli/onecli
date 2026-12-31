@@ -385,6 +385,35 @@ pub fn bad_gateway() -> Response<axum::body::Body> {
     )
 }
 
+/// The most services the refusal's sentence spells out. `services` has all.
+const CHOICES_IN_WORDS: usize = 5;
+
+/// The services of a refusal in words, each with its id, so an agent that
+/// reads only the sentence can still name the right one. A label is a
+/// person's own text or an account's address: it is cleaned like any other.
+fn choices_in_words(services: &[crate::connect::ServiceChoice]) -> String {
+    let mut named: Vec<String> = services
+        .iter()
+        .take(CHOICES_IN_WORDS)
+        .map(|s| {
+            let app = s.display_name.unwrap_or(s.provider.as_str());
+            match s.label.as_deref() {
+                Some(label) => format!(
+                    "{app} {} (id {})",
+                    inject::secret_choice::display_label(label),
+                    s.id
+                ),
+                None => format!("{app} (id {})", s.id),
+            }
+        })
+        .collect();
+    let more = services.len().saturating_sub(CHOICES_IN_WORDS);
+    if more > 0 {
+        named.push(format!("and {more} more in services"));
+    }
+    named.join(", ")
+}
+
 /// The shared body when more than one of the session's services serves a
 /// request: several accounts of one app, several apps on one path, or
 /// several custom keys on one slot. Each choice names its app.
@@ -393,9 +422,10 @@ fn multiple_services_json(services: &[crate::connect::ServiceChoice]) -> serde_j
     serde_json::json!({
         "error": "multiple_services",
         "message": format!(
-            "More than one service of this agent session serves this request. \
-             Name the one to use with the {hdr} header. \
-             If you cannot tell which one from context, ask your person."
+            "Nothing was sent: more than one service of this agent session serves this request: {}. \
+             Send the same request again with the header {hdr}: <id> of the one your person means. \
+             If you cannot tell which one from context, ask your person.",
+            choices_in_words(services)
         ),
         "services": services,
         "header": hdr,
@@ -425,9 +455,15 @@ pub fn multiple_services<S>(
 
 /// The body of `no_service`: the vault has nothing for this host. `url`
 /// opens the known app's connect flow, or for any other host the new key
-/// form with the host filled in ([`crate::links::add`]).
-fn no_service_json(hostname: &str, path: &str, vault_id: Option<&str>) -> serde_json::Value {
-    let url = crate::links::add(hostname, path, vault_id);
+/// form with the host filled in ([`crate::links::add`]). It names the
+/// session, so one page ends with both: added, and in the session.
+fn no_service_json(
+    hostname: &str,
+    path: &str,
+    vault_id: Option<&str>,
+    session_id: Option<&str>,
+) -> serde_json::Value {
+    let url = crate::links::add(hostname, path, vault_id, session_id);
     match apps::guidance_provider_for(hostname, path) {
         Some((provider, display_name)) => serde_json::json!({
             "error": ERROR_NO_SERVICE,
@@ -461,11 +497,12 @@ pub fn no_service<S>(
     hostname: &str,
     path: &str,
     vault_id: Option<&str>,
+    session_id: Option<&str>,
 ) -> Response<ForwardBody<S>> {
     decided(Decision::NoCredential, {
         with_no_retry(json_error(
             status,
-            no_service_json(hostname, path, vault_id),
+            no_service_json(hostname, path, vault_id, session_id),
         ))
     })
 }
@@ -1296,7 +1333,8 @@ pub fn approval_no_longer_valid<S>(approval_id: &str) -> Response<ForwardBody<S>
             serde_json::json!({
                 "error": ERROR_APPROVAL_NO_LONGER_VALID,
                 "message": "This request was approved, but while it waited the agent session \
-                            lost the service it uses, or the vault's permissions changed to \
+                            lost the service it uses, a person reconnected that service or \
+                            replaced its key, or the vault's permissions changed to \
                             refuse it. Nothing was sent. Do not send it again on your own: run \
                             `onecli check` to see what the call would do now, and tell your \
                             person.",
@@ -2081,8 +2119,13 @@ mod tests {
 
     #[test]
     fn no_service_preserves_status() {
-        let resp: Response<TestBody> =
-            no_service(StatusCode::UNAUTHORIZED, "gmail.googleapis.com", "/", None);
+        let resp: Response<TestBody> = no_service(
+            StatusCode::UNAUTHORIZED,
+            "gmail.googleapis.com",
+            "/",
+            None,
+            None,
+        );
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(
             resp.headers().get("content-type").unwrap(),
@@ -2092,7 +2135,7 @@ mod tests {
     }
 
     /// A known app: the answer names the app, and the link opens that app's
-    /// connect flow in the vault.
+    /// connect flow in the vault, for the session that asked.
     #[tokio::test]
     async fn no_service_for_a_known_app_names_the_app_and_the_link() {
         let resp: Response<TestBody> = no_service(
@@ -2100,17 +2143,21 @@ mod tests {
             "api.resend.com",
             "/emails",
             Some("v1"),
+            Some("ses-1"),
         );
         let json = body_json(resp).await;
         assert_eq!(json["error"], "no_service");
         assert_eq!(json["provider"], "resend");
         assert_eq!(json["hostname"], "api.resend.com");
-        assert_eq!(json["url"], format!("{}/v/v1?add=resend", dashboard_url()));
+        assert_eq!(
+            json["url"],
+            format!("{}/v/v1?add=resend&session=ses-1", dashboard_url())
+        );
         let message = json["message"].as_str().unwrap();
         assert_eq!(
             message,
             format!(
-                "Resend is not in this agent session's vault. A person can add it here: {}/v/v1?add=resend",
+                "Resend is not in this agent session's vault. A person can add it here: {}/v/v1?add=resend&session=ses-1",
                 dashboard_url()
             )
         );
@@ -2125,6 +2172,7 @@ mod tests {
             "api.internal.example",
             "/v2/things",
             Some("v1"),
+            None,
         );
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
         let json = body_json(resp).await;
@@ -2148,8 +2196,13 @@ mod tests {
     /// Without a vault the link is the dashboard itself, never `/v/`.
     #[tokio::test]
     async fn no_service_without_a_vault_links_the_dashboard() {
-        let resp: Response<TestBody> =
-            no_service(StatusCode::UNAUTHORIZED, "api.resend.com", "/", None);
+        let resp: Response<TestBody> = no_service(
+            StatusCode::UNAUTHORIZED,
+            "api.resend.com",
+            "/",
+            None,
+            Some("ses-1"),
+        );
         assert_eq!(body_json(resp).await["url"], dashboard_url());
     }
 
@@ -2447,6 +2500,38 @@ mod tests {
         assert_eq!(services[0]["display_name"], "Gmail");
         assert_eq!(services[1]["provider"], "confluence");
         assert_eq!(json["example"], "x-onecli-service-id: conn_1");
+        // The sentence alone is enough to name the right one.
+        let message = json["message"].as_str().unwrap();
+        assert!(
+            message.contains(
+                "Gmail alice@gmail.com (id conn_1), Confluence alice.work@company.com (id conn_2)."
+            ),
+            "{message}"
+        );
+        assert!(message.contains("x-onecli-service-id: <id>"), "{message}");
+    }
+
+    /// A label is a person's text: it cannot break the sentence's line, and a
+    /// long list stays short.
+    #[test]
+    fn choices_in_words_cleans_labels_and_stops_at_five() {
+        let choice = |n: usize| crate::connect::ServiceChoice {
+            id: format!("c{n}"),
+            label: Some(format!("a\n\u{202e}b{n}")),
+            provider: "gmail".to_string(),
+            display_name: Some("Gmail"),
+            host: None,
+        };
+        let words = choices_in_words(&(1..=7).map(choice).collect::<Vec<_>>());
+        assert!(
+            !words.contains('\n') && !words.contains('\u{202e}'),
+            "{words}"
+        );
+        assert!(words.contains("(id c5), and 2 more in services"), "{words}");
+        assert!(!words.contains("(id c6)"), "{words}");
+        let mut unnamed = choice(1);
+        unnamed.label = None;
+        assert_eq!(choices_in_words(&[unnamed]), "Gmail (id c1)");
     }
 
     #[tokio::test]

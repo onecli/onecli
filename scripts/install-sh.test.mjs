@@ -329,6 +329,68 @@ test("an IPv6 bind with no host name refuses, after freezing a URL that parses",
   rmSync(set.home, { recursive: true, force: true });
 });
 
+/**
+ * An `lsof`, `ss` and `netstat` on PATH that print the given text, so the
+ * machine's own listeners never decide a test. All exit 0, as BusyBox's lsof
+ * does whatever it finds. One left out prints nothing.
+ */
+const stubPortTools = (output) => {
+  const bin = mkdtempSync(join(tmpdir(), "onecli-port-stub-"));
+  for (const tool of ["lsof", "ss", "netstat"]) {
+    writeFileSync(
+      join(bin, tool),
+      `#!/bin/sh\ncat <<'EOF'\n${output[tool] ?? ""}\nEOF\n`,
+      { mode: 0o755 },
+    );
+  }
+  return { bin, PATH: `${bin}:${process.env.PATH}` };
+};
+
+test("a port counts as taken when any tool names a listener on it", () => {
+  const busyboxLsof = "1\t/bin/busybox\t0\t/dev/null";
+  const cases = [
+    {
+      name: "lsof names it",
+      output: {
+        lsof: "node 4242 me 23u IPv4 0x1 0t0 TCP 127.0.0.1:10254 (LISTEN)",
+      },
+      expected: "yes",
+    },
+    {
+      name: "another user's, which lsof leaves out and ss names",
+      output: { ss: "LISTEN 0 4096 172.17.0.1:10254 0.0.0.0:*" },
+      expected: "yes",
+    },
+    {
+      name: "Alpine, where only netstat names it",
+      output: {
+        lsof: busyboxLsof,
+        netstat: "tcp        0      0 :::10254       :::*       LISTEN      ",
+      },
+      expected: "yes",
+    },
+    {
+      name: "Alpine, with nothing on it",
+      output: { lsof: busyboxLsof },
+      expected: "no",
+    },
+    {
+      name: "a listener on a longer port that starts with the same digits",
+      port: "1025",
+      output: { netstat: "tcp 0 0 0.0.0.0:10254 0.0.0.0:* LISTEN" },
+      expected: "no",
+    },
+  ];
+  for (const { name, port = "10254", output, expected } of cases) {
+    const tools = stubPortTools(output);
+    const r = run(["--print-port-in-use", port], { PATH: tools.PATH });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout.trim(), expected, name);
+    rmSync(r.home, { recursive: true, force: true });
+    rmSync(tools.bin, { recursive: true, force: true });
+  }
+});
+
 test("only 3.2 and later (and latest) refuse a database the vault move skipped", () => {
   const cases = {
     latest: "yes",

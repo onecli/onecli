@@ -153,6 +153,8 @@ jobs:
               # The gateway's origin test runs these cases, as the API's does.
               - 'packages/api/src/lib/trusted-origins-vectors.json'
               - '.github/workflows/ci.yml'
+              # A change to a shared action runs the jobs that use it.
+              - '.github/actions/**'
 
       # The gateway's workspace test build fills most of the 14 GB the
       # runner image leaves free. 22 GB leaves room to grow.
@@ -174,9 +176,9 @@ jobs:
 
       # pg_query runs bindgen over PostgreSQL's parser headers, which loads
       # libclang.
-      - name: Install libclang
+      - name: libclang for bindgen
         if: steps.changes.outputs.rust == 'true'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends libclang-dev clang
+        uses: ./.github/actions/libclang
 
       - name: Cache Rust
         if: steps.changes.outputs.rust == 'true'
@@ -304,6 +306,8 @@ jobs:
               - 'packages/api/**'
               - 'packages/db/prisma/**'
               - '.github/workflows/ci.yml'
+              # A change to a shared action runs the jobs that use it.
+              - '.github/actions/**'
 
       # The gateway target, node_modules and the Postgres image take about
       # 12 GB of the 14 GB the runner image leaves free.
@@ -323,9 +327,9 @@ jobs:
         with:
           toolchain: stable
 
-      - name: Install libclang
+      - name: libclang for bindgen
         if: steps.changes.outputs.e2e == 'true'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends libclang-dev clang
+        uses: ./.github/actions/libclang
 
       - name: Cache Rust
         if: steps.changes.outputs.e2e == 'true'

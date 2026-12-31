@@ -244,7 +244,7 @@ export const VaultServices = ({
       <ServicesTable
         vaultId={vaultId}
         services={rows}
-        column={tab.column}
+        kind={kind}
         stale={services.isPlaceholderData}
         vaultName={vaultName}
         sessionCount={sessionCount}

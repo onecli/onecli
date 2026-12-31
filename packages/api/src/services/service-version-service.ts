@@ -16,9 +16,9 @@ import {
 
 /**
  * A key's versions: one row per value a person set (create, a new value, a
- * restore), the newest 10 kept. A token the gateway refreshes is not a
- * version: the refresh keeps the same grant, and versions of it would push
- * a person's own out within a day.
+ * restore), the newest 10 kept. A refreshed token is not a version: the
+ * refresh keeps the same grant, and versions of it would push a person's
+ * own out within a few days.
  *
  * Each version's value is sealed for its own row (`service_versions`), so it
  * never opens as the service's value, and the service's never opens as a

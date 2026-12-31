@@ -63,9 +63,15 @@ pub const fn external_source_field(column: &'static str) -> Cell {
 pub const EXTERNAL_SOURCE_ONEPASSWORD_TOKEN: Cell =
     external_source_field("connectionData.encrypted_service_account_token");
 
-/// The Bitwarden pairing data (`{"encrypted": ...}`).
+/// The Bitwarden pairing data (`{"encrypted": ...}`) of a connection made
+/// through the Agent Access relay. Nothing writes it any more. It stays
+/// named so a row from then still has its owner.
 pub const EXTERNAL_SOURCE_BITWARDEN_PAIRING: Cell =
     external_source_field("connectionData.encrypted");
+
+/// The Bitwarden Secrets Manager access token.
+pub const EXTERNAL_SOURCE_BITWARDEN_TOKEN: Cell =
+    external_source_field("connectionData.encrypted_access_token");
 
 /// The gateway's own sealed cache entries. They are not database rows: the
 /// organization is the one the cache key is for, and the row is the full
@@ -120,6 +126,11 @@ mod tests {
                 "vault_connections",
                 "connectionData.encrypted",
             ),
+            (
+                EXTERNAL_SOURCE_BITWARDEN_TOKEN,
+                "vault_connections",
+                "connectionData.encrypted_access_token",
+            ),
             (GATEWAY_CACHE, "gateway_cache", "sealed"),
             (KEPT_CALL, "gateway_kept_calls", "call"),
             (KEPT_ANSWER, "gateway_kept_calls", "answer"),
@@ -137,6 +148,7 @@ mod tests {
             APP_CONFIG_CREDENTIALS,
             EXTERNAL_SOURCE_ONEPASSWORD_TOKEN,
             EXTERNAL_SOURCE_BITWARDEN_PAIRING,
+            EXTERNAL_SOURCE_BITWARDEN_TOKEN,
             GATEWAY_CACHE,
             KEPT_CALL,
             KEPT_ANSWER,

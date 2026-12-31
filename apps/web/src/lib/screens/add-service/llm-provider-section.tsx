@@ -64,7 +64,6 @@ export const LlmProviderSection = ({
     ) : null}
     <LlmKeyRow
       vaultId={vaultId}
-      host={provider.host}
       label={provider.keyLabel}
       keyUrl={provider.keyUrl}
       pending={pending}

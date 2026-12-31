@@ -54,7 +54,6 @@ describe("gateway-sources", () => {
       [422, "CONNECTION_REJECTED", "UNPROCESSABLE"],
       [404, "NOT_CONNECTED", "CONFLICT"],
       [404, "NOT_FOUND", "NOT_FOUND"],
-      [422, "NOT_SUPPORTED", "UNPROCESSABLE"],
       [429, "RATE_LIMITED", "RATE_LIMITED"],
       [503, "UNAVAILABLE", "UNAVAILABLE"],
       [500, "SOMETHING_NEW", "UNAVAILABLE"],

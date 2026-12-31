@@ -5,11 +5,11 @@ import {
   type ConnectFormProps,
 } from "./connect-source-form";
 
-/** Connects Bitwarden with the pairing code `aac listen --psk` prints. */
+/** Connects Bitwarden Secrets Manager with a machine account's access token. */
 export const ConnectBitwardenForm = (props: ConnectFormProps) => (
   <ConnectSourceForm
     {...props}
     provider="bitwarden"
-    inputOf={(pairingCode) => ({ provider: "bitwarden", pairingCode })}
+    inputOf={(accessToken) => ({ provider: "bitwarden", accessToken })}
   />
 );

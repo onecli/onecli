@@ -66,7 +66,7 @@ export const SettingsTabs = ({ orgId }: SettingsTabsProps) => {
         label: entry.title,
         href: screenPath(orgId, entry.page),
         trailing: locked(entry.page) ? (
-          <PlanLock words={words.tab} />
+          <PlanLock words={words.locked} />
         ) : undefined,
       }))}
     />

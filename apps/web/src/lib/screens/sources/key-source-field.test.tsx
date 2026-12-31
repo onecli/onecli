@@ -40,10 +40,7 @@ const source = (provider: string): VaultSource => ({
   provider,
   name: null,
   status: "paired",
-  capabilities: {
-    browse: provider === "onepassword",
-    search: provider === "bitwarden",
-  },
+  capabilities: { browse: true, search: false },
   usedBy: 0,
   sessionsCanList: false,
   lastConnectedAt: null,
@@ -70,7 +67,6 @@ const Field = ({ start = null }: { start?: KeySource | null }) => {
   return (
     <KeySourceField
       vaultId="v1"
-      host="api.openai.com"
       picked={value}
       onPickedChange={(next) => {
         picked(next);
@@ -164,7 +160,7 @@ describe("the source button", () => {
     ).toEqual(["1Password", "Bitwarden"]);
     await user.click(screen.getByRole("menuitem", { name: "Bitwarden" }));
     expect(
-      await screen.findByRole("dialog", { name: "Use a Bitwarden login" }),
+      await screen.findByRole("dialog", { name: "Use a Bitwarden secret" }),
     ).toBeInTheDocument();
   });
 });
@@ -232,6 +228,118 @@ describe("the 1Password picker", () => {
     expect(screen.getByText("Engineering / OpenAI")).toBeInTheDocument();
   });
 
+  /** The picker open on two vaults, with the search "bet" held back until
+   *  `answer` is called. */
+  const searching = async () => {
+    let answer: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    api.entries.mockImplementation(async (_id, query) => {
+      if (query?.parent) return page([]);
+      if (!query?.search) {
+        return page([
+          entry("folder", "a", "Alpha"),
+          entry("folder", "b", "Beta"),
+        ]);
+      }
+      await held;
+      return page(query.search === "bet" ? [entry("folder", "b", "Beta")] : []);
+    });
+    const user = show([source("onepassword")]);
+    await user.click(
+      await screen.findByRole("button", { name: "Use a value from 1Password" }),
+    );
+    const dialog = within(await screen.findByRole("dialog"));
+    await dialog.findByRole("option", { name: /Alpha/ });
+    return { user, dialog, answer };
+  };
+
+  it("Enter right after typing searches, and never opens a row of the search before", async () => {
+    const { user, dialog, answer } = await searching();
+    // Alpha is lit. Enter lands before the typing has rested, and again
+    // while the search is on its way.
+    await user.type(dialog.getByRole("combobox"), "bet{Enter}{Enter}");
+    expect(api.entries).toHaveBeenLastCalledWith("src-onepassword", {
+      parent: undefined,
+      search: "bet",
+      cursor: undefined,
+    });
+    expect(dialog.queryByRole("button", { name: "Alpha" })).toBeNull();
+    answer();
+    await waitFor(() =>
+      expect(dialog.queryByRole("option", { name: /Alpha/ })).toBeNull(),
+    );
+    await user.keyboard("{Enter}");
+    expect(
+      await dialog.findByRole("button", { name: "Beta" }),
+    ).toBeInTheDocument();
+  });
+
+  it("keeps a level's rows while a search of it loads, and says nothing matches only once it knows", async () => {
+    const { user, dialog, answer } = await searching();
+    await user.type(dialog.getByRole("combobox"), "zzz{Enter}");
+    expect(dialog.getByRole("option", { name: /Alpha/ })).toBeInTheDocument();
+    expect(dialog.getByRole("listbox")).toHaveAttribute("aria-busy", "true");
+    expect(dialog.queryByText(/Nothing matches/)).toBeNull();
+    answer();
+    expect(await dialog.findByText(/Nothing matches/)).toBeInTheDocument();
+  });
+
+  it("a click takes no row of the search before", async () => {
+    const { user, dialog, answer } = await searching();
+    const old = dialog.getByRole("option", { name: /Alpha/ });
+    // Before the typing has rested, then while the search is on its way.
+    await user.type(dialog.getByRole("combobox"), "bet");
+    await user.click(old);
+    await user.type(dialog.getByRole("combobox"), "{Enter}");
+    await user.click(old);
+    expect(old).toHaveAttribute("aria-disabled", "true");
+    expect(dialog.queryByRole("button", { name: "Alpha" })).toBeNull();
+    answer();
+    await waitFor(() =>
+      expect(dialog.queryByRole("option", { name: /Alpha/ })).toBeNull(),
+    );
+    await user.click(dialog.getByRole("option", { name: /Beta/ }));
+    expect(
+      await dialog.findByRole("button", { name: "Beta" }),
+    ).toBeInTheDocument();
+  });
+
+  it("starts an answer at its first row, whatever was lit while it loaded", async () => {
+    const { user, dialog, answer } = await searching();
+    await user.type(dialog.getByRole("combobox"), "bet{Enter}{ArrowDown}");
+    await user.hover(dialog.getByRole("option", { name: /Beta/ }));
+    answer();
+    await waitFor(() =>
+      expect(dialog.queryByRole("option", { name: /Alpha/ })).toBeNull(),
+    );
+    expect(dialog.getByRole("option", { name: /Beta/ })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+  });
+
+  it("never shows one level's rows in the place of the next", async () => {
+    const { user, dialog } = await searching();
+    let open: () => void = () => undefined;
+    api.entries.mockImplementation(async () => {
+      await new Promise<void>((resolve) => {
+        open = resolve;
+      });
+      return page([entry("item", "b/i", "OpenAI")]);
+    });
+    await user.click(dialog.getByRole("option", { name: /Beta/ }));
+    expect(dialog.getByRole("status", { name: "Loading" })).toBeInTheDocument();
+    expect(dialog.queryByRole("option")).toBeNull();
+    // An arrow pressed while nothing is listed leaves the first row lit.
+    await user.keyboard("{ArrowDown}");
+    open();
+    expect(
+      await dialog.findByRole("option", { name: /OpenAI/ }),
+    ).toHaveAttribute("aria-selected", "true");
+  });
+
   it("keeps the row the arrow keys light in sight", async () => {
     api.entries.mockResolvedValue(
       page(
@@ -280,114 +388,86 @@ describe("the 1Password picker", () => {
 });
 
 describe("the Bitwarden picker", () => {
-  it("finds by the key's host, shows who was found, and picks the password", async () => {
-    api.entries.mockResolvedValue(
-      page([
-        entry(
-          "field",
-          "password",
-          "Password",
-          "ada@x.io · api.openai.com",
-          "bw://it-1/password",
-        ),
-        entry(
-          "field",
-          "username",
-          "Username",
-          "ada@x.io · api.openai.com",
-          "bw://it-1/username",
-        ),
-      ]),
+  const PROJECT = "00000000-0000-4000-8000-000000000001";
+  const SECRET = "00000000-0000-4000-8000-000000000002";
+
+  it("drills project, secret, and picks the secret's id with its names", async () => {
+    api.entries.mockImplementation(async (_id, query) =>
+      query?.parent === PROJECT
+        ? page([
+            entry("field", SECRET, "OPENAI_API_KEY", null, `bw://${SECRET}`),
+          ])
+        : page([entry("folder", PROJECT, "Production")]),
     );
     const user = show([source("bitwarden")]);
     await user.click(
       await screen.findByRole("button", { name: "Use a value from Bitwarden" }),
     );
-    const dialog = within(await screen.findByRole("dialog"));
-    expect(dialog.getByLabelText("Website")).toHaveValue("api.openai.com");
-    // Nothing is asked before Find: the person approves each ask.
-    expect(api.entries).not.toHaveBeenCalled();
-    await user.click(dialog.getByRole("button", { name: "Find" }));
-    expect(
-      await dialog.findByText("Found: ada@x.io · api.openai.com"),
-    ).toBeInTheDocument();
-    expect(api.entries).toHaveBeenCalledWith("src-bitwarden", {
-      parent: undefined,
-      search: "api.openai.com",
+    const dialog = within(
+      await screen.findByRole("dialog", { name: "Use a Bitwarden secret" }),
+    );
+    expect(dialog.getByRole("combobox")).toHaveAccessibleName(
+      "Search projects",
+    );
+    await user.click(await dialog.findByRole("option", { name: /Production/ }));
+    expect(api.entries).toHaveBeenLastCalledWith("src-bitwarden", {
+      parent: PROJECT,
+      search: undefined,
       cursor: undefined,
     });
-    await user.click(dialog.getByRole("button", { name: "Use password" }));
+    // The path holds the project, a way back.
+    expect(
+      await dialog.findByRole("button", { name: "Production" }),
+    ).toBeInTheDocument();
+    expect(dialog.getByRole("combobox")).toHaveAccessibleName("Search secrets");
+    await user.click(
+      await dialog.findByRole("option", { name: /OPENAI_API_KEY/ }),
+    );
     expect(picked).toHaveBeenCalledWith({
       provider: "bitwarden",
-      ref: "bw://it-1/password",
-      label: ["ada@x.io · api.openai.com", "Password"],
+      ref: `bw://${SECRET}`,
+      label: ["Production", "OPENAI_API_KEY"],
     });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(outerSubmit).not.toHaveBeenCalled();
+    // The field's place is taken by the picked row.
+    expect(screen.queryByLabelText("API key or secret")).toBeNull();
+    expect(screen.getByText("OPENAI_API_KEY")).toBeInTheDocument();
+    expect(screen.getByText("Production")).toBeInTheDocument();
   });
 
-  it("with no single login found, says several may match and offers the item id", async () => {
+  it("says what to do when the machine account reads no project", async () => {
     api.entries.mockResolvedValue(page([]));
     const user = show([source("bitwarden")]);
     await user.click(
       await screen.findByRole("button", { name: "Use a value from Bitwarden" }),
     );
     const dialog = within(await screen.findByRole("dialog"));
-    await user.click(dialog.getByRole("button", { name: "Find" }));
-    expect(await dialog.findByRole("status")).toHaveTextContent(
-      "No single login found for api.openai.com. If several logins match, paste the item id instead.",
-    );
-    await user.click(
-      dialog.getByRole("button", { name: "paste the item id instead" }),
-    );
-    expect(dialog.getByLabelText("Item id")).toBeInTheDocument();
+    expect(
+      await dialog.findByText(
+        "No projects. Give the machine account access to one.",
+      ),
+    ).toBeInTheDocument();
   });
 
-  it("Enter in the website finds, and never submits the key form behind", async () => {
-    api.entries.mockResolvedValue(page([]));
+  it("says so in fixed words when Bitwarden cannot be reached", async () => {
+    api.entries.mockRejectedValue(
+      new V2ApiError({
+        status: 503,
+        code: null,
+        message: "vendor words",
+        details: [],
+        requestId: null,
+      }),
+    );
     const user = show([source("bitwarden")]);
     await user.click(
       await screen.findByRole("button", { name: "Use a value from Bitwarden" }),
     );
-    const dialog = within(await screen.findByRole("dialog"));
-    await user.type(dialog.getByLabelText("Website"), "{Enter}");
-    await dialog.findByText(/^No single login found/);
-    expect(api.entries).toHaveBeenCalled();
-    expect(outerSubmit).not.toHaveBeenCalled();
-    // Nothing found: nothing to use, and it looks so.
-    const use = dialog.getByRole("button", { name: "Use password" });
-    expect(use).toBeDisabled();
-    expect(use).not.toHaveAttribute("data-variant", "brand");
-    // Enter in the item id field stays inside too.
-    await user.click(
-      dialog.getByRole("button", { name: "Paste an item id instead" }),
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Could not reach Bitwarden. Try again.",
     );
-    await user.type(dialog.getByLabelText("Item id"), "x{Enter}");
-    expect(outerSubmit).not.toHaveBeenCalled();
-  });
-
-  it("takes a pasted item id and the username, and refuses what is not an id", async () => {
-    const user = show([source("bitwarden")]);
-    await user.click(
-      await screen.findByRole("button", { name: "Use a value from Bitwarden" }),
-    );
-    const dialog = within(await screen.findByRole("dialog"));
-    await user.click(
-      dialog.getByRole("button", { name: "Paste an item id instead" }),
-    );
-    await user.type(dialog.getByLabelText("Item id"), "../x");
-    await user.click(dialog.getByRole("radio", { name: "Username" }));
-    await user.click(dialog.getByRole("button", { name: "Use username" }));
-    expect(dialog.getByRole("alert")).toHaveTextContent(
-      "This is not a Bitwarden item id.",
-    );
-    expect(picked).not.toHaveBeenCalled();
-    await user.clear(dialog.getByLabelText("Item id"));
-    await user.type(dialog.getByLabelText("Item id"), "it-9");
-    await user.click(dialog.getByRole("button", { name: "Use username" }));
-    expect(picked).toHaveBeenCalledWith({
-      provider: "bitwarden",
-      ref: "bw://it-9/username",
-      label: ["it-9", "Username"],
-    });
+    expect(document.body.textContent).not.toContain("vendor words");
   });
 });
 

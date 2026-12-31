@@ -7,7 +7,7 @@ import { parkReturn } from "@/lib/auth/post-auth-return";
 import { ConnectFrame } from "./_components/connect-frame";
 import { ApproveSkeleton } from "./approve/[vaultId]/[sessionId]/_components/approve-skeleton";
 import { AuthorizeSkeleton } from "./authorize/[requestId]/_components/authorize-skeleton";
-import { ConnectCardSkeleton } from "./o/[orgId]/v/[vaultId]/connect/_components/connect-card-skeleton";
+import { VaultConnectWait } from "./o/[orgId]/v/[vaultId]/connect/_components/vault-connect-wait";
 
 const VAULT_CONNECT = /^\/o\/[^/]+\/v\/[^/]+\/connect\/?$/;
 
@@ -23,7 +23,7 @@ const pagePicture = (pathname: string): React.ReactNode =>
   ) : pathname.startsWith("/authorize/") ? (
     <AuthorizeSkeleton />
   ) : VAULT_CONNECT.test(pathname) ? (
-    <ConnectCardSkeleton />
+    <VaultConnectWait />
   ) : null;
 
 /**
@@ -46,8 +46,8 @@ export default function ConnectLayout({
     if (isLoading || isAuthenticated) return;
     // Back here after sign-in. An agent's connect link
     // (`/v/<vault>?add=gmail`) keeps its query, rebuilt from known parts,
-    // so the connect opens and not the dashboard. Any other page parks its
-    // path only.
+    // so the connect opens and not the dashboard, and an approve link keeps
+    // the request it names. Any other page parks its path only.
     parkReturn(pathname, new URLSearchParams(window.location.search));
     router.replace("/auth/login");
   }, [isLoading, isAuthenticated, router, pathname]);

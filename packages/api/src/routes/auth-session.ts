@@ -7,7 +7,7 @@ import {
 import type { SessionUser } from "../providers/types";
 import { withLegacyProjectId } from "../lib/legacy-project-compat";
 import { logger } from "../lib/logger";
-import { findUsableDefaultWorkspace } from "../services/default-workspace";
+import { defaultWorkspaceForSignIn } from "../services/default-workspace";
 import {
   ensureUserOrganization,
   findUserFirstOrganizationId,
@@ -47,12 +47,23 @@ export interface SessionHooks {
    * make the row (two tabs) did not make it and does not fire.
    * `context.bootstrappedOrg` says whether the default org bootstrap ran
    * for this user; editions use it to tell organic signups apart from users
-   * the build places in an existing org.
+   * the build places in an existing org. It is about THIS request, and
+   * another tab's may have made the organization, so `context.hasVault` says
+   * whether the person has a vault of their own now, whoever made it.
+   * `context.signInId` and `context.identityProviders` are the session's:
+   * the id it signs in with, and the providers it came through (none for an
+   * email sign-in).
    */
   onUserCreated(
     user: { email: string; name: string | null },
     attributes: SessionAttributes,
-    context: { bootstrappedOrg: boolean },
+    context: {
+      bootstrappedOrg: boolean;
+      hasVault: boolean;
+      signInId: string;
+      identityProviders: readonly string[];
+      createdAt: Date;
+    },
   ): void;
   /**
    * Whether a user with no organization should be given one now.
@@ -156,7 +167,10 @@ export const syncSessionIdentity = async (
     extra,
   );
   if (synced === "conflict") return { kind: "conflict" };
-  const { user: dbUser, firstSignIn, madeRow } = synced;
+  const { firstSignIn, madeRow } = synced;
+  // Another tab can already be connecting a service by the time the
+  // insert returns. The row's time keeps the two actions in order.
+  const { createdAt, ...dbUser } = synced.user;
 
   // The build's membership hook runs before the default
   // workspace resolution so a just-created membership's workspace is what
@@ -177,7 +191,8 @@ export const syncSessionIdentity = async (
   // Only a workspace the person can use is answered, and only that
   // one is seeded with a key. A workspace they created and were taken
   // off is not theirs to open.
-  let defaultWorkspace = await findUsableDefaultWorkspace(dbUser.id);
+  const initial = await defaultWorkspaceForSignIn(dbUser.id);
+  let defaultWorkspace = initial?.workspace ?? null;
 
   // `created` (not "the gate passed") feeds `onUserCreated`: a sync that
   // converged on a concurrent winner's org, or repaired a half-provisioned
@@ -204,6 +219,11 @@ export const syncSessionIdentity = async (
   if (madeRow) {
     _hooks.onUserCreated({ email: dbUser.email, name: dbUser.name }, extra, {
       bootstrappedOrg,
+      // Of their own: someone who joins may be shown a vault shared with them.
+      hasVault: initial ? initial.own : defaultWorkspace !== null,
+      signInId: user.id,
+      identityProviders: user.identityProviders ?? [],
+      createdAt,
     });
   }
 

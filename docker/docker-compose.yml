@@ -36,10 +36,10 @@ services:
 
   # One-shot: applies database migrations, then exits. The api waits for it to
   # complete successfully, and web + gateway wait on the api's health check, so
-  # a ready api still means a ready schema. Requires Docker Compose >= 2.19
-  # (one-shot dependencies under `up --wait`). The image shares ONECLI_VERSION
-  # with every service: migrations and the code reading the schema always move
-  # together.
+  # a ready api still means a ready schema. Requires Docker Compose >= 2.24
+  # (the `path` and `required` form of env_file below). The image shares
+  # ONECLI_VERSION with every service: migrations and the code reading the
+  # schema always move together.
   migrations:
     image: ghcr.io/onecli/onecli-migrations:${ONECLI_VERSION:-latest}
     container_name: onecli-migrations

@@ -380,11 +380,11 @@ const hasGroupIdentity = (
   identities: PolicyIdentityInput[] | undefined,
 ): boolean => (identities ?? []).some((i) => i.type === "group");
 
-// The paid-plan gate keys off the modifiers + directory identities, reusing the
-// existing RuleActionGate (requireApproval → "manual_approval" [team], rateLimit
-// → "rate_limit" [pro], a directory identity → "identity_directory" → "groups"
-// [enterprise]; a group identity additionally → "identity_directory_group",
-// the action the self-host entitlement gate keys on).
+// What a rule write asks the RuleActionGate about: its modifiers and its
+// directory identities (requireApproval → "manual_approval", rateLimit →
+// "rate_limit", a directory identity → "identity_directory"; a group identity
+// additionally → "identity_directory_group", the action the self-host
+// entitlement gate keys on). Which plan each needs is the gate's to know.
 export const gatedActions = (rule: {
   rateLimit?: number | null;
   requireApproval?: boolean | null;
@@ -647,7 +647,7 @@ export const assertAccessLimitValid = async (
     // and the dialog, which offers Resources only on an Allow).
     throw new ServiceError(
       "UNPROCESSABLE",
-      "access limits (repositories/folders) apply only to Allow rules",
+      "access limits (repositories/folders/calendars) apply only to Allow rules",
     );
   }
   const connectionIds = [
@@ -666,7 +666,7 @@ export const assertAccessLimitValid = async (
     // the team-tier entitlement gate below (which lives only in the loop).
     throw new ServiceError(
       "UNPROCESSABLE",
-      "an access limit (repositories/folders) requires a connection target",
+      "an access limit (repositories/folders/calendars) requires a connection target",
     );
   }
   const organizationId =
@@ -948,12 +948,13 @@ export const updatePolicyRule = async (
     );
   }
   // Gate only the paid modifiers / directory identities this update actually
-  // enables — a name-only edit of a grandfathered rule shouldn't re-check the plan.
+  // enables: a name-only edit of a grandfathered rule shouldn't re-check the
+  // plan, and neither should one that sends back the approval the rule has.
   await getRuleActionGate().assertAllowed(
     scope,
     gatedActions({
       rateLimit: input.rateLimit,
-      requireApproval: input.requireApproval,
+      requireApproval: input.requireApproval && !existing.requireApproval,
       hasDirectoryIdentity: hasDirectoryIdentity(input.identities),
       hasGroupIdentity: hasGroupIdentity(input.identities),
     }),

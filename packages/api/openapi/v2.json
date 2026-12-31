@@ -128,6 +128,41 @@
               "null"
             ]
           },
+          "sessionStartedBy": {
+            "description": "Who started the session, as the session's own startedBy names them. null: the session was deleted since.",
+            "properties": {
+              "identity": {
+                "$ref": "#/components/schemas/AgentSessionStartingIdentity"
+              },
+              "mcpApp": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/McpApp"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "For mcp: the chat app the person connected. null otherwise."
+              },
+              "person": {
+                "description": "The member's name, else their email: who started it, or who approved its request. For a device: its person. null: a machine identity started it, or that account is gone and the session works no more.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "person",
+              "identity",
+              "mcpApp"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
           "status": {
             "description": "The HTTP status the agent received.",
             "type": "integer"
@@ -142,6 +177,7 @@
           "vaultId",
           "sessionId",
           "sessionName",
+          "sessionStartedBy",
           "method",
           "host",
           "path",
@@ -385,7 +421,7 @@
             "type": "string"
           },
           "readAgain": {
-            "description": "true: the call was a GET or HEAD that its service answered with a status under 400, and the answer's body was kept. The same call sent again gets this same answer every time until expiresAt, and no person is asked. It is a new call instead once your session has another service for it than the one that was answered. DELETE on this call drops the answer, and the same call sent again is then a new call. false for every other state and answer.",
+            "description": "true: the call was a GET or HEAD that its service answered with a status under 400, and the answer's body was kept. The same call sent again gets this same answer every time until expiresAt, and no person is asked. It is a new call instead once your session has another service for it than the one that was answered, or a person has reconnected that service or replaced its key. DELETE on this call drops the answer, and the same call sent again is then a new call. false for every other state and answer.",
             "type": "boolean"
           },
           "state": {
@@ -419,6 +455,40 @@
       },
       "AgentSessionCheck": {
         "properties": {
+          "accounts": {
+            "description": "Asked by app: the accounts of that app this session has, each by its address or the name a person gave it. allowed is about these accounts and no other: when your person means a different one, give them anotherUrl. With more than one, name the account in each call: its id in the x-onecli-service-id header. Empty for a call and for a host.",
+            "items": {
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "state": {
+                  "enum": [
+                    "working",
+                    "needs_reconnecting"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "name",
+                "state"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "anotherUrl": {
+            "description": "Asked by app: the link where a person adds one more account of it, whatever the decision. Show it to your person as it is. null for a call and for a host.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "app": {
             "description": "The app the call is for. null: no app is known for it.",
             "properties": {
@@ -521,7 +591,9 @@
           "code",
           "url",
           "app",
-          "approveUrl"
+          "approveUrl",
+          "accounts",
+          "anotherUrl"
         ],
         "type": "object"
       },
@@ -1960,9 +2032,10 @@
           {
             "additionalProperties": false,
             "properties": {
-              "pairingCode": {
-                "description": "The code `aac listen --psk` prints on the machine that runs the Bitwarden listener.",
-                "pattern": "^[0-9a-fA-F]{64}_[0-9a-fA-F]{64}$",
+              "accessToken": {
+                "description": "An access token of a Bitwarden Secrets Manager machine account. Never shown again.",
+                "maxLength": 512,
+                "pattern": "^0\\.[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\\.[A-Za-z0-9]{1,128}:[A-Za-z0-9+/]{22}(?:==)?$",
                 "type": "string"
               },
               "provider": {
@@ -1974,7 +2047,7 @@
             },
             "required": [
               "provider",
-              "pairingCode"
+              "accessToken"
             ],
             "type": "object"
           }
@@ -2400,6 +2473,41 @@
         ],
         "type": "object"
       },
+      "KeyPermissions": {
+        "description": "For an app given a key, when the app can be asked what the key may do: where that is set at the app. Once changed there, POST /services/{id}/permissions/refresh reads it again. null: a plain key, an app that is signed in to, or one that cannot be asked. Always null for an identity, which changes nothing at the app: the page can name the key's user.",
+        "properties": {
+          "change": {
+            "description": "What to change at the app, for a key that is not given a permission itself, for example \"Change the role of the key's user\". null: the permission is added to the key, or to its user.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "linkText": {
+            "description": "What a link to the page says, for example \"About roles\". null: the app has no words of its own, and permissions are added there.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "page": {
+            "description": "The page at the app where the key's permissions are set, for example its IAM user in the AWS console. null: the app gives no address for it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "page",
+          "linkText",
+          "change"
+        ],
+        "type": [
+          "object",
+          "null"
+        ]
+      },
       "KeySource": {
         "description": "Where the key reads its value. null: a value kept here, or an app.",
         "properties": {
@@ -2418,7 +2526,7 @@
             "type": "string"
           },
           "ref": {
-            "description": "The item's reference, for example op://Engineering/OpenAI/credential or bw://<item id>/password. Never the value.",
+            "description": "The item's reference, for example op://Engineering/OpenAI/credential or bw://<secret id>. Never the value.",
             "type": "string"
           }
         },
@@ -2667,6 +2775,8 @@
               "claude",
               "claude-code",
               "codex",
+              "cursor",
+              "muse",
               "vscode",
               "other"
             ],
@@ -2942,6 +3052,34 @@
         ],
         "type": "object"
       },
+      "NotGrantedPermission": {
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "scope": {
+            "description": "The app's own id for the permission.",
+            "type": "string"
+          },
+          "tools": {
+            "description": "The tools the connection cannot use now and needs this permission for: their ids, as in tools. A tool that works with either of two missing permissions is under both, and so is one that needs both. Empty when no tool waits on it, and for an app whose tools are not matched to single permissions: the tools it cannot use are then those with granted false.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "scope",
+          "name",
+          "description",
+          "tools"
+        ],
+        "type": "object"
+      },
       "OrgApp": {
         "properties": {
           "configured": {
@@ -3180,6 +3318,8 @@
               "claude",
               "claude-code",
               "codex",
+              "cursor",
+              "muse",
               "vscode",
               "other"
             ],
@@ -3563,6 +3703,7 @@
             "type": "string"
           },
           "requireApproval": {
+            "description": "true, with action allow: a person approves each matching request first. Where the deployment has plans, a new approval needs one that has approvals. Without it the write is refused, 403 with a detail whose issue is plan_required, and nothing is saved. An approval already set stays, and can be sent back as it is.",
             "type": "boolean"
           },
           "targets": {
@@ -3877,6 +4018,7 @@
             ]
           },
           "requireApproval": {
+            "description": "true, with action allow: a person approves each matching request first. Where the deployment has plans, a new approval needs one that has approvals. Without it the write is refused, 403 with a detail whose issue is plan_required, and nothing is saved. An approval already set stays, and can be sent back as it is.",
             "type": "boolean"
           },
           "targets": {
@@ -4184,6 +4326,10 @@
             "description": "true: the app's tools are every request it can make (a database), so otherReads and otherWrites decide no request. false: a request outside the tools gets one of those two levels.",
             "type": "boolean"
           },
+          "missingPermissions": {
+            "description": "true: the app asks for a permission the connection does not hold. The service's permissions name them (notGranted). Always false for a plain key.",
+            "type": "boolean"
+          },
           "never": {
             "description": "Tools refused.",
             "type": "integer"
@@ -4230,6 +4376,17 @@
               "null"
             ]
           },
+          "ungranted": {
+            "description": "What the connection was given no permission for at its app: read, write, or both. Agents cannot use it until the permission is given, whatever the levels say. Both: agents can use nothing of the service. This is what a request does, not its method: a read sent as a POST still works without write, and otherWrites decides it. Always empty for a plain key.",
+            "items": {
+              "enum": [
+                "read",
+                "write"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
           "write": {
             "$ref": "#/components/schemas/PermissionLevelCounts"
           }
@@ -4243,7 +4400,9 @@
           "ask",
           "never",
           "read",
-          "write"
+          "write",
+          "ungranted",
+          "missingPermissions"
         ],
         "type": "object"
       },
@@ -4267,7 +4426,7 @@
         "properties": {
           "source": {
             "additionalProperties": false,
-            "description": "Where the gateway reads the value instead of one kept here: an item in a secret manager connected to this vault. Needs vault manage.\n\n- `provider`: `onepassword` or `bitwarden`.\n- `ref`: for onepassword `op://vault/item/field` or `op://vault/item/section/field`; for bitwarden `bw://<item id>/password` or `bw://<item id>/username`. `GET /v2/sources/{id}/entries` lists them.\n- `label`: up to 4 names to show for it, for example the vault, item and field. Each is kept trimmed and cut to 200 characters (ending in …), and an empty one is left out.",
+            "description": "Where the gateway reads the value instead of one kept here: an item in a secret manager connected to this vault. Needs vault manage.\n\n- `provider`: `onepassword` or `bitwarden`.\n- `ref`: for onepassword `op://vault/item/field` or `op://vault/item/section/field`; for bitwarden `bw://<secret id>`, the id of a Secrets Manager secret. `GET /v2/sources/{id}/entries` lists them.\n- `label`: up to 4 names to show for it, for example the vault, item and field. Each is kept trimmed and cut to 200 characters (ending in …), and an empty one is left out.",
             "example": {
               "label": [
                 "Engineering",
@@ -4351,6 +4510,9 @@
           "id": {
             "type": "string"
           },
+          "keyPermissions": {
+            "$ref": "#/components/schemas/KeyPermissions"
+          },
           "kind": {
             "enum": [
               "app",
@@ -4420,7 +4582,8 @@
           "version",
           "deletedAt",
           "purgeAt",
-          "source"
+          "source",
+          "keyPermissions"
         ],
         "type": "object"
       },
@@ -4526,7 +4689,7 @@
               },
               "source": {
                 "additionalProperties": false,
-                "description": "Where the gateway reads the value instead of one kept here: an item in a secret manager connected to this vault. Needs vault manage.\n\n- `provider`: `onepassword` or `bitwarden`.\n- `ref`: for onepassword `op://vault/item/field` or `op://vault/item/section/field`; for bitwarden `bw://<item id>/password` or `bw://<item id>/username`. `GET /v2/sources/{id}/entries` lists them.\n- `label`: up to 4 names to show for it, for example the vault, item and field. Each is kept trimmed and cut to 200 characters (ending in …), and an empty one is left out.",
+                "description": "Where the gateway reads the value instead of one kept here: an item in a secret manager connected to this vault. Needs vault manage.\n\n- `provider`: `onepassword` or `bitwarden`.\n- `ref`: for onepassword `op://vault/item/field` or `op://vault/item/section/field`; for bitwarden `bw://<secret id>`, the id of a Secrets Manager secret. `GET /v2/sources/{id}/entries` lists them.\n- `label`: up to 4 names to show for it, for example the vault, item and field. Each is kept trimmed and cut to 200 characters (ending in …), and an empty one is left out.",
                 "example": {
                   "label": [
                     "Engineering",
@@ -4602,7 +4765,7 @@
               },
               "source": {
                 "additionalProperties": false,
-                "description": "Where the gateway reads the value instead of one kept here: an item in a secret manager connected to this vault. Needs vault manage.\n\n- `provider`: `onepassword` or `bitwarden`.\n- `ref`: for onepassword `op://vault/item/field` or `op://vault/item/section/field`; for bitwarden `bw://<item id>/password` or `bw://<item id>/username`. `GET /v2/sources/{id}/entries` lists them.\n- `label`: up to 4 names to show for it, for example the vault, item and field. Each is kept trimmed and cut to 200 characters (ending in …), and an empty one is left out.",
+                "description": "Where the gateway reads the value instead of one kept here: an item in a secret manager connected to this vault. Needs vault manage.\n\n- `provider`: `onepassword` or `bitwarden`.\n- `ref`: for onepassword `op://vault/item/field` or `op://vault/item/section/field`; for bitwarden `bw://<secret id>`, the id of a Secrets Manager secret. `GET /v2/sources/{id}/entries` lists them.\n- `label`: up to 4 names to show for it, for example the vault, item and field. Each is kept trimmed and cut to 200 characters (ending in …), and an empty one is left out.",
                 "example": {
                   "label": [
                     "Engineering",
@@ -4677,6 +4840,24 @@
           },
           {
             "properties": {
+              "accessLimit": {
+                "description": "Which part of an app's account agents reach, whatever the permissions say: the ids of the calendars of a Google Calendar service. An empty list: none. null: no limit.",
+                "properties": {
+                  "calendars": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "calendars"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
               "addedBy": {
                 "description": "Who added the key. null: an app, not known, or that person is no longer in the organization.",
                 "properties": {
@@ -4739,7 +4920,8 @@
               "keyId",
               "keyAccount",
               "keyUser",
-              "connectedWith"
+              "connectedWith",
+              "accessLimit"
             ],
             "type": "object"
           }
@@ -4747,6 +4929,17 @@
       },
       "ServicePermissions": {
         "properties": {
+          "grantSetAtApp": {
+            "description": "true: signing in to this app asks for no permissions. What a connection holds is set on the app at its provider, so what is in notGranted is added there first, and signing in again then reads it. notGranted then names only permissions a tool waits on.",
+            "type": "boolean"
+          },
+          "notGranted": {
+            "description": "The app's permissions that the connection does not hold. For an app signed in to, signing in again and giving them clears it, unless grantSetAtApp is true. For an app given a key, they are added at the app (keyPermissions says where), and POST /services/{id}/permissions/refresh then clears it. Empty for a plain key, and for an app that holds them all.",
+            "items": {
+              "$ref": "#/components/schemas/NotGrantedPermission"
+            },
+            "type": "array"
+          },
           "otherReads": {
             "description": "The level of a GET or HEAD request that is none of the app's tools. On a key it is the same as service. On an app that takes one level it is too, from its next save: permissions stored before can still hold two. null: not set.",
             "enum": [
@@ -4803,12 +4996,15 @@
           "otherReads",
           "otherWrites",
           "otherSplit",
-          "tools"
+          "tools",
+          "notGranted",
+          "grantSetAtApp"
         ],
         "type": "object"
       },
       "ServicePermissionsWrite": {
         "additionalProperties": false,
+        "description": "The levels to store. ask, on the service or a tool, is an approval. Where the deployment has plans, a new approval needs one that has approvals. Without it the write is refused, 403 with a detail whose issue is plan_required, and nothing is saved. An approval already set stays, and can be sent back as it is.",
         "properties": {
           "otherReads": {
             "description": "An app's level for a GET or HEAD request that is none of its tools. Left out: the same as service. 422 on a key, with service null, and when it differs from otherWrites on a service whose otherSplit is false.",
@@ -5338,7 +5534,8 @@
                 "type": "boolean"
               },
               "search": {
-                "description": "true: an item is found by a website.",
+                "deprecated": true,
+                "description": "Deprecated, always false: every secret manager is browsed. ?search= on its entries narrows a level by name.",
                 "type": "boolean"
               }
             },
@@ -5435,7 +5632,7 @@
       "SourceEntry": {
         "properties": {
           "detail": {
-            "description": "More about it: an item's category, a field's type, or the username and site Bitwarden found.",
+            "description": "More about it: an item's category or a field's type. null when there is nothing to add.",
             "type": [
               "string",
               "null"
@@ -5479,10 +5676,9 @@
             "type": "boolean"
           },
           "problem": {
-            "description": "Why it does not work now. unavailable: the secret manager or the gateway cannot be reached. listener_offline: the paired listener is not running. rejected: the secret manager refused the stored connection. null: no problem.",
+            "description": "Why it does not work now. unavailable: the secret manager or the gateway cannot be reached. rejected: the secret manager refused the stored connection, so connect it again. null: no problem.",
             "enum": [
               "unavailable",
-              "listener_offline",
               "rejected",
               null
             ],
@@ -5979,6 +6175,19 @@
             "description": "What the tool does, from the app's catalog. Empty when the catalog has none.",
             "type": "string"
           },
+          "fallsTo": {
+            "description": "The level that decides the tool when it has none of its own: otherReads, otherWrites, or service (the stricter of the two) for one that can be either. By how the tool is sent, so a tool that reads can fall to otherWrites.",
+            "enum": [
+              "otherReads",
+              "otherWrites",
+              "service"
+            ],
+            "type": "string"
+          },
+          "granted": {
+            "description": "false: the tool needs a permission the connection does not hold, so the app refuses it whatever its level. For an app signed in to, one the person did not give. For an app given a key, one the key lacks at the app, where the app could be asked. See notGranted. Always true where nothing is known of what the connection holds. Also true for a tool the connection cannot use that is the same request as one it can (monday.com's queries are one address): its level still decides that request, so it is not left out.",
+            "type": "boolean"
+          },
           "level": {
             "description": "allow: always allowed. ask: a person approves each call first. never, on a service: the service's credential is not given to the agent session's calls, and they are sent without it. never, on a tool: the tool is refused. A service at never with a tool above never: that tool works and every other call to the service is refused. null: not set. The gateway gives agent sessions nothing from the service until a level is set, and tells the agent permission_not_set.",
             "enum": [
@@ -6005,7 +6214,9 @@
           "name",
           "description",
           "class",
-          "level"
+          "level",
+          "granted",
+          "fallsTo"
         ],
         "type": "object"
       },
@@ -12764,6 +12975,8 @@
                 "claude",
                 "claude-code",
                 "codex",
+                "cursor",
+                "muse",
                 "vscode",
                 "other"
               ],
@@ -14414,6 +14627,153 @@
           }
         ],
         "summary": "Set what agents may do with a service",
+        "x-onecli-access": {
+          "credentials": [
+            "key",
+            "deviceKey",
+            "personSession"
+          ],
+          "keyPermission": "manage",
+          "role": "member"
+        }
+      }
+    },
+    "/v2/services/{id}/permissions/refresh": {
+      "post": {
+        "description": "For an app given a key whose permissions are set at the app itself and read from it (AWS, Cloudflare, Twilio and others): asks the app again what the stored key may do, keeps the answer, and answers the service's permissions as they read now. An app can answer that it will not say for this key: nothing is then known of it, and every tool is granted. Use it after changing the key's permissions at the app. One question per service at a time: a second one made while the app is being asked answers 429. No level is changed, and nothing of the key is in the answer. Audited as update.",
+        "parameters": [
+          {
+            "description": "Optional. 1 to 255 visible characters. A retry with the same key, path and body returns the first answer (with Idempotent-Replayed: true) for 24 hours. The same key with another path or body is 422 idempotency_conflict.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "maxLength": 255,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "The service's id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "The service's id.",
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServicePermissions"
+                }
+              }
+            },
+            "description": "The service's permissions, as they read now."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Bad request."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Not signed in."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "You cannot use this service's vault."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "No such service in this organization."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Another call with this Idempotency-Key is still running."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "This service's permissions are not read from its app."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The app is already being asked about this service."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Unexpected error."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The app gave no answer: it could not be reached, or it refused the key's question. Nothing was changed."
+          }
+        },
+        "security": [
+          {
+            "userBearer": []
+          }
+        ],
+        "summary": "Read again what a service's key may do",
         "x-onecli-access": {
           "credentials": [
             "key",
@@ -16378,7 +16738,7 @@
                 }
               }
             },
-            "description": "details[0].issue is not_found, not_header_safe (the value cannot go in a header) or invalid_ref."
+            "description": "details[0].issue is not_found, not_header_safe (the value cannot go in a header), invalid_ref or connection_rejected (the secret manager refused the stored connection, so connect it again)."
           },
           "429": {
             "content": {
@@ -16470,24 +16830,24 @@
             }
           },
           {
-            "description": "The id of an entry from an earlier answer: list what is under it. Unset: the top. Browse providers only.",
+            "description": "The id of an entry from an earlier answer: list what is under it. Unset: the top.",
             "in": "query",
             "name": "parent",
             "required": false,
             "schema": {
-              "description": "The id of an entry from an earlier answer: list what is under it. Unset: the top. Browse providers only.",
+              "description": "The id of an entry from an earlier answer: list what is under it. Unset: the top.",
               "maxLength": 512,
               "minLength": 1,
               "type": "string"
             }
           },
           {
-            "description": "Browse providers: keep the names that contain it (any case). Search providers: required, the website to look for.",
+            "description": "Keep the names that contain it (any case).",
             "in": "query",
             "name": "search",
             "required": false,
             "schema": {
-              "description": "Browse providers: keep the names that contain it (any case). Search providers: required, the website to look for.",
+              "description": "Keep the names that contain it (any case).",
               "maxLength": 253,
               "minLength": 1,
               "type": "string"
@@ -16582,7 +16942,7 @@
                 }
               }
             },
-            "description": "Not valid, or details[0].issue is not_supported: this secret manager cannot do that (search providers need search and take no parent)."
+            "description": "Not valid, or details[0].issue is connection_rejected (the secret manager refused the stored connection, so connect it again) or not_supported (it cannot be browsed)."
           },
           "429": {
             "content": {

@@ -18,6 +18,7 @@ use crate::connect::{unlisted_app_for, withheld_for, OutOfSession, PolicyEngineE
 use approval::hold::HoldOutcome;
 use approval::{ApprovalStore, PendingApproval, APPROVAL_TIMEOUT_SECS};
 use cache::CacheStore;
+use common::service_ref::ServiceRef;
 use inject::default_interceptions;
 use policy::PolicyDecision;
 
@@ -933,7 +934,11 @@ async fn forward_request_metered<B: RequestBody>(
     // The secrets this request carries, from the same rules and path filter
     // the injection below applies (materializing adds app rules only, so the
     // secret set it applies is this one).
-    let injected_secret_ids = inject::secret_ids_on_path(&rules.injection_rules, &path);
+    let injected_secrets = inject::secrets_on_path(&rules.injection_rules, &path);
+    let injected_secret_ids: Vec<String> = injected_secrets
+        .iter()
+        .map(|secret| secret.id.clone())
+        .collect();
 
     // Reachable-apps pre-check (DB-free: the set was resolved at
     // connect). Governs ONLY identifiable app providers, so raw/unknown hosts and
@@ -960,11 +965,16 @@ async fn forward_request_metered<B: RequestBody>(
     // it is sent: a call that already went out is never told as blocked, or
     // as over a limit, by a rule that changed after, and reading its answer
     // uses nothing of an allowance.
+    let limit_relied_on = rules
+        .access_limit
+        .as_ref()
+        .filter(|_| context::hooks::request_scope().relies_on_an_earlier_check(host, &path));
     let kept_as = kept::Decided::with(
         has_injections,
-        rules.winning_connection_id.as_deref(),
-        &injected_secret_ids,
-    );
+        rules.winning_connection().as_ref(),
+        &injected_secrets,
+    )
+    .under(limit_relied_on.cloned());
     let req = match (
         entry,
         proxy_ctx.organization_id.as_deref(),
@@ -1166,12 +1176,14 @@ async fn forward_request_metered<B: RequestBody>(
     }
 
     // A kept call a person approved goes out only with the services it was
-    // approved with. Decided here, before anything is minted for it: a
-    // person never approves a call for one account and has it run with
-    // another.
+    // approved with, at the credential each had then. Decided here, before
+    // anything is minted for it: a person never approves a call for one
+    // account and has it run with another. One that goes on from an earlier
+    // call and does not say what it reaches also needs the limit it was kept
+    // under: the check below cannot tell that it is outside a new one.
     if let kept::Entry::Approved(approved) = entry {
-        if approved.decided != kept_as {
-            warn!(method = %method, url = %url, approval_id = %approved.approval_id, "approved with other services than it would go out with now; request not sent");
+        if !approved.decided.may_go_out_as(&kept_as) {
+            warn!(method = %method, url = %url, approval_id = %approved.approval_id, "approved with other services, or under another limit, than it would go out with now; request not sent");
             return Ok(response::approval_no_longer_valid(&approved.approval_id));
         }
     }
@@ -1192,7 +1204,7 @@ async fn forward_request_metered<B: RequestBody>(
                 proxy_ctx,
                 &super::git_answer::remote_url(scheme, host),
                 // A grant covers only the service its approval was for.
-                &kept::service_of(rules.winning_connection_id.as_deref(), &injected_secret_ids),
+                &kept_as.credential(),
                 method.as_str(),
                 &path,
                 whole_body,
@@ -1430,28 +1442,33 @@ async fn forward_request_metered<B: RequestBody>(
             // Where the call came in, when it can be kept: it is then read
             // whole, up to what is kept, to be stored and sent on approval.
             let kept_origin = kept_origin();
-            let (summary_bytes, fwd_body, kept_body): (
-                Cow<'_, [u8]>,
-                reqwest::Body,
-                Option<Vec<u8>>,
-            ) = match &condition_buffer {
+            // The connection's limit can change while the call waits, and the
+            // new one is then checked against this call. A body that only
+            // the new check reads was not buffered above, so it is kept here.
+            let limit_can_read = rules.winning_connection_id.is_some()
+                && context::hooks::request_scope().may_need_body(host, method.as_str(), &path);
+            let (summary_bytes, fwd_body, kept_body, body_for_limit) = match &condition_buffer {
                 // Body already buffered for condition matching — borrow its prefix
                 // for the summary instead of copying it again.
                 Some(buf) if kept_origin.is_none() => {
                     let take = buf.bytes.len().min(peek_limit);
-                    (Cow::Borrowed(&buf.bytes[..take]), body, None)
+                    (Cow::Borrowed(&buf.bytes[..take]), body, None, None)
                 }
                 _ => {
-                    let limit = match kept_origin {
-                        Some(_) => peek_limit.max(kept::BODY_MAX + 1),
-                        None => peek_limit,
+                    let for_limit = limit_can_read && condition_buffer.is_none();
+                    let limit = if kept_origin.is_some() || for_limit {
+                        peek_limit.max(kept::BODY_MAX + 1)
+                    } else {
+                        peek_limit
                     };
                     let start = BodyStart::read(body, limit).await?;
                     let whole = kept_origin.and_then(|_| start.whole(kept::BODY_MAX));
+                    let for_limit = for_limit.then(|| start.whole(kept::BODY_MAX)).flatten();
                     (
                         Cow::Owned(start.prefix(peek_limit)),
                         start.into_body(),
                         whole,
+                        for_limit,
                     )
                 }
             };
@@ -1776,6 +1793,11 @@ async fn forward_request_metered<B: RequestBody>(
                 } => {
                     // The approval says this call may run. Whether the
                     // session may still make it is asked again, now.
+                    let approved_with: Vec<ServiceRef> = rules
+                        .winning_connection()
+                        .into_iter()
+                        .chain(injected_secrets.iter().map(|&secret| secret.clone()))
+                        .collect();
                     let release = release
                         .release(
                             engine,
@@ -1791,6 +1813,13 @@ async fn forward_request_metered<B: RequestBody>(
                                 is_llm_host: policy::is_llm_host(host),
                                 winning_connection_id: rules.winning_connection_id.as_deref(),
                                 injected_secret_ids: &injected_secret_ids,
+                                approved_with: &approved_with,
+                                limited: crate::connect::HeldLimit {
+                                    limit: rules.access_limit.as_ref(),
+                                    host,
+                                    headers: Some(&headers),
+                                    body: body_for_limit.as_deref(),
+                                },
                             },
                         )
                         .await;
@@ -1834,10 +1863,7 @@ async fn forward_request_metered<B: RequestBody>(
                             cache,
                             proxy_ctx,
                             &super::git_answer::remote_url(scheme, host),
-                            &kept::service_of(
-                                rules.winning_connection_id.as_deref(),
-                                &injected_secret_ids,
-                            ),
+                            &kept_as.credential(),
                             method.as_str(),
                             &path,
                             whole_body,
@@ -3166,7 +3192,13 @@ fn no_service_guidance(
 ) -> (&'static str, Response<hooks::ForwardResponseBody>) {
     (
         response::ERROR_NO_SERVICE,
-        response::no_service(status, hostname, path, proxy_ctx.workspace_id.as_deref()),
+        response::no_service(
+            status,
+            hostname,
+            path,
+            proxy_ctx.workspace_id.as_deref(),
+            proxy_ctx.session_id.as_deref(),
+        ),
     )
 }
 
@@ -4129,6 +4161,7 @@ pub(crate) mod tests {
             winning_connection_id: None,
             winning_provider: None,
             github_org_access: None,
+            winning_account_version: 0,
             host_mismatch: None,
         }
     }

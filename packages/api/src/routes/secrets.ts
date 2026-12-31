@@ -14,6 +14,11 @@ import {
   updateSecretSchema,
 } from "../validations/secret";
 import { assertMaySetSource } from "../services/key-source-service";
+import {
+  keyConnecting,
+  SAVE_FAILED,
+  serviceConnectReport,
+} from "../services/service-connect-report";
 import { getResourceHooks } from "../providers";
 import {
   AUDIT_ACTIONS,
@@ -56,16 +61,25 @@ export const secretRoutes = () => {
       await assertMaySetSource(auth, workspaceId, input.source.provider);
     }
 
-    await getResourceHooks().beforeCreateSecret(auth.organizationId);
+    const report = serviceConnectReport({
+      userId: auth.userId,
+      vaultId: workspaceId,
+      service: keyConnecting(input),
+    });
+    await report.during(SAVE_FAILED, () =>
+      getResourceHooks().beforeCreateSecret(auth.organizationId),
+    );
 
     const secret = await withAudit(
       () =>
-        createSecret(
-          { workspaceId },
-          input,
-          // Recorded on the permission a new LLM key gets when the vault
-          // had none (a custom secret starts with no level).
-          auth.userId,
+        report.during(SAVE_FAILED, () =>
+          createSecret(
+            { workspaceId },
+            input,
+            // Recorded on the permission a new LLM key gets when the vault
+            // had none (a custom secret starts with no level).
+            auth.userId,
+          ),
         ),
       (created) => ({
         workspaceId,
@@ -82,6 +96,7 @@ export const secretRoutes = () => {
         },
       }),
     );
+    report.connected();
     // The audited write has flushed this vault at the gateway already.
     return c.json(secret, 201);
   });

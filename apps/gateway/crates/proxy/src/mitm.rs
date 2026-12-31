@@ -27,6 +27,7 @@ use approval::ApprovalStore;
 use ca::CertificateAuthority;
 use cache::CacheStore;
 use common::exec_run::ExecRun;
+use common::service_ref::ServiceRef;
 use inject::InjectionRule;
 
 use super::forward;
@@ -620,6 +621,9 @@ pub struct ResolvedRules {
     /// non-serving wipe, or a swallowed escalation). Same attribution law as
     /// `access_limit`. `Target::Connection` policy decisions bind to it.
     pub winning_connection_id: Option<String>,
+    /// Which sign-in that winning connection's credential belongs to
+    /// ([`db::AppConnectionRow::account_version`]); 0 when none won.
+    pub winning_account_version: i32,
     /// Provider of that winning connection (`github-app`, not the `github`
     /// its shared host resolves to). Request logs are labelled with it, so
     /// two apps on one host stay distinguishable in the activity feed. Same
@@ -657,6 +661,15 @@ impl ResolvedRules {
     /// that read as "none" would quietly let blocked requests through.
     pub fn injects(&self) -> bool {
         !self.injection_rules.is_empty() || !self.pending_injections.is_empty()
+    }
+
+    /// The app connection that won injection, at the sign-in it was resolved
+    /// with.
+    #[must_use]
+    pub fn winning_connection(&self) -> Option<ServiceRef> {
+        self.winning_connection_id
+            .as_deref()
+            .map(|id| ServiceRef::app_connection(id).at(self.winning_account_version))
     }
 }
 
@@ -1012,6 +1025,10 @@ async fn assemble_rules(
             body_transform,
             access_limit,
             github_org_access: crate::github_org_access::record_for(
+                &resp.app_connections,
+                winning_connection_id.as_deref(),
+            ),
+            winning_account_version: connect::account_version_of(
                 &resp.app_connections,
                 winning_connection_id.as_deref(),
             ),

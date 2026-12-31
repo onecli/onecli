@@ -1,3 +1,4 @@
+import { ConnectInputError } from "./connect-input-error";
 import type { AppDefinition } from "./types";
 
 // Pylon (usepylon.com) REST API: one organization API token, sent as a
@@ -38,6 +39,7 @@ export const normalizePylonRegion = (raw: string): PylonRegion | null => {
 /** `GET /me`: the organization (and user) behind the token, as read here. */
 interface PylonMeResponse {
   data?: {
+    id?: string;
     name?: string;
     user?: { email?: string };
   };
@@ -93,7 +95,7 @@ export const pylon: AppDefinition = {
       // Hard-fail an unknown region: the gateway would fall back to the US
       // host and every call from an EU tenant would then answer 401.
       if (!region) {
-        throw new Error(
+        throw new ConnectInputError(
           'Region must be "us" or "eu" (where your Pylon tenant is hosted).',
         );
       }
@@ -145,6 +147,8 @@ export const pylon: AppDefinition = {
         ...fallback,
         name: orgName,
         username: orgName,
+        organizationId: me.data?.id,
+        organizationName: orgName,
         ...(email ? { email } : {}),
       };
     },

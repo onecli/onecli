@@ -47,6 +47,7 @@ import { initAccessLimits } from "./providers/hooks/access-limits";
 import { initUsageExtraCounts } from "./providers/hooks/usage-extra-counts";
 import { initSharedVaultCount } from "./providers/hooks/shared-vault-count";
 import { initAuditRetentionHooks } from "./providers/hooks/audit-retention";
+import { initProductEvents } from "./providers/hooks/product-events";
 import { initAuditNames } from "./services/audit-service";
 import { markEditionDefaultsApplied } from "./providers/edition-state";
 
@@ -214,6 +215,9 @@ export const ensureEditionDefaults = (hooks: ApiHooks = {}): void => {
   // The audit names this build writes, on top of the shared ones. The same
   // on every edition: rows read back as stored either way.
   initAuditNames(hooks.auditNames ?? null);
+  // What people did on the way to a working vault: recorded nowhere unless
+  // the build takes it. The build decides where it does.
+  initProductEvents(hooks.productEvents ?? null);
 
   if (slotsTakeBuildDefaults) {
     // Secret crypto follows config presence, by the same rule as the gateway's

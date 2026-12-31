@@ -115,6 +115,9 @@ impl World {
             is_llm_host: false,
             winning_connection_id: None,
             injected_secret_ids: vec![key.clone()],
+            access_limit: None,
+            host: HOST.to_string(),
+            headers: hyper::HeaderMap::new(),
         };
         Self {
             org: org_id,
@@ -377,6 +380,8 @@ async fn open_call_check_pg_and_a_held_request_differ_only_on_ask() {
         is_llm_host: false,
         winning_connection_id: None,
         injected_secret_ids: &carried,
+        approved_with: &[],
+        limited: crate::connect::HeldLimit::default(),
     };
     assert_eq!(release_check(&engine, &held).await, Release::Go);
     assert_eq!(world.check(&engine).await, Allowed::No);

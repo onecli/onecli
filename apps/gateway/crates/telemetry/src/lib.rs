@@ -13,11 +13,14 @@
 //! Once a window's rows are written, the vaults they belong to are signalled
 //! to the API ([`changes`]), so a dashboard that shows them reads them again.
 //!
+//! A build can add an [`observer`], which is handed each window first.
+//!
 //! The [`core`] submodule holds the event types, the channel, and the flush
 //! plumbing the request hooks share; this crate owns the sinks.
 
 pub mod changes;
 pub mod core;
+pub mod observer;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -470,6 +473,10 @@ fn serialize_extra_data(event: &RequestEvent) -> Option<String> {
 const REDIS_REQUEST_TTL_SECS: u64 = 45 * 24 * 60 * 60;
 const REDIS_FLUSH_CONCURRENCY: usize = 64;
 
+/// How long one PostHog send may take, its answer included. The flush loop
+/// waits for it, so a host that never answers would hold every later window.
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+
 struct FlushContext {
     pool: PgPool,
     cache: Arc<dyn CacheStore>,
@@ -478,6 +485,7 @@ struct FlushContext {
     environment: String,
     version: String,
     http_client: reqwest::Client,
+    send_timeout: Duration,
     keeps_model_calls: bool,
 }
 
@@ -516,6 +524,8 @@ pub fn init(
     let environment = std::env::var("ENVIRONMENT").unwrap_or_else(|_| "dev".to_string());
     let version = common::version::app_version();
 
+    observer::observer().start(pool.clone());
+
     let ctx = FlushContext {
         pool,
         cache,
@@ -524,6 +534,7 @@ pub fn init(
         environment,
         version,
         http_client: reqwest::Client::new(),
+        send_timeout: SEND_TIMEOUT,
         keeps_model_calls,
     };
 
@@ -548,6 +559,10 @@ async fn flush_loop(mut rx: mpsc::Receiver<RequestEvent>, ctx: FlushContext) {
             }
             continue;
         }
+
+        // The build's observer, when it has one. It takes and returns, and it
+        // goes first: no sink below can hold a window back from it.
+        observer::observer().requests(&buffer);
 
         // Partition: events with existing_log_id are token-merge UPDATEs
         // (for approved approval requests), the rest are regular INSERTs.
@@ -659,6 +674,7 @@ async fn flush_posthog(ctx: &FlushContext, events: &[RequestEvent]) {
         .http_client
         .post(&ctx.posthog_url)
         .json(&payload)
+        .timeout(ctx.send_timeout)
         .send()
         .await
     {
@@ -979,6 +995,7 @@ mod tests {
             environment: "test".into(),
             version: "0.0.0".into(),
             http_client: reqwest::Client::new(),
+            send_timeout: SEND_TIMEOUT,
             keeps_model_calls: false,
         };
 
@@ -989,6 +1006,71 @@ mod tests {
 
         flush_posthog(&ctx, &[base_event()]).await;
         assert_eq!(hits.load(Ordering::SeqCst), 1, "injected batch must POST");
+    }
+
+    /// The build's observer is given each window whole, rows the log drops
+    /// and closes of earlier rows included, and also when the database is
+    /// down and the analytics host takes a send and never answers. That send
+    /// is given up, so the loop goes on.
+    #[tokio::test]
+    async fn the_observer_is_given_every_event_of_a_window() {
+        struct Seen(mpsc::UnboundedSender<Vec<String>>);
+        impl observer::Observer for Seen {
+            fn requests(&self, window: &[RequestEvent]) {
+                let paths = window.iter().map(|e| e.path.clone()).collect();
+                let _ = self.0.send(paths);
+            }
+        }
+        let (seen_tx, mut seen) = mpsc::unbounded_channel();
+        // Installed once per process: exactly one test in this binary does.
+        observer::install(Box::new(Seen(seen_tx)));
+
+        // Never accepted: the system takes the connection, and nobody answers.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = silent.local_addr().expect("addr");
+
+        let ctx = FlushContext {
+            pool: sqlx::postgres::PgPoolOptions::new()
+                .acquire_timeout(Duration::from_millis(50))
+                .connect_lazy("postgres://unused:unused@127.0.0.1:9/unused")
+                .expect("lazy pool"),
+            cache: cache::in_memory(),
+            posthog_api_key: "phc_test".into(),
+            posthog_url: format!("http://{addr}/batch"),
+            environment: "test".into(),
+            version: "0.0.0".into(),
+            http_client: reqwest::Client::new(),
+            send_timeout: Duration::from_secs(3),
+            keeps_model_calls: false,
+        };
+        let (tx, rx) = mpsc::channel(8);
+        let named = |path: &str| {
+            let mut ev = base_event();
+            ev.path = path.into();
+            ev
+        };
+        let mut dropped_by_the_log = named("/plain");
+        dropped_by_the_log.injected = false;
+        dropped_by_the_log.provider = "example.com".into();
+        let mut close = named("/close");
+        close.existing_log_id = Some("row".into());
+        for ev in [close, named("/injected"), dropped_by_the_log] {
+            tx.send(ev).await.expect("queued");
+        }
+        drop(tx);
+        let flushing = tokio::spawn(flush_loop(rx, ctx));
+
+        let mut window = seen.recv().await.expect("a window");
+        assert!(!flushing.is_finished(), "told before the sinks are done");
+        window.sort();
+        assert_eq!(window, ["/close", "/injected", "/plain"]);
+        tokio::time::timeout(Duration::from_secs(30), flushing)
+            .await
+            .expect("the send is given up")
+            .expect("the loop ends");
+        assert!(seen.try_recv().is_err(), "one window, told once");
     }
 
     #[test]

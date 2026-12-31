@@ -286,6 +286,8 @@ describe("the address form", () => {
       expect(res.status).toBe(403);
       expect(res.header("x-onecli-decision")).toBe("no_credential");
       expect(res.body).toContain("no_service");
+      // The link names the session that asked, as the proxy's answer does.
+      expect(res.body).toContain(`&session=${cx.ids.session}`);
       expect(upstream.requests()).toHaveLength(0);
     },
   );

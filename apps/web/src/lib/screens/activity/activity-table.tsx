@@ -14,6 +14,7 @@ import { keepRows, useStillRows } from "@/hooks/use-still-rows";
 import type { Named } from "@/lib/api/v2-usage";
 import type { ActivityRow } from "@/lib/api/v2-activity";
 import { giveFocusBack } from "@/lib/focus-back";
+import { SessionTile } from "@/lib/screens/sessions/session-tile";
 import { ActivityDetailDialog } from "./activity-detail-dialog";
 import { ActivitySessionLink } from "./activity-session-link";
 import { ActivityTableHeader } from "./activity-table-header";
@@ -49,7 +50,7 @@ export interface ActivityTableProps {
    *  before the path. */
   compact?: boolean;
   /** Given where the rows are of several vaults: each row names its own,
-   *  under its session. */
+   *  under its session. Empty while the names are on their way. */
   vaults?: Named[];
   /** True where the log is over every vault (Usage's Activity), even
    *  when its Vault filter keeps it to one: a request's details name its
@@ -76,14 +77,15 @@ const opensDetails = (event: React.MouseEvent): boolean =>
 
 /**
  * The request log, as the old one read: Time ("2h ago", the exact time on
- * hover), Session, Method (an outlined mono badge), Endpoint (host, then path
- * in mono, after the provider's mark, named on hover), Status (the HTTP
- * number), Result (a badge where the gateway blocked, held or rate limited
- * the request, a held one saying how it ended and who answered it,
- * "Allowed" in quiet words where it let it through) and Latency. A row opens
- * its details: the endpoint is the button, for the keyboard, and a click
- * anywhere else on the row does the same. The route answers no header value
- * and no body, and this draws none.
+ * hover), Session (after the picture of what started it, named on hover),
+ * Method (an outlined mono badge), Endpoint (host, then path in mono, after
+ * the provider's mark, named on hover), Status (the HTTP number), Result (a
+ * badge where the gateway blocked, held or rate limited the request, a held
+ * one saying how it ended and who answered it, "Allowed" in quiet words
+ * where it let it through) and Latency. A row opens its details: the
+ * endpoint is the button, for the keyboard, and a click anywhere else on the
+ * row does the same. The route answers no header value and no body, and this
+ * draws none.
  *
  * A narrow log (`compact`, a session's panel) has no Method and no Latency
  * column: the method stands before the path, in the same mono line, and
@@ -134,6 +136,7 @@ export const ActivityTable = ({
         <ActivityTableSkeleton
           showSession={showSession}
           compact={compact}
+          vaultNames={vaults !== undefined}
           rows={loadingRows}
         />
         <span className="sr-only">Loading requests</span>
@@ -166,18 +169,30 @@ export const ActivityTable = ({
                   <TimeCell iso={row.createdAt} />
                 </TableCell>
                 {showSession ? (
-                  <TableCell className="max-w-36 truncate text-sm">
-                    <ActivitySessionLink
-                      orgId={orgId}
-                      row={row}
-                      sessionHref={sessionHref}
-                    />
-                    {vaults ? (
-                      <span className="text-muted-foreground block truncate text-xs">
-                        {vaults.find(({ id }) => id === row.vaultId)?.name ??
-                          ""}
-                      </span>
-                    ) : null}
+                  <TableCell className="max-w-36 text-sm xl:max-w-44">
+                    <div className="flex items-center gap-2">
+                      {/* Left out on a phone, as in the sessions list: the
+                          name needs the room. The row's details say it. */}
+                      <SessionTile
+                        startedBy={row.sessionStartedBy}
+                        className="hidden size-6 sm:flex"
+                      />
+                      <div className="min-w-0 flex-1 truncate">
+                        <ActivitySessionLink
+                          orgId={orgId}
+                          row={row}
+                          sessionHref={sessionHref}
+                        />
+                        {vaults ? (
+                          // Its line's room is kept without a name, so the
+                          // session's does not move when that arrives.
+                          <span className="text-muted-foreground block min-h-4 truncate text-xs">
+                            {vaults.find(({ id }) => id === row.vaultId)
+                              ?.name ?? ""}
+                          </span>
+                        ) : null}
+                      </div>
+                    </div>
                   </TableCell>
                 ) : null}
                 {compact ? null : (

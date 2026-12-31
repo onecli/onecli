@@ -10,7 +10,7 @@ export type { PermissionLevel };
 
 export interface PermissionControlProps extends Omit<
   LevelControlProps,
-  "value" | "onValueChange"
+  "value" | "saved" | "onValueChange"
 > {
   value: PermissionLevel;
   /** Left out: a sample that shows a state and changes nothing. */
@@ -28,5 +28,5 @@ export const PermissionControl = ({
   onValueChange = keep,
   ...props
 }: PermissionControlProps) => (
-  <LevelControl {...props} onValueChange={onValueChange} />
+  <LevelControl {...props} saved={props.value} onValueChange={onValueChange} />
 );

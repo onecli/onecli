@@ -20,6 +20,19 @@ starts PostgreSQL, applies migrations, generates the Prisma client, and runs
 web, api and gateway as host processes. Dashboard at
 **http://localhost:10254**, gateway at **http://localhost:10255**.
 
+### Opening it at another address
+
+To open the dashboard through a tunnel (ngrok, Cloudflare Tunnel) or from a
+phone on your network, start it with the address you will open:
+
+```bash
+ONECLI_EXTERNAL_URL=https://your-tunnel.example.com pnpm dev
+ONECLI_EXTERNAL_URL=http://192.168.1.50:10254 pnpm dev
+```
+
+Port 10254 is the only one to expose: it passes API and gateway calls on. At an
+address you did not name, the page is drawn but nothing on it works.
+
 ## Commands
 
 | Command                            | Description                                                     |

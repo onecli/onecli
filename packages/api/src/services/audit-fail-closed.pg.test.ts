@@ -583,11 +583,11 @@ describe.skipIf(!PROOF_URL)(
         audit.withAuditFirst(
           owned,
           async () => {
-            throw new Error("the pairing code was refused");
+            throw new Error("the token was refused");
           },
           sourceAudit(true),
         ),
-      ).rejects.toThrow("the pairing code was refused");
+      ).rejects.toThrow("the token was refused");
       expect(await statuses()).toEqual(["success", "failure"]);
       expect(fetchSpy).not.toHaveBeenCalled();
     });
