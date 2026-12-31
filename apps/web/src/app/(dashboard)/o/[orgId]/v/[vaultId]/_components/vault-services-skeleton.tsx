@@ -45,7 +45,7 @@ export const VaultServicesSkeleton = ({
           <VaultRowMenuSkeleton />
           <ButtonSkeleton label="Add service" icon={Plus} />
         </TabsActionRowSkeleton>
-        <ServicesTableSkeleton column={tab.column} />
+        <ServicesTableSkeleton kind={kind} />
       </div>
     </ScreenSkeleton>
   );

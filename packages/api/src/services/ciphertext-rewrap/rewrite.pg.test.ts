@@ -19,7 +19,6 @@ const PROOF_URL = proofDatabaseUrl();
 type Db = typeof import("@onecli/db").db;
 type Rewrite = typeof import("./rewrite");
 type Rows = typeof import("./rows");
-type RewrapCell = import("./rows").RewrapCell;
 type RewriteContext = import("./rewrite").RewriteContext;
 type CryptoService = import("../../lib/crypto-types").CryptoService;
 
@@ -371,9 +370,6 @@ describe.skipIf(!PROOF_URL)("the rewrite of one stored value", () => {
   });
 
   describe("a sealed field inside a JSON column", () => {
-    // These cells are counted only in this version. The cases run the
-    // write on a copy that is switched on, so it is proven before it is.
-    let cell: RewrapCell;
     const data = async () =>
       (await db.vaultConnection.findUniqueOrThrow({ where: { id: SOURCE } }))
         .connectionData as Record<string, unknown>;
@@ -388,27 +384,11 @@ describe.skipIf(!PROOF_URL)("the rewrite of one stored value", () => {
         },
       });
 
-    beforeAll(() => {
-      cell = { ...cells.bitwardenPairing, countOnly: false };
-    });
-
-    it("as shipped, is counted and never rewritten", async () => {
-      const old = sealOld(key, PLAIN);
-      await seedSource({ encrypted: old });
-      expect(
-        await rewrite.rewriteRow(context(), cells.bitwardenPairing, ORG_A, {
-          id: SOURCE,
-          stored: old,
-        }),
-      ).toBe("count-only");
-      expect(await data()).toEqual({ encrypted: old });
-    });
-
     it("rewrites only its own field", async () => {
       const old = sealOld(key, PLAIN);
-      await seedSource({ encrypted: old, generation: 7 });
+      await seedSource({ encrypted_access_token: old, generation: 7 });
       expect(
-        await rewrite.rewriteRow(context(), cell, ORG_A, {
+        await rewrite.rewriteRow(context(), cells.bitwardenToken, ORG_A, {
           id: SOURCE,
           stored: old,
         }),
@@ -417,21 +397,21 @@ describe.skipIf(!PROOF_URL)("the rewrite of one stored value", () => {
       expect(after.generation).toBe(7);
       expect(
         await crypto.decrypt(
-          String(after.encrypted),
-          owners.ciphertextOwner(cell.owner, ORG_A, SOURCE),
+          String(after.encrypted_access_token),
+          owners.ciphertextOwner(cells.bitwardenToken.owner, ORG_A, SOURCE),
         ),
       ).toBe(PLAIN);
     });
 
     it("keeps a write to another field made between its read and its write", async () => {
       const old = sealOld(key, PLAIN);
-      await seedSource({ encrypted: old, generation: 7 });
+      await seedSource({ encrypted_access_token: old, generation: 7 });
       // The pass has read the row. Another writer changes another field.
       await db.$executeRaw`UPDATE external_sources
         SET connection_data = jsonb_set(connection_data, '{generation}', '8')
         WHERE id = ${SOURCE}`;
       expect(
-        await rewrite.rewriteRow(context(), cell, ORG_A, {
+        await rewrite.rewriteRow(context(), cells.bitwardenToken, ORG_A, {
           id: SOURCE,
           stored: old,
         }),
@@ -439,20 +419,23 @@ describe.skipIf(!PROOF_URL)("the rewrite of one stored value", () => {
       const after = await data();
       // Both writes are there: nothing was put back from the pass's read.
       expect(after.generation).toBe(8);
-      expect(String(after.encrypted)).toMatch(/^v2\./);
+      expect(String(after.encrypted_access_token)).toMatch(/^v2\./);
     });
 
     it("leaves the row when its own field changed meanwhile", async () => {
       const read = sealOld(key, PLAIN);
-      const newer = sealOld(key, "a newer pairing");
-      await seedSource({ encrypted: newer, generation: 7 });
+      const newer = sealOld(key, "a newer token");
+      await seedSource({ encrypted_access_token: newer, generation: 7 });
       expect(
-        await rewrite.rewriteRow(context(), cell, ORG_A, {
+        await rewrite.rewriteRow(context(), cells.bitwardenToken, ORG_A, {
           id: SOURCE,
           stored: read,
         }),
       ).toBe("skipped");
-      expect(await data()).toEqual({ encrypted: newer, generation: 7 });
+      expect(await data()).toEqual({
+        encrypted_access_token: newer,
+        generation: 7,
+      });
     });
   });
 

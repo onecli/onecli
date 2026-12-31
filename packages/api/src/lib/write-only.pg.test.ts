@@ -78,7 +78,7 @@ const VALUES = {
   orgConnectionToken: known("octoken"),
   configSecret: known("cfgsec"),
   orgConfigSecret: known("orgcfg"),
-  sourcePairing: known("srcpair"),
+  sourceToken: known("srctoken"),
 };
 /** What the write test sends: never seeded, so only an echo can return it. */
 const SENT = {
@@ -173,8 +173,6 @@ const QUERY_FOR: Record<string, string> = {
   "/v1/auth/cli/poll": `?code=${CLI_CODE}`,
   "/v1/policy/effective-app-permissions": "?provider=github",
   "/v1/org/policy/effective-app-permissions": "?provider=github",
-  // The seeded source is a Bitwarden one: it is searched by website.
-  "/v2/sources/:id/entries": "?search=example.com",
 };
 
 const fill = (path: string, extra: Record<string, string> = {}) =>
@@ -442,8 +440,8 @@ describe.skipIf(!PROOF_URL)("no GET returns a stored value (V-12)", () => {
         serviceIds: [SECRET_WS, CONN],
       },
     });
-    // One paired secret manager. Its pairing data is the planted value,
-    // in the field the gateway keeps it in.
+    // One connected secret manager. Its token is the planted value, in the
+    // field the gateway keeps it in.
     await db.vaultConnection.create({
       data: {
         id: SOURCE,
@@ -451,7 +449,10 @@ describe.skipIf(!PROOF_URL)("no GET returns a stored value (V-12)", () => {
         provider: "bitwarden",
         name: "wo-proof source",
         status: "paired",
-        connectionData: { encrypted: VALUES.sourcePairing },
+        connectionData: {
+          encrypted_access_token: VALUES.sourceToken,
+          region: "us",
+        },
       },
     });
     // An old key is stored as its hash only, so no read can return it.

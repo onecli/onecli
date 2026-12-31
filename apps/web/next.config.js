@@ -71,9 +71,28 @@ const DEV_API_SOURCES = [
   "/.well-known/oauth-protected-resource/:path*",
 ];
 
+// The dev server refuses its live-reload socket to a page on any host but
+// localhost, and React waits for that socket: opened through a tunnel, on a LAN
+// address or at 127.0.0.1, the dashboard is drawn but never starts. So the host
+// people open is let in too, in dev only. The rule is the shared resolver's
+// (packages/api/src/lib/public-origins.ts), a .ts module this file cannot
+// import. next-config-bake.test.ts pins the two equal.
+const devAllowedHosts = () => {
+  const address = [
+    process.env.ONECLI_EXTERNAL_URL,
+    process.env.APP_URL,
+    process.env.NEXT_PUBLIC_APP_URL,
+  ].find((value) => value?.trim());
+  if (!isDev || !address || !URL.canParse(address)) return [];
+  const { hostname } = new URL(address);
+  // "tunnel.example.com:8443" parses too, as a scheme with no host.
+  return hostname ? [hostname] : [];
+};
+
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   output: "standalone",
+  allowedDevOrigins: devAllowedHosts(),
   poweredByHeader: false,
   // ONECLI_COMPRESS off: the edge in front compresses. Self-host prod:
   // Next.js compresses.
@@ -148,8 +167,9 @@ const nextConfig = {
   // prefix of our own invention — the gateway's browser routes live under
   // `/v1/*` too, so they'd collide with the api-server's without one. Dev-only
   // but edition-agnostic: a production deployment has its own edge routing,
-  // but cloud DEV behind one tunnel needs the same single origin. For that
-  // cloud-dev tunnel, set BOTH baked vars at dev-server start —
+  // but cloud DEV behind one tunnel needs the same single origin. Any tunnel
+  // is named in ONECLI_EXTERNAL_URL (`devAllowedHosts` above). A cloud-dev one
+  // also needs BOTH baked vars at dev-server start —
   // NEXT_PUBLIC_API_URL=<tunnel-origin> and
   // NEXT_PUBLIC_GATEWAY_API_URL=<tunnel-origin>/gw — since cloud skips the
   // runtime origin injection onprem gets; these rewrites then carry both legs.

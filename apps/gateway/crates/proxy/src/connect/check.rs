@@ -189,7 +189,7 @@ pub enum CheckFailure {
 const RULES_UNREADABLE: &str = "This agent session's rules could not be read.";
 const SERVICES_UNREADABLE: &str = "The agent session's services could not be read.";
 const MORE_THAN_ONE: &str =
-    "More than one of the agent session's services serves this request, and the request names none.";
+    "More than one of the agent session's services serves this request, and the request names none. Ask again naming one by its id, as your services list shows it.";
 const NEEDS_THE_CREDENTIAL: &str =
     "Which service serves this request can only be told with the service's credential, which a check never reads.";
 const BROKEN_LINK: &str = "This agent session's link to its vault is broken.";
@@ -622,7 +622,12 @@ async fn decide(
                     rule,
                     reason: "No service of this agent session serves this host and path. The request would be sent with no credential.".to_string(),
                     code: None,
-                    url: Some(crate::links::add(hostname, &path, vault_id)),
+                    url: Some(crate::links::add(
+                        hostname,
+                        &path,
+                        vault_id,
+                        Some(&session.id),
+                    )),
                     app: None,
                 },
             });
@@ -1054,7 +1059,10 @@ mod tests {
         assert_eq!(none.service, None);
         assert_eq!(
             none.url,
-            Some(format!("{base}/v/{vault}?add=api.elsewhere.test"))
+            Some(format!(
+                "{base}/v/{vault}?add=api.elsewhere.test&session={}",
+                world.session.id
+            ))
         );
 
         // A known app's host: the answer names the app and links its
@@ -1070,7 +1078,13 @@ mod tests {
                 name: "Resend".to_string()
             })
         );
-        assert_eq!(app.url, Some(format!("{base}/v/{vault}?add=resend")));
+        assert_eq!(
+            app.url,
+            Some(format!(
+                "{base}/v/{vault}?add=resend&session={}",
+                world.session.id
+            ))
+        );
 
         let refused = ask(&world, "GET", "https://10.0.0.1/v1").await.unwrap();
         assert_eq!(refused.decision, CheckDecision::DestinationRefused);

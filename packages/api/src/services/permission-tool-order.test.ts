@@ -171,6 +171,70 @@ describe("Linear: every query is one POST /graphql", () => {
   });
 });
 
+describe("Linear: files have a host of their own", () => {
+  const file = get("uploads.linear.app", "/org/file/id");
+
+  it("no other tool describes a file, so the row order cannot change its level", () => {
+    const { overlaps } = toolOverlapOf("linear");
+    for (const tool of toolClassesOf("linear").keys()) {
+      if (tool === "download_file") continue;
+      expect(overlaps("download_file", tool)).toBe(false);
+    }
+    for (const level of PERMISSION_LEVELS) {
+      for (const rest of PERMISSION_LEVELS) {
+        const tools = levels("linear", rest, { download_file: level });
+        expect(decider("linear", { service: rest, tools })(file)).toBe(level);
+      }
+    }
+  });
+
+  // Permissions saved before the catalog had the tool hold no row for it.
+  it.each(PERMISSION_LEVELS)(
+    "rows with none for the file tool give it the level of other reads: %s",
+    (otherReads) => {
+      for (const others of PERMISSION_LEVELS) {
+        const write: PermissionWrite = {
+          service: otherReads,
+          otherReads,
+          otherWrites: others,
+          tools: levels("linear", others, {}),
+        };
+        const stored = permissionStack(write, {
+          ...TARGET,
+          provider: "linear",
+        }).filter((row) => row.name !== "Permission download_file");
+        const decision = evaluateNew(stored, {
+          ...file,
+          profileId: TARGET.profileId,
+          winningConnectionId: TARGET.connectionId,
+        });
+        expect(decision.action === "block").toBe(otherReads === "never");
+        expect(
+          decision.action !== "block" && decision.requireApproval === true,
+        ).toBe(otherReads === "ask");
+        // And the screen says what the gateway does.
+        const shown = servicePermissionsFrom(
+          { table: "connection", id: TARGET.connectionId, provider: "linear" },
+          stored.map((row) => ({
+            action: row.action,
+            requireApproval: row.requireApproval,
+            targets: row.targets.map((target) => ({
+              kind: "connection",
+              secretId: null,
+              appConnectionId: TARGET.connectionId,
+              appTools: "tools" in target ? (target.tools ?? []) : [],
+              method: "method" in target ? target.method : null,
+            })),
+          })),
+        );
+        expect(shown.tools.find((t) => t.tool === "download_file")?.level).toBe(
+          otherReads,
+        );
+      }
+    },
+  );
+});
+
 describe("every app: a request two tools describe gets the narrowest one's level", () => {
   const apps = getAppPermissionDefinitions().map((d) => d.provider);
 

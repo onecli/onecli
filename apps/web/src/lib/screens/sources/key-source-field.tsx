@@ -12,8 +12,6 @@ import { isSourceProvider } from "./source-providers";
 export interface KeySourceFieldProps {
   /** The vault the key goes into. None: the key can only be pasted. */
   vaultId: string | undefined;
-  /** The key's host, for a picker that finds by website. */
-  host: string;
   picked: KeySource | null;
   onPickedChange: (picked: KeySource | null) => void;
   disabled?: boolean;
@@ -31,7 +29,6 @@ export interface KeySourceFieldProps {
  */
 export const KeySourceField = ({
   vaultId,
-  host,
   picked,
   onPickedChange,
   disabled = false,
@@ -75,7 +72,6 @@ export const KeySourceField = ({
         <Picker
           vaultId={vaultId}
           source={picking}
-          host={host}
           open
           onOpenChange={(open) => {
             if (!open) setPicking(null);

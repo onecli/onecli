@@ -25,7 +25,7 @@ vi.mock("@/lib/feature-gate", () => ({
   useFeatureGate: () => ({
     isLocked: (feature: string) => gate.locked.includes(feature),
     guard: () => false,
-    words: { tab: "locked-word" },
+    words: { locked: "locked-word" },
   }),
 }));
 // The viewer's role in each organization, as `/v2/me` answers it.

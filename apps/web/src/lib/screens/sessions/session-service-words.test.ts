@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { aSummary } from "@/lib/screens/services/service-fixtures";
 import { SERVICE_NEVER_NOTE } from "@/lib/screens/services/service-words";
-import { givesNothingLine, pickerLines } from "./session-service-words";
+import {
+  givesNothingLine,
+  givesNothingLink,
+  pickerLines,
+} from "./session-service-words";
 
 describe("a service's two lines in a picker", () => {
   const GMAIL = { name: "Gmail" };
@@ -40,6 +44,24 @@ describe("a service a session would get nothing from", () => {
   it("says nobody set what agents may do with it", () => {
     expect(givesNothingLine(aSummary({ service: null }))).toBe(
       "Nobody set what agents may do with it yet, so a session gets nothing from it.",
+    );
+  });
+
+  it("says the app gave nothing, whatever the levels are", () => {
+    expect(givesNothingLine(aSummary({ ungranted: ["read", "write"] }))).toBe(
+      "The app gave this connection no permissions, so a session gets nothing from it.",
+    );
+    // It can still read.
+    expect(givesNothingLine(aSummary({ ungranted: ["write"] }))).toBeNull();
+  });
+
+  // A level set there would add nothing the app did not give.
+  it("sends to what is missing, or to the level to set", () => {
+    expect(givesNothingLink(aSummary({ ungranted: ["read", "write"] }))).toBe(
+      "See what is missing",
+    );
+    expect(givesNothingLink(aSummary({ service: null }))).toBe(
+      "Set its permission",
     );
   });
 

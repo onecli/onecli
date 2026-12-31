@@ -495,14 +495,6 @@ export const updateSecret = async (
     /** The version the caller last read; a newer one answers 409. */
     ifVersion?: number;
     /**
-     * Set by the sign-in refresh job only: the metadata and the sealed
-     * refresh token that go with its new value, on the same statement.
-     */
-    refreshed?: {
-      metadata: Prisma.InputJsonObject;
-      refreshCiphertext: string;
-    };
-    /**
      * The write's audit row, written in the write's own transaction
      * (`withAuditTx`): no row, no write. The read and the checks above it
      * run before the transaction opens.
@@ -570,11 +562,10 @@ export const updateSecret = async (
   }
 
   if (newValue) {
-    // A sign-in's refresh token goes with the value it came with. Any other
-    // new value (pasted, from a source) leaves nothing to refresh, so the
-    // job never puts the old account's token back over it.
-    data.refreshCiphertext = opts.refreshed?.refreshCiphertext ?? null;
-    if (opts.refreshed) data.metadata = opts.refreshed.metadata;
+    // A sign-in's refresh token goes with the value it came with. A new
+    // value (pasted, from a source) leaves nothing to refresh, so the
+    // refresh job never puts the old account's token back over it.
+    data.refreshCiphertext = null;
   }
 
   if (input.hostPattern !== undefined) {
@@ -667,9 +658,7 @@ export const updateSecret = async (
     }
   };
   await (opts.audit ? withAuditTx(write, opts.audit) : db.$transaction(write));
-  // Not after the refresh job's new value: it is the same sign-in, and the
-  // provider's word on it still stands.
-  if (newValue && !opts.refreshed) {
+  if (newValue) {
     await wakeAfterNewValue(secret, secretId, secret.type);
   }
 };

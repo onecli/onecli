@@ -8,6 +8,7 @@ import {
   type ConnectRequestBody,
 } from "../apps/connect-credentials";
 import { orgAuthorize, orgConnect } from "../apps/oauth-org";
+import { serviceConnectReport } from "../services/service-connect-report";
 import { orgConnectionRoutes } from "./org-connections";
 import { registerGitHubAppShareRoutes } from "./github-app-share";
 import {
@@ -86,6 +87,13 @@ export const orgAppRoutes = () => {
       authCtx.organizationId,
     );
     if (!resolved.ok) {
+      if (resolved.failure) {
+        serviceConnectReport({
+          userId: authCtx.userId,
+          vaultId: null,
+          service: { app: provider },
+        }).failed(resolved.failure);
+      }
       return c.json({ error: resolved.error }, 400);
     }
 
@@ -98,6 +106,7 @@ export const orgAppRoutes = () => {
         scopes: resolved.scopes,
         metadata: resolved.metadata,
         label: body?.label?.trim() || undefined,
+        another: body?.another === true,
       },
       body?.connectionId,
       resolved.fields,

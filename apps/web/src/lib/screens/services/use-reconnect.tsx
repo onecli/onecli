@@ -2,6 +2,8 @@
 
 import { useRef, useState } from "react";
 import type { ReactNode } from "react";
+import { useAppMessages } from "@/hooks/use-app-connected";
+import { useSignedInAgain } from "@/hooks/use-services";
 import type { Service } from "@/lib/api/v2-services";
 import { openConnectPopup } from "@/lib/connect-popup";
 import { giveFocusBack } from "@/lib/focus-back";
@@ -54,6 +56,17 @@ export const useReconnect = ({
   );
   // What was pressed: the keyboard goes back to it.
   const pressed = useRef<HTMLElement | null>(null);
+
+  const signedInAgain = useSignedInAgain();
+  // Every answer of the window reads the service again, not only the first.
+  // After a partial sign-in the window stays open and offers the sign-in
+  // once more, when the dialog has already closed on its first answer: a
+  // later answer would otherwise leave the tools it added unlisted.
+  useAppMessages({
+    onConnected: ({ provider }) => {
+      if (reconnect !== null && provider === service.app) signedInAgain();
+    },
+  });
 
   if (signsIn === null) return { start: null, dialog: null };
 

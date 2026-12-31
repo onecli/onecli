@@ -7,6 +7,11 @@ import type { AppPermissionDefinition } from "./types";
 // kind the tools remain aliases of the same endpoint, so the strictest level
 // set on one of them decides them all (`narrowestFirst`): per-field detail is
 // not modeled.
+//
+// Files are the exception: Linear serves uploaded images and attachments from
+// a host of their own, by a plain GET with the same token
+// (https://linear.app/developers/file-storage-authentication). Uploading goes
+// to a pre-signed address the API hands out, so there is no tool for it here.
 export const linearPermissions: AppPermissionDefinition = {
   provider: "linear",
   unlistedReads: "allow",
@@ -61,6 +66,15 @@ export const linearPermissions: AppPermissionDefinition = {
           hostPattern: "api.linear.app",
           pathPattern: "/graphql",
           graphqlOps: "query",
+        },
+        {
+          id: "download_file",
+          name: "Download file",
+          description:
+            "Download images and files attached to issues and comments",
+          hostPattern: "uploads.linear.app",
+          pathPattern: "/*",
+          methods: ["GET", "HEAD"],
         },
       ],
     },

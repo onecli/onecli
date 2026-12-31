@@ -8,7 +8,6 @@ import { Label } from "@onecli/ui/components/label";
 import { SecretInput } from "@/components/secret-input";
 import { useConnectSource } from "@/hooks/use-sources";
 import type { SourceConnectInput, VaultSource } from "@/lib/api/v2-sources";
-import { HelpText } from "./help-text";
 import {
   SOURCE_PROVIDER_INFO,
   type SourceProviderId,
@@ -103,7 +102,7 @@ export const ConnectSourceForm = <P extends SourceProviderId>({
           placeholder={field.placeholder}
         />
         <p id={`${id}-help`} className="text-muted-foreground text-xs">
-          <HelpText parts={field.help} />{" "}
+          {field.help}{" "}
           <a
             href={guide}
             target="_blank"

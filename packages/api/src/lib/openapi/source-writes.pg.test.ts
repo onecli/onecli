@@ -18,8 +18,8 @@ import { whileRefusingAuditRows } from "../../testing/pg-refuse-audit-rows.js";
  * The source writes and reads by id, on REAL PostgreSQL, with a stand-in
  * gateway door: connect, get (with whether it works now), disconnect,
  * entries and checks. What must hold: only who manages the vault connects,
- * browses or checks; no answer and no audit row carries a token, a pairing
- * code or a value; another organization's source is not found.
+ * browses or checks; no answer and no audit row carries a token or a
+ * value; another organization's source is not found.
  */
 
 const PROOF_URL = proofDatabaseUrl();
@@ -37,7 +37,10 @@ const VAULTS = [V1, V2, OV];
 const GATEWAY = "http://gateway.internal.test";
 const INTERNAL_SECRET = "internal".repeat(5);
 const OP_TOKEN = "ops_PLANTED-token-sources-7f2a-do-not-leak";
-const PAIRING = `${"a1".repeat(32)}_${"b2".repeat(32)}`;
+// The shape of a Bitwarden access token, its seed the bytes 0 to 15. It signs
+// in nowhere. Put together here, so the file holds no key-shaped literal.
+const BW_SEED = Buffer.from([...Array(16).keys()]).toString("base64");
+const BW_TOKEN = `0.00000000-0000-4000-8000-000000000001.PLANTEDbwSecret0123456789abc:${BW_SEED}`;
 const GATEWAY_WORDS = "vendor said: secret ops_PLANTED is wrong";
 
 type Db = typeof import("@onecli/db").db;
@@ -347,13 +350,15 @@ describe.skipIf(!PROOF_URL)("/v2 source writes (real PostgreSQL)", () => {
 
       const bw = await send("POST", `/vaults/${V1}/sources`, {
         provider: "bitwarden",
-        pairingCode: ` ${PAIRING} `,
+        accessToken: ` ${BW_TOKEN} `,
       });
       expect(bw.status).toBe(201);
-      expect(await bw.json()).toMatchObject({
-        capabilities: { browse: false, search: true },
+      const bwText = await bw.text();
+      expect(JSON.parse(bwText)).toMatchObject({
+        capabilities: { browse: true, search: false },
       });
-      // The gateway got the token and the trimmed code, and the vault named.
+      expect(bwText).not.toContain("PLANTEDbwSecret");
+      // The gateway got each token, trimmed, and the vault named.
       expect(gateway.calls.map((call) => call.body)).toEqual([
         {
           organizationId: ORG,
@@ -371,7 +376,7 @@ describe.skipIf(!PROOF_URL)("/v2 source writes (real PostgreSQL)", () => {
           organizationId: ORG,
           vaultId: V1,
           provider: "bitwarden",
-          params: { pairingCode: PAIRING },
+          params: { accessToken: BW_TOKEN },
         },
       ]);
 
@@ -399,19 +404,39 @@ describe.skipIf(!PROOF_URL)("/v2 source writes (real PostgreSQL)", () => {
         await db.auditLog.findMany({ where: { organizationId: ORG } }),
       );
       expect(all).not.toContain(OP_TOKEN);
-      expect(all).not.toContain(PAIRING);
+      expect(all).not.toContain("PLANTEDbwSecret");
     });
 
     it("refuses a bad body before the gateway is asked", async () => {
       for (const body of [
         { provider: "onepassword", serviceAccountToken: "   " },
-        { provider: "onepassword", pairingCode: PAIRING },
-        { provider: "bitwarden", pairingCode: "not-a-code" },
-        { provider: "bitwarden", pairingCode: PAIRING, extra: 1 },
+        { provider: "onepassword", accessToken: BW_TOKEN },
+        { provider: "bitwarden", serviceAccountToken: OP_TOKEN },
+        // What the Agent Access pairing took.
+        {
+          provider: "bitwarden",
+          pairingCode: `${"a1".repeat(32)}_${"b2".repeat(32)}`,
+        },
+        // Not the shape of an access token: another version, no seed, a
+        // seed of the wrong length, an id that is no UUID.
+        { provider: "bitwarden", accessToken: "not-a-token" },
+        { provider: "bitwarden", accessToken: `1${BW_TOKEN.slice(1)}` },
+        { provider: "bitwarden", accessToken: BW_TOKEN.split(":")[0] },
+        {
+          provider: "bitwarden",
+          accessToken: `${BW_TOKEN.split(":")[0]}:AAEC`,
+        },
+        {
+          provider: "bitwarden",
+          accessToken: `0.item-1.secret:${BW_SEED}`,
+        },
+        { provider: "bitwarden", accessToken: BW_TOKEN, extra: 1 },
         { provider: "hashicorp", token: "x" },
       ]) {
         const res = await send("POST", `/vaults/${V1}/sources`, body);
         expect({ body, status: res.status }).toEqual({ body, status: 422 });
+        // The refusal never repeats what was typed.
+        expect(await res.text()).not.toContain("PLANTED");
       }
       expect(gateway.calls).toEqual([]);
     });
@@ -733,14 +758,10 @@ describe.skipIf(!PROOF_URL)("/v2 source writes (real PostgreSQL)", () => {
       expect(crossed.status).toBe(400);
     });
 
-    it("a browse provider filters names by search, and asks the gateway without it", async () => {
+    it("a search is the gateway's: it goes there trimmed, and its answer is the page", async () => {
       await connectOp();
       const id = sourceId(V1, "onepassword");
-      gateway.entries = [
-        folder(1, "Engineering"),
-        folder(2, "Marketing"),
-        folder(3, "engine room"),
-      ];
+      gateway.entries = [folder(1, "Engineering"), folder(3, "engine room")];
       const res = await send(
         "GET",
         `/sources/${id}/entries?search=${encodeURIComponent(" ENGINE ")}&parent=top`,
@@ -755,38 +776,44 @@ describe.skipIf(!PROOF_URL)("/v2 source writes (real PostgreSQL)", () => {
         vaultId: V1,
         provider: "onepassword",
         parent: "top",
+        search: "ENGINE",
       });
     });
 
-    it("a search provider needs search and takes no parent", async () => {
+    it("Bitwarden is browsed the same way: projects, then their secrets", async () => {
       await send("POST", `/vaults/${V1}/sources`, {
         provider: "bitwarden",
-        pairingCode: PAIRING,
+        accessToken: BW_TOKEN,
       });
       const id = sourceId(V1, "bitwarden");
-      const before = gateway.calls.length;
-      for (const query of ["", "?parent=x&search=example.com"]) {
-        const res = await send("GET", `/sources/${id}/entries${query}`);
-        expect(res.status).toBe(422);
-        expect((await errorOf(res)).details?.[0]?.issue).toBe("not_supported");
-      }
-      expect(gateway.calls.length).toBe(before);
+      const project = "aaaaaaaa-0000-4000-8000-000000000001";
       gateway.entries = [
         {
-          id: "password",
+          id: "0f8c2a1e-6b1d-4a6e-9f3c-1d2e3f4a5b6c",
           kind: "field",
-          name: "Password",
-          detail: "me@example.com · example.com",
-          ref: "bw://item-1/password",
+          name: "OPENAI_API_KEY",
+          detail: null,
+          ref: "bw://0f8c2a1e-6b1d-4a6e-9f3c-1d2e3f4a5b6c",
         },
       ];
       const found = await send(
         "GET",
-        `/sources/${id}/entries?search=example.com`,
+        `/sources/${id}/entries?parent=${project}`,
       );
       expect(found.status).toBe(200);
-      expect(gateway.calls.at(-1)?.body).toMatchObject({
-        search: "example.com",
+      expect(
+        (
+          await read(
+            found,
+            z.object({ data: z.array(z.object({ ref: z.string() })) }),
+          )
+        ).data,
+      ).toEqual([{ ref: "bw://0f8c2a1e-6b1d-4a6e-9f3c-1d2e3f4a5b6c" }]);
+      expect(gateway.calls.at(-1)?.body).toEqual({
+        organizationId: ORG,
+        vaultId: V1,
+        provider: "bitwarden",
+        parent: project,
       });
     });
 
@@ -796,7 +823,6 @@ describe.skipIf(!PROOF_URL)("/v2 source writes (real PostgreSQL)", () => {
       for (const [code, status] of [
         ["NOT_FOUND", 404],
         ["NOT_CONNECTED", 409],
-        ["NOT_SUPPORTED", 422],
         ["RATE_LIMITED", 429],
       ] as const) {
         gateway.entriesError = code;
@@ -844,6 +870,7 @@ describe.skipIf(!PROOF_URL)("/v2 source writes (real PostgreSQL)", () => {
         ["not_header_safe", 422, "not_header_safe"],
         ["invalid_ref", 422, "invalid_ref"],
         ["not_connected", 409, "not_connected"],
+        ["rejected", 422, "connection_rejected"],
         ["unavailable", 503, null],
         ["rate_limited", 429, null],
       ] as const) {
@@ -862,7 +889,7 @@ describe.skipIf(!PROOF_URL)("/v2 source writes (real PostgreSQL)", () => {
       }
       expect(
         gateway.calls.filter((call) => call.action === "check"),
-      ).toHaveLength(7);
+      ).toHaveLength(8);
     });
 
     it("a reference that cannot be one is refused before the gateway is asked", async () => {
@@ -870,7 +897,7 @@ describe.skipIf(!PROOF_URL)("/v2 source writes (real PostgreSQL)", () => {
       const id = sourceId(V1, "onepassword");
       const before = gateway.calls.length;
       const res = await send("POST", `/sources/${id}/checks`, {
-        ref: "bw://item/password",
+        ref: "bw://0f8c2a1e-6b1d-4a6e-9f3c-1d2e3f4a5b6c",
       });
       expect(res.status).toBe(422);
       expect((await errorOf(res)).details?.[0]?.issue).toBe("invalid_ref");

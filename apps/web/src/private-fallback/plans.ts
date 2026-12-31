@@ -34,8 +34,11 @@ export const settingsPageFeatures: Readonly<
 
 /** Nothing locks here, so these never show. Were one to, it says no more than this deployment. */
 export const lockWords: LockWords = {
-  tab: "not available on this deployment",
+  locked: "not available on this deployment",
   limitLocked: "Limits are not available on this deployment.",
   limitKept: "This deployment keeps this limit, but cannot change it.",
+  approvalLocked: "Approvals are not available on this deployment.",
+  approvalKept:
+    "This deployment keeps the approvals already set, but cannot add new ones.",
   seeOptions: "Learn more",
 };

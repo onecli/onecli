@@ -27,7 +27,7 @@ export const UsageActivitySkeleton = () => (
       >
         <ActivityFiltersSkeleton vaultFilter />
       </TabsActionRowSkeleton>
-      <ActivityLogSkeleton controls={false} />
+      <ActivityLogSkeleton controls={false} vaultFilter />
     </div>
   </ScreenSkeleton>
 );

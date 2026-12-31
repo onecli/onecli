@@ -20,6 +20,7 @@ import {
   type SourceConnectInput,
   type VaultSource,
 } from "@/lib/api/v2-sources";
+import { keepPreviousWithin } from "@/lib/api/keep-previous";
 import { retryUnlessRefused } from "@/lib/screens/refusals";
 import {
   isSourceProvider,
@@ -85,8 +86,8 @@ export const useSource = (
   });
 };
 
-/** What a source holds under `parent`, filtered by `search` (for a search
- *  provider, the website), page by page. Names only. */
+/** What a source holds under `parent`, filtered by `search`, page by page.
+ *  Names only. */
 export const useSourceEntries = (
   vaultId: string,
   sourceId: string,
@@ -94,8 +95,14 @@ export const useSourceEntries = (
   { enabled = true }: ReadOptions = {},
 ) => {
   const queryKeys = useQueryKeys();
+  const queryKey = queryKeys.v2.sources.entries(
+    vaultId,
+    sourceId,
+    parent,
+    search,
+  );
   return useInfiniteQuery({
-    queryKey: queryKeys.v2.sources.entries(vaultId, sourceId, parent, search),
+    queryKey,
     queryFn: ({ pageParam }) =>
       entries(sourceId, {
         parent: parent ?? undefined,
@@ -104,14 +111,16 @@ export const useSourceEntries = (
       }),
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.nextCursor,
-    // Every read reaches the provider: 1Password counts it against the
-    // token's hourly reads, and Bitwarden may ask the person to approve on
-    // their machine. So never twice on its own: not on a failure, not on
-    // coming back to the tab (where they just approved), and not on going
-    // back to a level seen a moment ago. "Try again" is theirs to press.
+    // Every read reaches the provider, which counts it against the token's
+    // rate. So never twice on its own: not on a failure, not on coming back
+    // to the tab, and not on going back to a level seen a moment ago. "Try
+    // again" is theirs to press.
     retry: false,
     refetchOnWindowFocus: false,
     staleTime: 5 * 60 * 1000,
+    // The key without its search: a level keeps its rows while a search of
+    // it loads. Another level's rows are never shown in its place.
+    placeholderData: keepPreviousWithin(queryKey.slice(0, -1)),
     enabled,
   });
 };

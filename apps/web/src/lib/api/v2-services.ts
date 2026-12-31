@@ -41,6 +41,7 @@ export type ServiceDetails = Service &
       | "keyAccount"
       | "keyUser"
       | "connectedWith"
+      | "accessLimit"
     >
   >;
 type PermissionsWire = z.infer<typeof permissionsSchema>;
@@ -48,13 +49,30 @@ type PermissionsWire = z.infer<typeof permissionsSchema>;
 /**
  * What `GET /v2/services/{id}/permissions` answers. Each tool may come with a
  * human `name` and a `description` (newer API); a screen falls back to the
- * tool's id without them.
+ * tool's id without them. `granted` and `notGranted` say what the connection
+ * holds at its app (newer API too): without them every tool is the
+ * connection's to use. `fallsTo` is newer still.
  */
-export type ServicePermissions = Omit<PermissionsWire, "tools"> & {
-  tools: (Omit<PermissionsWire["tools"][number], "name" | "description"> & {
+export type ServicePermissions = Omit<
+  PermissionsWire,
+  "tools" | "notGranted" | "grantSetAtApp"
+> & {
+  tools: (Omit<
+    PermissionsWire["tools"][number],
+    "name" | "description" | "granted" | "fallsTo"
+  > & {
     name?: string;
     description?: string;
+    granted?: boolean;
+    fallsTo?: PermissionsWire["tools"][number]["fallsTo"];
   })[];
+  notGranted?: (Omit<PermissionsWire["notGranted"][number], "tools"> & {
+    /** The tools the permission would add (newer API still). */
+    tools?: string[];
+  })[];
+  /** The app's sign-in asks for nothing: its permissions are set on the
+   *  app at its provider (newer API still). */
+  grantSetAtApp?: boolean;
 };
 
 /** allow: always allowed. ask: needs approval. never: refused. */
@@ -184,6 +202,14 @@ export const replaceValue = (
   v2Put<ServiceDetails>(`${serviceUrl(id)}/value`, value, {
     headers: { "If-Match": `"${String(version)}"` },
   });
+
+/**
+ * Asks the service's app again what its stored key may do, for an app whose
+ * permissions are set at the app itself (AWS). The answer is the service's
+ * permissions as they read now.
+ */
+export const refreshPermissions = (id: string): Promise<ServicePermissions> =>
+  v2Post<ServicePermissions>(`${serviceUrl(id)}/permissions/refresh`);
 
 export const putPermissions = (
   id: string,

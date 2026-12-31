@@ -119,6 +119,8 @@ describe("pylon resolveMetadata", () => {
     ).resolves.toEqual({
       name: "Acme Support",
       username: "Acme Support",
+      organizationId: "org_1",
+      organizationName: "Acme Support",
       tags: ["EU"],
     });
   });
@@ -135,6 +137,8 @@ describe("pylon resolveMetadata", () => {
     ).resolves.toEqual({
       name: "Acme",
       username: "Acme",
+      organizationId: "org_1",
+      organizationName: "Acme",
       email: "ops@example.com",
       tags: ["US"],
     });
@@ -150,6 +154,8 @@ describe("pylon resolveMetadata", () => {
     ).resolves.toEqual({
       name: "Acme",
       username: "Acme",
+      organizationId: "org_1",
+      organizationName: "Acme",
       tags: ["US"],
     });
   });

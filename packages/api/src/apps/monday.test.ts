@@ -85,4 +85,54 @@ describe("monday token exchange", () => {
       "boards:read",
     ]);
   });
+
+  const metadataFrom = async (answer: () => Response) => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request) =>
+        String(input) === "https://auth.monday.com/oauth2/token"
+          ? Response.json({ access_token: "tok-1" })
+          : answer(),
+      ),
+    );
+    const result = await method.exchangeCode({
+      appCredentials: { clientId: "client-1", clientSecret: "secret-1" },
+      callbackParams: { code: "code-1" },
+      redirectUri: "https://api.example.com/v1/apps/monday/callback",
+    });
+    expect(result.credentials.access_token).toBe("tok-1");
+    return result.metadata;
+  };
+
+  it.each([1001, "1001"])(
+    "saves the monday account beside the person (id %j)",
+    async (id) => {
+      const me = {
+        id: 7,
+        name: "Sam Lee",
+        email: "sam@acme.example",
+        account: { id, name: "Acme" },
+      };
+      expect(await metadataFrom(() => Response.json({ data: { me } }))).toEqual(
+        {
+          username: "sam@acme.example",
+          name: "Sam Lee",
+          mondayUserId: 7,
+          workspaceId: "1001",
+          workspaceName: "Acme",
+        },
+      );
+    },
+  );
+
+  it("still signs in when monday does not say who it is", async () => {
+    expect(
+      await metadataFrom(() => new Response("nope", { status: 500 })),
+    ).toEqual({});
+    expect(
+      await metadataFrom(() => {
+        throw new TypeError("fetch failed");
+      }),
+    ).toEqual({});
+  });
 });

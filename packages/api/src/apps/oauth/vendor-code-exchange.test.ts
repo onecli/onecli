@@ -128,7 +128,10 @@ describe.each(vendors)("$name code exchange", (vendor) => {
       "token_type",
       "expires_at",
     ]);
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    // Atlassian is also asked which sites the token works on.
+    expect(fetchMock).toHaveBeenCalledTimes(
+      vendor.name === "Atlassian" ? 3 : 2,
+    );
     const [profileUrl, profileInit] = fetchMock.mock.calls[1]!;
     expect(String(profileUrl)).toBe(vendor.profileUrl);
     expect(profileInit).toEqual({ headers: { Authorization: "Bearer at-1" } });

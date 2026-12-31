@@ -25,6 +25,9 @@ pub struct Login {
     pub proxy_ctx: ProxyContext,
     /// The connection the agent named; statements are judged as its traffic.
     pub connection_id: String,
+    /// Which sign-in of that connection this login was made with
+    /// ([`db::AppConnectionRow::account_version`]).
+    pub account_version: i32,
     /// Its label in the dashboard, for logs and approval cards.
     pub connection_label: Option<String>,
     /// The synthetic host every statement of this session is judged under.
@@ -188,6 +191,7 @@ pub async fn authorize(
     Ok(Login {
         proxy_ctx,
         connection_id: connection_id.to_string(),
+        account_version: row.account_version,
         connection_label: row.label.clone(),
         policy_host: host,
         target,

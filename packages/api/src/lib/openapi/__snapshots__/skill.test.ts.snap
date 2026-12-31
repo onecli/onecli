@@ -51,9 +51,10 @@ it. Where the proxy is blocked, \`exec\` uses the gateway's address form by itse
 
 ## You need an app
 
-Run \`onecli request <app>\`, such as \`onecli request gmail\`. It prints \`Gmail is ready.\`, or the
-one line to send your person: \`Tap to add Gmail: <link>\`. Send that line as it is, and nothing
-else: no steps in the dashboard. Then stop until they say it is done.
+Run \`onecli request <app>\`, such as \`onecli request gmail\`. It prints \`Gmail is ready: <account>\`,
+or the one line to send your person: \`Tap to add Gmail: <link>\`. Send that line as it is, and
+nothing else: no steps in the dashboard. Then stop until they say it is done. For one more account
+of an app, add \`--another\`. With two, name one: \`onecli exec --service-id <id> -- <command>\`.
 
 A call refused because your session lacks an app carries a \`url\`: the same link. Send it the
 same way. Only a person adds a service to your session or gives it more time.
@@ -114,8 +115,7 @@ service's own error format, with these fields under \`onecli\` (Slack's with sta
 ## You manage for a person
 
 When your person asks you to manage OneCLI for them, \`onecli login\` signs you in as them. Do
-only what they ask: \`onecli vaults\` and \`onecli sessions\` hold the commands, and \`--help\`
-shows each.
+only what they ask, with \`onecli vaults\` and \`onecli sessions\`. \`--help\` shows each command.
 
 - Another agent that runs for long, on a computer of its own, signs up by itself with
   \`onecli signup --computer agent\`. Never start a long session for it.

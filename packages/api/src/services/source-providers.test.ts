@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { SOURCE_PROVIDERS, sourceCapabilities } from "./source-providers";
+import { SOURCE_PROVIDERS, canBrowse } from "./source-providers";
 
 /**
  * The API has no type for a source's provider: the gateway writes the
@@ -35,21 +35,13 @@ describe("the source providers table", () => {
     expect(Object.keys(SOURCE_PROVIDERS).sort()).toEqual(names);
   });
 
-  it("1Password is browsed and Bitwarden is searched", () => {
-    expect(sourceCapabilities("onepassword")).toEqual({
-      browse: true,
-      search: false,
-    });
-    expect(sourceCapabilities("bitwarden")).toEqual({
-      browse: false,
-      search: true,
-    });
+  it("both providers are browsed", () => {
+    expect(["onepassword", "bitwarden"].map(canBrowse)).toEqual([true, true]);
   });
 
-  it("a provider the table does not know can do nothing", () => {
-    const none = { browse: false, search: false };
-    expect(sourceCapabilities("another-manager")).toEqual(none);
+  it("a provider the table does not know is not", () => {
+    expect(canBrowse("another-manager")).toBe(false);
     // A name every object has is not a provider.
-    expect(sourceCapabilities("toString")).toEqual(none);
+    expect(canBrowse("toString")).toBe(false);
   });
 });

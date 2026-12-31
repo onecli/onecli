@@ -24,6 +24,7 @@ external-source = { path = "../external-source" }
 inject = { path = "../inject" }
 proxy = { path = "../proxy" }
 shutdown = { path = "../shutdown" }
+telemetry = { path = "../telemetry" }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 reqwest = { workspace = true }
@@ -43,7 +44,5 @@ proxy = { path = "../proxy", features = ["test-support"] }
 # For a pool that never connects: `ExternalSourceService::new` takes one,
 # and the test of who may ask a secret manager builds the service.
 sqlx = { workspace = true }
-# To read what a send writes to the request log.
-telemetry = { path = "../telemetry" }
 # A folder of its own for each test's certificate authority.
 tempfile = { workspace = true }

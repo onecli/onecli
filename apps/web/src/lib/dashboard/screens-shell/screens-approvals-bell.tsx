@@ -18,7 +18,8 @@ import { waitingLabel } from "./screens-waiting-words";
  * The top bar's bell: how many requests wait on the person in this
  * organization, with a badge when any do: the calls the gateway holds for
  * their answer (`GET /v2/approvals`). It opens a small list of them, each
- * with Deny and Approve, and a link to the open vault's Activity. Drawn on
+ * with its answers and a way to all of it, and a link to the open vault's
+ * Activity. Drawn on
  * the `/o/<orgId>` screens only.
  */
 export const ScreensApprovalsBell = () => {
@@ -49,10 +50,21 @@ export const ScreensApprovalsBell = () => {
           ) : null}
         </Button>
       </PopoverTrigger>
+      {/* A tap outside dismisses the list, never an approval underneath.
+          A phone in landscape or a tablet can be wider than the list. */}
+      {open ? (
+        <div
+          data-slot="waiting-backdrop"
+          aria-hidden="true"
+          className="fixed inset-x-0 top-12 bottom-0 z-40 hidden bg-black/50 max-sm:block pointer-coarse:block"
+        />
+      ) : null}
       <PopoverContent
         align="end"
+        // The same 8px on both sides of a phone, which it all but fills.
+        collisionPadding={8}
         aria-label="Requests waiting on you"
-        className="w-[min(24rem,calc(100vw-1rem))] p-0"
+        className="flex max-h-(--radix-popover-content-available-height) w-[min(24rem,calc(100vw-1rem))] flex-col p-0 sm:max-h-[min(33rem,var(--radix-popover-content-available-height))]"
       >
         {open ? <ScreensWaitingList orgId={orgId} /> : null}
       </PopoverContent>

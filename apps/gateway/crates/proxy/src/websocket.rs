@@ -334,6 +334,19 @@ pub async fn handle_websocket(
             "WebSocket: upstream rejected upgrade"
         );
         let status = upstream_resp.status();
+        // The request log has no row for an upgrade that did not open. The
+        // build's observer is still told how it ended.
+        if let Some(meta) = upgrade_meta(
+            proxy_ctx,
+            host,
+            &path,
+            rules,
+            injection_count,
+            status.as_u16(),
+            start,
+        ) {
+            telemetry::observer::observer().requests(&[meta.into_event()]);
+        }
         let body = format!(
             "WebSocket upgrade rejected by upstream ({})",
             status.as_u16()
@@ -390,6 +403,9 @@ pub async fn handle_websocket(
         is_llm_host: policy::is_llm_host(host),
         winning_connection_id: rules.winning_connection_id.clone(),
         injected_secret_ids: inject::secret_ids_on_path(&rules.injection_rules, &path),
+        access_limit: rules.access_limit.clone(),
+        host: host.to_string(),
+        headers: headers.clone(),
     };
     let (check_engine, check_cache) = (Arc::clone(engine), Arc::clone(shared_cache));
     let watched = match (
@@ -622,21 +638,30 @@ fn emit_telemetry(
 
     // A completed upgrade is logged as a 101 with the injections the
     // handshake carried.
-    let Some(mut meta) = hooks::request_meta(
-        proxy_ctx,
-        host,
-        "WEBSOCKET",
-        path,
-        101,
-        start.elapsed().as_millis() as u32,
-    ) else {
+    let Some(mut meta) = upgrade_meta(proxy_ctx, host, path, rules, injection_count, 101, start)
+    else {
         return;
     };
+    meta.service_refs = service_refs;
+    telemetry::on_request(meta.into_event());
+}
+
+/// What telemetry is told of an upgrade the upstream answered with `status`.
+fn upgrade_meta(
+    proxy_ctx: &ProxyContext,
+    host: &str,
+    path: &str,
+    rules: &ResolvedRules,
+    injection_count: usize,
+    status: u16,
+    start: std::time::Instant,
+) -> Option<hooks::RequestMeta> {
+    let latency_ms = start.elapsed().as_millis() as u32;
+    let mut meta = hooks::request_meta(proxy_ctx, host, "WEBSOCKET", path, status, latency_ms)?;
     meta.injection_count = injection_count as u16;
     meta.injected = injection_count > 0;
-    meta.service_refs = service_refs;
     hooks::attribute_to_connection(&mut meta, rules, injection_count);
-    telemetry::on_request(meta.into_event());
+    Some(meta)
 }
 
 #[cfg(test)]

@@ -55,8 +55,6 @@ export const ROW_OUTCOMES = [
   "unknown",
   /** An old value in a cell this run was not told to rewrite. Kept. */
   "off-by-setting",
-  /** An old value in a cell this version only counts. Kept. */
-  "count-only",
 ] as const;
 
 export type RowOutcome = (typeof ROW_OUTCOMES)[number];
@@ -134,7 +132,6 @@ export const outcomeWithoutOpening = (
   if (found === "unknown") return "unknown";
   if (found === "v1-local" && !context.keys.local) return "no-key-here";
   if (found === "v1-envelope" && !context.keys.envelope) return "no-key-here";
-  if (cell.countOnly) return "count-only";
   if (!cellIsOn(cell, context.include)) return "off-by-setting";
   return null;
 };

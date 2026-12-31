@@ -16,6 +16,9 @@ const NO_PERMS = {
   otherWrites: null,
   otherSplit: false,
   tools: [],
+  notGranted: [],
+  ungranted: [],
+  grantSetAtApp: false,
 };
 
 /** A key row as `secretSelect` reads it: a pasted value unless overridden. */
@@ -70,6 +73,8 @@ describe("service mapping", () => {
         never: 0,
         read: { allow: 0, ask: 0, never: 0 },
         write: { allow: 0, ask: 0, never: 0 },
+        ungranted: [],
+        missingPermissions: false,
       },
       allowPlainHttp: false,
       createdAt: new Date("2026-01-01T00:00:00Z"),
@@ -79,6 +84,7 @@ describe("service mapping", () => {
       version: 3,
       deletedAt: null,
       source: null,
+      keyPermissions: null,
     });
   });
 
@@ -86,7 +92,7 @@ describe("service mapping", () => {
     const service = secretToService(
       keyRow({
         valueSource: "bitwarden",
-        sourceRef: "bw://item-1/password",
+        sourceRef: "bw://0f8c2a1e-6b1d-4a6e-9f3c-1d2e3f4a5b6c",
         metadata: { authMode: "api-key", sourceLabel: ["Stripe", "password"] },
       }),
       "v1",
@@ -94,7 +100,7 @@ describe("service mapping", () => {
     );
     expect(service.source).toEqual({
       provider: "bitwarden",
-      ref: "bw://item-1/password",
+      ref: "bw://0f8c2a1e-6b1d-4a6e-9f3c-1d2e3f4a5b6c",
       label: ["Stripe", "password"],
     });
   });
@@ -154,6 +160,8 @@ describe("service mapping", () => {
       lastUsedAt: new Date("2026-02-06T00:00:00Z"),
       enabled: true,
       deletedAt: null,
+      scopes: [],
+      metadata: null,
     };
     const service = connectionToService(row, "v1", NO_PERMS);
     expect(service.kind).toBe("app");
@@ -172,6 +180,42 @@ describe("service mapping", () => {
       connectionToService({ ...row, provider: "postgres" }, "v1", NO_PERMS)
         .permissionSummary.exhaustive,
     ).toBe(true);
+    // Signed in to: its permissions are given there, not at a page.
+    expect(service.keyPermissions).toBeNull();
+  });
+
+  it("an app given a key says where its permissions are set, and nothing else of its metadata", () => {
+    const service = connectionToService(
+      {
+        id: "c2",
+        workspaceId: "v1",
+        provider: "aws",
+        label: "Deploy bot",
+        status: "connected",
+        reauthRequiredAt: null,
+        allowPlainHttp: false,
+        connectedAt: new Date("2026-02-01T00:00:00Z"),
+        rotatedAt: new Date("2026-02-05T00:00:00Z"),
+        lastUsedAt: null,
+        enabled: true,
+        deletedAt: null,
+        scopes: [],
+        metadata: {
+          keyId: "AKIA...MPLE",
+          iamUser: "dana",
+          accountId: "123456789012",
+        },
+      },
+      "v1",
+      NO_PERMS,
+    );
+    expect(service.keyPermissions).toEqual({
+      page: "https://console.aws.amazon.com/iam/home#/users/details/dana?section=permissions",
+      linkText: null,
+      change: null,
+    });
+    expect(service).not.toHaveProperty("metadata");
+    expect(JSON.stringify(service)).not.toMatch(/123456789012|MPLE/);
   });
 
   it("reads a connection's state from its status and sign-in", () => {

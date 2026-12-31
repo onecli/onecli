@@ -33,24 +33,40 @@ const apiFetch = vi.hoisted(() =>
 );
 vi.mock("@/lib/api-fetch", () => ({ apiFetch }));
 
+// The page reads `?request=` in the browser, and moves to the next request
+// in place.
+const nav = await vi.hoisted(async () =>
+  (await import("@/test/url-stand-in")).urlStandIn(),
+);
+vi.mock("next/navigation", async () =>
+  (await import("@/test/url-stand-in")).navigationOf(nav, "/approve/v1/s1"),
+);
+vi.mock("@/lib/shallow-url", async () =>
+  (await import("@/test/url-stand-in")).shallowUrlOf(nav),
+);
+
 const { ApprovePage } = await import("./approve-page");
 const {
-  ABOUT_TO_RUN_OUT,
   ANSWER_DONE,
   ANSWERED_LINE,
   COULD_NOT_CHECK,
   NO_LONGER_WAITING,
   NOT_AVAILABLE,
   NOTHING_WAITING,
-  ONLY_WHAT_YOU_EXPECT,
   OPEN_IN_ONECLI,
+  REQUEST_DETAILS,
   REQUEST_WAITING,
   SESSION_ENDED,
+  VIEW_NEXT_REQUEST,
   newRequestShowsHere,
   nothingWaitingWords,
 } = await import("./approve-words");
 const { COULD_NOT_REACH, SENDING_NOW } =
   await import("@/lib/screens/activity/approval-standing");
+const { ABOUT_TO_RUN_OUT } =
+  await import("@/lib/screens/activity/time-left-words");
+const { ONLY_A_PART, SHOW_ALL_TEXT } =
+  await import("@/lib/screens/activity/request-text-words");
 const { COULD_NOT_ANSWER } =
   await import("@/lib/screens/activity/approval-refusal");
 const { APPROVE_THE_COMMAND, COMMAND_LABEL, COULD_NOT_KEEP } =
@@ -120,6 +136,8 @@ const world = {
   vaultOrganization: "o2" as string | null,
   session: SESSION as ApproveSession | null,
   waiting: [] as V2Approval[],
+  /** The apps of the catalogue. */
+  apps: [] as { id: string; name: string; icon: string; darkIcon: null }[],
   /** The list's answer when it is not the rows. */
   listAnswer: null as (() => Response) | null,
   /** The answer to a decision. Unset: 200, and the request leaves. */
@@ -150,6 +168,8 @@ const answerOf = async (path: string, init?: RequestInit) => {
   if (url.pathname === "/v2/vaults/v1") return json({ id: "v1" });
   if (url.pathname === "/v2/agent-sessions/s1")
     return world.session ? json(world.session) : refused(404);
+  if (url.pathname === "/v2/apps")
+    return json({ data: world.apps, nextCursor: null });
   if (url.pathname === "/v2/approvals" && method === "GET") {
     if (world.listAnswer) return world.listAnswer();
     return json({ data: world.waiting, nextCursor: null, truncated: false });
@@ -172,8 +192,9 @@ const made = (method: string, pathname: string) =>
   );
 const listReads = () => made("GET", "/v2/approvals").length;
 
-const renderPage = (vaultId = "v1", sessionId = "s1") => {
+const renderPage = (vaultId = "v1", sessionId = "s1", requestId?: string) => {
   window.history.replaceState(null, "", `/approve/${vaultId}/${sessionId}`);
+  nav.start(requestId === undefined ? "" : `?request=${requestId}`);
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
@@ -214,6 +235,7 @@ beforeEach(() => {
   world.vaultOrganization = "o2";
   world.session = SESSION;
   world.waiting = [];
+  world.apps = [];
   world.listAnswer = null;
   world.decide = null;
   apiFetch.mockReset();
@@ -225,6 +247,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  nav.reset();
   vi.useRealTimers();
 });
 
@@ -269,34 +292,34 @@ describe("a request waits", () => {
     ];
     renderPage();
     const request = within(await card());
-    expect(heading()).toBe(REQUEST_WAITING);
+    // One more of this session. The other session's is not counted.
+    expect(heading()).toBe("Request 1 of 2");
 
-    // Who asks: the session and its vault. The name is the agent's own
-    // word, and the card says so.
+    // Who asks, as the agent's own claim, who started it (the server's
+    // word), and the vault.
     expect(request.getByText("scout").parentElement?.textContent).toBe(
-      "Says it is scout",
+      "Says it is scout · Started by Ada Example · Research",
     );
-    expect(request.getByText("In vault Research")).toBeTruthy();
-    // Whose agent asks, from the server: the name above is the agent's own.
-    expect(request.getByText("Started by Ada Example")).toBeTruthy();
     // What it wants to do is the card's main line.
     expect(request.getByRole("heading", { level: 2 }).textContent).toBe(
       "Create refund",
     );
-    // The request itself, whole, in a line that wraps.
-    const line = request.getByText(/api\.stripe\.com/);
+    // Where it goes: no app of the catalogue is known for it, so its host.
+    expect(request.getByText("api.stripe.com")).toBeTruthy();
+    // The request itself, whole, in a line that wraps. It is open, since no
+    // known app's name says more.
+    const line = request.getByText(/api\.stripe\.com\/v1/);
     expect(line.textContent).toBe(
       "POST api.stripe.com/v1/refunds/re_3PabcDEFghiJKLmnoPQRstuVWXyz0123456789/with/a/long/tail",
     );
     expect(line.className).toContain("break-all");
     expect(line.className).not.toContain("truncate");
     expect(line.hasAttribute("title")).toBe(false);
-    // Its details, open.
+    // Its rows.
     expect(request.getByText("Amount")).toBeTruthy();
     expect(request.getByText("42.00 USD")).toBeTruthy();
     expect(request.getByText("Reason")).toBeTruthy();
     expect(request.getByText("requested_by_customer")).toBeTruthy();
-    expect(document.querySelector("details")).toBeNull();
     // What was sent is read as it was sent: a browser that translates the
     // page leaves the session's name, the request and each value alone.
     // The labels and the page's own words are still translated.
@@ -309,14 +332,11 @@ describe("a request waits", () => {
       expect(sent.closest('[translate="no"]'), sent.textContent).not.toBeNull();
     for (const words of [
       request.getByText("Amount"),
-      request.getByText(ONLY_WHAT_YOU_EXPECT),
+      request.getByText(/Started by/),
     ])
       expect(words.closest('[translate="no"]'), words.textContent).toBeNull();
     // 180 seconds from when it was held, 19 seconds ago.
-    expect(request.getByText(/^2 min (4[01]|39) s left$/)).toBeTruthy();
-    expect(request.getByText(ONLY_WHAT_YOU_EXPECT)).toBeTruthy();
-    // One more of this session. The other session's is not counted.
-    expect(request.getByText("1 more waiting after this one")).toBeTruthy();
+    expect(request.getByText("2 min left")).toBeTruthy();
 
     // Nothing of the other session's request, anywhere.
     expect(screen.queryByText("Delete repository")).toBeNull();
@@ -328,6 +348,278 @@ describe("a request waits", () => {
     expect(button("Approve").getAttribute("data-variant")).toBe("default");
     expect(button("Deny").getAttribute("data-variant")).toBe("outline");
     expect(screen.queryByRole("button", { name: /always/i })).toBeNull();
+  });
+
+  describe("in an app of the catalogue", () => {
+    const BODY = [
+      "## Why",
+      "People sign up and we cannot see where they stop.",
+      "",
+      "| Event | When |",
+      "|---|---|",
+      "| `signup_completed` | An account is made |",
+      "",
+      "- [ ] Send them from the server",
+      "- [ ] See [the plan](https://evil.example/plan)",
+      "- [ ] No names",
+      "- [ ] No key values",
+      "- [ ] Keep `injection` as it is",
+    ].join("\n");
+    const TITLE = "Add signup events";
+
+    beforeEach(() => {
+      world.apps = [
+        {
+          id: "github",
+          name: "GitHub",
+          icon: "/icons/github.svg",
+          darkIcon: null,
+        },
+      ];
+      world.waiting = [
+        held("issue", 5, {
+          app: "github",
+          request: {
+            method: "POST",
+            host: "api.github.com:443",
+            path: "/repos/acme/web/issues",
+            action: `Create issue ${TITLE}`,
+            details: [
+              { label: "Endpoint", text: "/repos/acme/web/issues" },
+              { label: "Repository", text: "acme/web" },
+              { label: "Repo", text: "acme" },
+              { label: "Body", text: BODY },
+              { label: "Labels", text: "enhancement" },
+              { label: "Title", text: TITLE },
+            ],
+          },
+        }),
+      ];
+    });
+
+    it("says each fact once: the app's mark, what it does, where, the title and the rows left", async () => {
+      renderPage();
+      const request = within(await card());
+      expect(await request.findByRole("img", { name: "GitHub" })).toBeTruthy();
+      expect(request.getByRole("heading", { level: 2 }).textContent).toBe(
+        "Create issue",
+      );
+      expect(request.getByText("acme/web")).toBeTruthy();
+      expect(request.getByText(TITLE)).toBeTruthy();
+      expect(
+        request.getAllByRole("term").map((term) => term.textContent),
+      ).toEqual(["Body", "Labels"]);
+      // The catalogue is asked for in the vault's organization.
+      expect(made("GET", "/v2/apps").map((call) => call.organization)).toEqual([
+        "o2",
+      ]);
+    });
+
+    it("says so under a title the gateway cut (control: a whole title has no such line)", async () => {
+      renderPage();
+      const whole = within(await card());
+      expect(whole.getByText(TITLE)).toBeTruthy();
+      expect(whole.queryByText(ONLY_A_PART)).toBeNull();
+      cleanup();
+
+      // As the gateway cuts a value: 240 characters, the last one "…".
+      const cut = `${"x".repeat(239)}…`;
+      const [issue] = world.waiting;
+      if (!issue) throw new Error("no request");
+      world.waiting = [
+        {
+          ...issue,
+          request: {
+            ...issue.request,
+            action: `Create issue ${"x".repeat(79)}…`,
+            details: [{ label: "Title", text: cut }],
+          },
+        },
+      ];
+      renderPage();
+      const request = within(await card());
+      expect(request.getByText(cut)).toBeTruthy();
+      expect(request.getByText(ONLY_A_PART)).toBeTruthy();
+      // The title is said once: no row repeats it.
+      expect(request.queryAllByRole("term")).toEqual([]);
+    });
+
+    it("folds the request's own line under its words, and opens it whole", async () => {
+      renderPage();
+      const request = within(await card());
+      await request.findByRole("img", { name: "GitHub" });
+      expect(request.queryByText(/api\.github\.com/)).toBeNull();
+      const details = button(REQUEST_DETAILS);
+      expect(details.getAttribute("aria-expanded")).toBe("false");
+      fireEvent.click(details);
+      expect(request.getByText(/api\.github\.com/).textContent).toBe(
+        "POST api.github.com/repos/acme/web/issues",
+      );
+    });
+
+    it("shows a long text as the app will, folded under a button, with no link of the agent's", async () => {
+      renderPage();
+      const request = within(await card());
+      expect(request.getByText("Why").textContent).toBe("Why");
+      expect(request.getByRole("columnheader", { name: "Event" })).toBeTruthy();
+      expect(
+        request.getByText("See [the plan](https://evil.example/plan)"),
+      ).toBeTruthy();
+      expect(document.querySelector("a[href*='evil.example']")).toBeNull();
+      const show = button(SHOW_ALL_TEXT);
+      expect(show.getAttribute("aria-expanded")).toBe("false");
+      // Opening it answers nothing, and is not held back with the answers.
+      expect(show).toBeEnabled();
+      fireEvent.click(show);
+      expect(screen.queryByRole("button", { name: SHOW_ALL_TEXT })).toBeNull();
+      expect(made("PATCH", "/v2/approvals/issue")).toEqual([]);
+    });
+
+    it("a request whose words name nothing it is on shows its own line open", async () => {
+      // As the gateway writes a Slack message: its action is no more than
+      // the method, and only the path says what it does.
+      world.apps = [
+        {
+          id: "slack",
+          name: "Slack",
+          icon: "/icons/slack.svg",
+          darkIcon: null,
+        },
+      ];
+      world.waiting = [
+        held("message", 5, {
+          app: "slack",
+          request: {
+            method: "POST",
+            host: "slack.com:443",
+            path: "/api/chat.postMessage",
+            action: "POST request",
+            details: [
+              { label: "Endpoint", text: "/api/chat.postMessage" },
+              { label: "Channel", text: "C0123EXAMPLE" },
+              { label: "Text", text: "Hello team" },
+            ],
+          },
+        }),
+      ];
+      renderPage();
+      const request = within(await card());
+      await request.findByRole("img", { name: "Slack" });
+      expect(button(REQUEST_DETAILS)).toHaveAttribute("aria-expanded", "true");
+      expect(request.getByText(/chat\.postMessage/)).toHaveTextContent(
+        "POST slack.com/api/chat.postMessage",
+      );
+    });
+
+    it("a request with no words of the API's shows its own line open, in a known app too", async () => {
+      world.waiting = world.waiting.map((row) => ({
+        ...row,
+        request: { ...row.request, action: null, details: [] },
+      }));
+      renderPage();
+      const request = within(await card());
+      await request.findByRole("img", { name: "GitHub" });
+      expect(request.getByText("GitHub")).toBeTruthy();
+      expect(
+        request.getByText(/api\.github\.com\/repos\/acme\/web\/issues/),
+      ).toBeTruthy();
+    });
+  });
+
+  it("opens on the request its address names, then the oldest, and counts them", async () => {
+    world.waiting = [held("newest", 5), held("asked", 20), held("oldest", 40)];
+    renderPage("v1", "s1", "asked");
+    await card();
+    expect(heading()).toBe("Request 1 of 3");
+    expect(
+      screen.getByText("/v1/refunds/asked", { exact: false }),
+    ).toBeTruthy();
+
+    await readable();
+    fireEvent.click(button("Approve"));
+    await screen.findByText(ANSWERED_LINE.approved);
+    expect(made("PATCH", "/v2/approvals/asked")).toHaveLength(1);
+    expect(heading()).toBe("Request 2 of 3");
+    expect(
+      screen.getByText("/v1/refunds/oldest", { exact: false }),
+    ).toBeTruthy();
+  });
+
+  it("a stale request link offers the oldest in this session without putting it up for approval", async () => {
+    world.waiting = [
+      held("newer", 5),
+      held("older", 20),
+      held("gone", 50, { sessionId: "s2" }),
+    ];
+    renderPage("v1", "s1", "gone");
+    expect(
+      await screen.findByRole("heading", {
+        name: "This request is no longer waiting",
+      }),
+    ).toBeVisible();
+    expect(screen.queryByRole("region", { name: "The request" })).toBeNull();
+    expect(screen.queryByRole("button")).toBeNull();
+    expect(
+      screen.getByRole("link", { name: "View next request" }),
+    ).toHaveAttribute("href", "/approve/v1/s1?request=older");
+    expect(calls.some((call) => call.method === "PATCH")).toBe(false);
+  });
+
+  it("the next request shows on the click, with nothing loaded for it", async () => {
+    world.waiting = [held("newer", 5), held("older", 20)];
+    renderPage("v1", "s1", "gone");
+    const next = await screen.findByRole("link", { name: VIEW_NEXT_REQUEST });
+    const before = calls.length;
+    fireEvent.click(next);
+    // At once: no wait between the click and the card.
+    const request = within(screen.getByRole("region", { name: "The request" }));
+    expect(
+      request.getByText("/v1/refunds/older", { exact: false }),
+    ).toBeVisible();
+    expect(heading()).toBe("Request 1 of 2");
+    expect(nav.shallow.push).toHaveBeenCalledExactlyOnceWith(
+      "/approve/v1/s1?request=older",
+    );
+    expect(nav.router.push).not.toHaveBeenCalled();
+    expect(calls).toHaveLength(before);
+    // The click that opened it does not answer it.
+    pressBoth();
+    expect(calls.some((call) => call.method === "PATCH")).toBe(false);
+  });
+
+  it("a link with an empty request starts on the oldest, as one with none", async () => {
+    world.waiting = [held("newer", 5), held("older", 20)];
+    renderPage("v1", "s1", "");
+    const request = within(await card());
+    expect(
+      request.getByText("/v1/refunds/older", { exact: false }),
+    ).toBeVisible();
+  });
+
+  it("keeps a stale request link on the notice through polls until that request appears", async () => {
+    world.waiting = [];
+    renderPage("v1", "s1", "asked");
+    expect(
+      await screen.findByRole("link", { name: OPEN_IN_ONECLI }),
+    ).toHaveAttribute("href", "/o/o2/v/v1/sessions?open=s1");
+    expect(heading()).toBe("This request is no longer waiting");
+
+    world.waiting = [held("other", 20)];
+    lookAgain();
+    expect(
+      await screen.findByRole("link", { name: "View next request" }),
+    ).toHaveAttribute("href", "/approve/v1/s1?request=other");
+    expect(screen.queryByRole("button")).toBeNull();
+
+    world.waiting.push(held("asked", 1));
+    lookAgain();
+    const request = within(await card());
+    expect(
+      request.getByText("/v1/refunds/asked", { exact: false }),
+    ).toBeVisible();
+    expect(heading()).toBe("Request 1 of 2");
+    expect(button("Approve")).toBeDisabled();
+    expect(calls.some((call) => call.method === "PATCH")).toBe(false);
   });
 
   it("says plainly what a request does when the API has no words for it, and counts nothing after the only one", async () => {
@@ -347,7 +639,7 @@ describe("a request waits", () => {
     expect(request.getByRole("heading", { level: 2 }).textContent).toBe(
       "Send a request",
     );
-    expect(request.queryByText(/more waiting/)).toBeNull();
+    expect(heading()).toBe(REQUEST_WAITING);
     expect(document.querySelector("dl")).toBeNull();
   });
 
@@ -378,7 +670,7 @@ describe("a request waits", () => {
     expect(document.querySelector("script")).toBeNull();
   });
 
-  it("reads at a phone's width: the buttons stack at full width and 44 px, and long words wrap", async () => {
+  it("reads at a phone's width: the buttons share the width, 44 px high, and long words wrap", async () => {
     world.session = { ...SESSION, name: "n".repeat(64) };
     world.waiting = [
       held("a", 1, {
@@ -394,15 +686,16 @@ describe("a request waits", () => {
     renderPage();
     const request = within(await card());
     const answers = button("Approve").parentElement;
-    // A column under `sm`, Approve drawn on top, each as wide as the card.
-    expect(answers?.className).toContain("flex-col-reverse");
-    expect(answers?.className).toContain("sm:flex-row");
+    // Side by side and equally wide at any width.
+    expect(answers?.className).toContain("grid-cols-2");
     expect([...(answers?.children ?? [])].map((el) => el.textContent)).toEqual([
       "Deny",
       "Approve",
     ]);
     for (const name of ["Approve", "Deny"])
-      expect(button(name).className).toContain("max-sm:h-11");
+      expect(button(name).className).toContain("pointer-coarse:min-h-11");
+    // At the bottom of the screen while a long request scrolls above them.
+    expect(answers?.closest(".sticky.bottom-0")).not.toBeNull();
     // Every text an agent can make long breaks inside the card.
     for (const words of [
       "n".repeat(64),
@@ -412,7 +705,7 @@ describe("a request waits", () => {
     ])
       // The name sits in a part of its line: the line is what wraps.
       expect(request.getByText(words).closest(".wrap-anywhere")).not.toBeNull();
-    expect(request.getByText(/h\.example\.com/).className).toContain(
+    expect(request.getByText(/h\.example\.com.p{300}$/).className).toContain(
       "break-all",
     );
     // Nothing on the page is cut to one line or given a fixed width.
@@ -448,7 +741,7 @@ describe("the answer", () => {
     expect(
       screen.queryByText("/v1/refunds/first", { exact: false }),
     ).toBeNull();
-    expect(heading()).toBe(REQUEST_WAITING);
+    expect(heading()).toBe("Request 2 of 2");
     expect(made("PATCH", "/v2/approvals/first")).toEqual([
       {
         method: "PATCH",
@@ -937,7 +1230,6 @@ describe("the time left", () => {
     expect(
       request.getByText("/v1/refunds/first", { exact: false }),
     ).toBeTruthy();
-    expect(request.getByText(ONLY_WHAT_YOU_EXPECT)).toBeTruthy();
     expect(button("Approve")).toBeEnabled();
     expect(button("Deny")).toBeEnabled();
     expect(screen.queryByText(/ran out/)).toBeNull();
@@ -975,9 +1267,9 @@ describe("the time left", () => {
     world.waiting = [held("first", -600)];
     renderPage();
     const request = within(await card());
-    expect(request.getByText("3 min 0 s left")).toBeTruthy();
+    expect(request.getByText("3 min left")).toBeTruthy();
     await act(() => vi.advanceTimersByTimeAsync(5_000));
-    expect(request.getByText("3 min 0 s left")).toBeTruthy();
+    expect(request.getByText("3 min left")).toBeTruthy();
     expect(request.queryByText(/1[0-9] min/)).toBeNull();
     expect(button("Approve")).toBeEnabled();
   });
@@ -1431,7 +1723,7 @@ describe("a request that came from a command", () => {
     expect(screen.queryByText(/Approve the command lets/)).toBeNull();
   });
 
-  it("shows the command under its name, and Approve the command as the lesser answer beside Approve", async () => {
+  it("shows the command under its name, and Approve the command as the lesser answer under Approve", async () => {
     world.waiting = [
       held("cmd", 5, {
         command: COMMAND,
@@ -1454,7 +1746,6 @@ describe("a request that came from a command", () => {
     expect(shown.className).toContain("font-mono");
     // What it lets through, for a call that changes something.
     expect(request.getByText(WRITE_WORDS)).toBeTruthy();
-    expect(request.getByText(ONLY_WHAT_YOU_EXPECT)).toBeTruthy();
     // Off for the card's first second, like the other answers.
     expect(button(APPROVE_THE_COMMAND)).toBeDisabled();
     await readable();
@@ -1778,25 +2069,28 @@ describe("a request that came from a command", () => {
       renderPage();
       const request = within(await card());
       const why = request.getByText(COULD_NOT_KEEP);
-      const answers = request.getAllByRole("button");
-      expect(answers.map((answer) => answer.textContent)).toEqual([
-        "Deny",
-        APPROVE_THE_COMMAND,
-      ]);
+      const answers = button("Deny").parentElement;
+      expect(
+        [...(answers?.children ?? [])].map((answer) => answer.textContent),
+      ).toEqual(["Deny", APPROVE_THE_COMMAND]);
       expect(button(APPROVE_THE_COMMAND).getAttribute("data-variant")).toBe(
         "default",
       );
       expect(button("Deny").getAttribute("data-variant")).toBe("outline");
-      // The line is over the answers, and the note of what the command
-      // lets through is under them, unchanged.
+      // The command, why it is the way, what approving it lets through,
+      // then the answers.
       const note = request.getByText(WRITE_WORDS);
       const following = Node.DOCUMENT_POSITION_FOLLOWING;
-      expect(why.compareDocumentPosition(button("Deny")) & following).toBe(
-        following,
-      );
-      expect(
-        button(APPROVE_THE_COMMAND).compareDocumentPosition(note) & following,
-      ).toBe(following);
+      const inOrder = [
+        request.getByRole("definition"),
+        why,
+        note,
+        button("Deny"),
+      ];
+      for (const [at, part] of inOrder.slice(1).entries())
+        expect(inOrder[at]!.compareDocumentPosition(part) & following).toBe(
+          following,
+        );
       expect(request.getByRole("definition").textContent).toBe(COMMAND);
       // Off for the card's first second, like every answer.
       expect(button(APPROVE_THE_COMMAND)).toBeDisabled();

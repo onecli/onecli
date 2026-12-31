@@ -99,6 +99,9 @@ export const AMBIENT_HAZARD_VARS: readonly string[] = [
   "RESEND_WEBHOOK_SECRET",
   "RESEND_INBOUND_WEBHOOK_SECRET",
   "ENVIRONMENT",
+  // Product events (private build only)
+  "POSTHOG_API_KEY",
+  "POSTHOG_HOST",
   // Stores — ambient values reach real infrastructure
   "REDIS_HOST",
   "REDIS_PORT",

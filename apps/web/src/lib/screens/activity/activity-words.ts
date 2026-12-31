@@ -3,6 +3,7 @@ import {
   type ActivityResult,
   type ActivityRow,
 } from "@/lib/api/v2-activity";
+import type { V2Approval } from "@/lib/api/v2-approvals";
 import type { App } from "@/lib/api/v2-apps";
 import {
   isLlmProvider,
@@ -22,6 +23,12 @@ export const waitedFor = (iso: string, now: number = Date.now()): string => {
   if (gone < MINUTE_MS) return "just now";
   if (gone < HOUR_MS) return `${Math.floor(gone / MINUTE_MS)} min`;
   return `${Math.floor(gone / HOUR_MS)} h`;
+};
+
+/** The same, said as a time that passed: "4 min ago", "just now". */
+export const waitedAgo = (iso: string, now: number = Date.now()): string => {
+  const waited = waitedFor(iso, now);
+  return waited === "" || waited === "just now" ? waited : `${waited} ago`;
 };
 
 export const RESULT_WORDS: Record<ActivityResult, string> = {
@@ -132,6 +139,21 @@ export const repeatedNames = (names: Iterable<string>): ReadonlySet<string> => {
   return repeated;
 };
 
+/** The names that two agent sessions among `rows` share. Two requests of
+ *  one session do not make its name a shared one. */
+export const namesTwoSessionsShare = (
+  rows: readonly {
+    sessionId: string | null;
+    sessionName: string | null;
+  }[],
+): ReadonlySet<string> => {
+  const sessions = new Map<string, string>();
+  for (const { sessionId, sessionName } of rows)
+    if (sessionId !== null && sessionName !== null)
+      sessions.set(sessionId, sessionName);
+  return repeatedNames(sessions.values());
+};
+
 /** The agent's name, or its short id when the agent was removed since. */
 export const sessionWords = ({
   sessionName,
@@ -179,10 +201,24 @@ export const providerWords = (
   app: Pick<App, "name" | "icon" | "darkIcon"> | null,
 ): ProviderWords => {
   if (app) return { name: app.name, icon: app.icon, darkIcon: app.darkIcon };
-  const llm = llmOf(provider) ?? llmOf(host);
+  const name = bareHost(host);
+  const llm = llmOf(provider) ?? llmOf(name);
   if (llm) return llm;
-  return { name: bareHost(host), icon: null, darkIcon: null };
+  return { name, icon: null, darkIcon: null };
 };
+
+/** The same for a waiting request, from the catalogue as it is read. Null:
+ *  the request is of an app, and the catalogue is not here yet. */
+export const requestProvider = (
+  { app, request }: Pick<V2Approval, "app" | "request">,
+  apps: { data: readonly App[] | undefined; isPending: boolean },
+): ProviderWords | null =>
+  app !== null && apps.isPending
+    ? null
+    : providerWords(
+        { provider: app ?? "", host: request.host },
+        apps.data?.find(({ id }) => id === app) ?? null,
+      );
 
 /** How a status number is coloured: 2xx quiet, 4xx plain, 5xx a failure. */
 export const statusTone = (
@@ -266,3 +302,8 @@ export const waitingTitle = (count: number): string =>
  *  list it). */
 export const alwaysAllowLabel = (toolName: string | undefined): string =>
   toolName ? `Always allow ${toolName}` : "Always allow this tool";
+
+/** Under Always allow, where it is a line of a menu. A permission is the
+ *  service's, so it is the same for every agent session. */
+export const ALWAYS_ALLOW_NOTE =
+  "Approves this one, and lets every agent do it on this service without asking.";

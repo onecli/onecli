@@ -91,7 +91,7 @@ describe("Read and Write in a list row", () => {
     // The stricter one is not shown for the side that is open.
     expect(split(counts(0, 0, 6), "never", "allow")).toEqual({
       read: plain("allow"),
-      write: { access: "allow", mix: counts(1, 0, 6) },
+      write: { access: "allow", mix: ["allow", "never"] },
       text: "Read tools are allowed. Write tools are blocked. Other reads are blocked. Other writes are allowed.",
     });
     // Nor does an open one open the other side.
@@ -109,24 +109,33 @@ describe("Read and Write in a list row", () => {
   it("splits a side whose tools are not all at one level", () => {
     expect(accessWords(app(counts(8, 0, 1), counts(3, 4, 2), "never"))).toEqual(
       {
-        read: { access: "allow", mix: counts(8, 0, 1) },
-        write: { access: "ask", mix: counts(3, 4, 2) },
+        read: { access: "allow", mix: ["allow", "never"] },
+        write: { access: "allow", mix: ["allow", "ask", "never"] },
         text: "Read tools: 8 allowed, 1 blocked. Write tools: 3 allowed, 4 need approval, 2 blocked. Other requests are blocked.",
       },
     );
+  });
+
+  it("one allowed tool is enough for the check, however many wait or are blocked", () => {
+    expect(
+      accessWords(app(counts(1, 20), counts(1, 0, 20), "never")),
+    ).toMatchObject({
+      read: { access: "allow", mix: ["allow", "ask"] },
+      write: { access: "allow", mix: ["allow", "never"] },
+    });
   });
 
   describe("never says less gets through than does", () => {
     it("blocked tools, and other requests that pass", () => {
       expect(accessWords(app(counts(9), counts(0, 0, 6), "allow"))).toEqual({
         read: plain("allow"),
-        write: { access: "allow", mix: counts(1, 0, 6) },
+        write: { access: "allow", mix: ["allow", "never"] },
         text: "Read tools are allowed. Write tools are blocked. Other requests are allowed.",
       });
       expect(accessWords(app(counts(0, 0, 9), counts(0, 0, 6), "ask"))).toEqual(
         {
-          read: { access: "ask", mix: counts(0, 1, 9) },
-          write: { access: "ask", mix: counts(0, 1, 6) },
+          read: { access: "ask", mix: ["ask", "never"] },
+          write: { access: "ask", mix: ["ask", "never"] },
           text: "Read tools are blocked. Write tools are blocked. Other requests need approval.",
         },
       );
@@ -135,7 +144,7 @@ describe("Read and Write in a list row", () => {
     it("tools that wait, and other requests that do not", () => {
       expect(accessWords(app(counts(9), counts(0, 6), "allow"))).toEqual({
         read: plain("allow"),
-        write: { access: "ask", mix: counts(1, 6) },
+        write: { access: "allow", mix: ["allow", "ask"] },
         text: "Read tools are allowed. Write tools need approval. Other requests are allowed.",
       });
     });
@@ -170,6 +179,46 @@ describe("Read and Write in a list row", () => {
     });
   });
 
+  describe("a side the connection was given no permission for", () => {
+    // Gmail with only "Read emails" ticked, everything allowed when it was
+    // connected: the write tools are not counted, so only this says it.
+    it("is missing, whatever other requests get, and the other side stands", () => {
+      expect(
+        accessWords({
+          ...app(counts(7), counts(), "allow"),
+          ungranted: ["write"],
+        }),
+      ).toEqual({
+        read: plain("allow"),
+        write: { access: "missing", mix: null },
+        text: "Read tools are allowed. Write tools are missing a permission. Other reads are allowed.",
+      });
+      expect(
+        accessWords({
+          ...app(counts(), counts(0, 1), "allow"),
+          ungranted: ["read"],
+        }),
+      ).toEqual({
+        read: { access: "missing", mix: null },
+        write: { access: "allow", mix: ["allow", "ask"] },
+        text: "Read tools are missing a permission. Write tools need approval. Other writes are allowed.",
+      });
+    });
+
+    it("both: agents cannot use the service", () => {
+      expect(
+        accessWords({
+          ...app(counts(), counts(), "allow"),
+          ungranted: ["read", "write"],
+        }),
+      ).toEqual({
+        read: { access: "missing", mix: null },
+        write: { access: "missing", mix: null },
+        text: "Permissions are missing, so agents cannot use this service.",
+      });
+    });
+  });
+
   it("a database has no other requests: its own level says nothing", () => {
     const database = (
       read: ReturnType<typeof counts>,
@@ -182,7 +231,7 @@ describe("Read and Write in a list row", () => {
     });
     expect(database(counts(1), counts(0, 1, 1))).toEqual({
       read: plain("allow"),
-      write: { access: "ask", mix: counts(0, 1, 1) },
+      write: { access: "ask", mix: ["ask", "never"] },
       text: "Read tools are allowed. Write tools: 1 needs approval, 1 blocked.",
     });
     expect(database(counts(0, 1), counts(0, 2)).text).toBe(

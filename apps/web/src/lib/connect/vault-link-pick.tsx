@@ -22,7 +22,8 @@ export interface VaultLinkPickProps {
  * The organization only when they have several, then the vault, starting
  * on the oldest one they made on the first page (a later page adds
  * choices, never a new start). The address it goes to is built from the
- * ids the API listed, never from the link's vault.
+ * ids the API listed, never from the link's vault, and leaves out the
+ * agent session the link named: a session is of its own vault.
  */
 export const VaultLinkPick = ({ ask }: VaultLinkPickProps) => {
   const router = useRouter();
@@ -81,7 +82,13 @@ export const VaultLinkPick = ({ ask }: VaultLinkPickProps) => {
         variant="brand"
         disabled={vaultId === ""}
         onClick={() =>
-          router.push(vaultConnectPath(orgId, vaultId, vaultLinkQuery(ask)))
+          router.push(
+            vaultConnectPath(
+              orgId,
+              vaultId,
+              vaultLinkQuery({ ...ask, session: null }),
+            ),
+          )
         }
       >
         Continue

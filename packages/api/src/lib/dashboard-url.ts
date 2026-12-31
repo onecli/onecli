@@ -43,6 +43,22 @@ export const addServiceUrl = (
   vaultShortUrl(vaultId, `?add=${encodeURIComponent(app)}`, fallbackOrigin);
 
 /**
+ * The link where a person adds one more account of an app the vault has:
+ * `/v/<vaultId>?add=<app>&another=1&session=<id>`. The page it opens goes
+ * to the app's own sign-in, and ends by offering to let that agent session
+ * use the new account. The link by itself gives the session nothing.
+ */
+export const anotherAccountUrl = (
+  vaultId: string,
+  app: string,
+  sessionId: string,
+): string =>
+  vaultShortUrl(
+    vaultId,
+    `?${new URLSearchParams({ add: app, another: "1", session: sessionId })}`,
+  );
+
+/**
  * The page where a person answers the calls the gateway holds for one
  * agent session: `/approve/<vaultId>/<sessionId>`. A page of its own, with
  * no dashboard around it: it shows the request that waits, what it would

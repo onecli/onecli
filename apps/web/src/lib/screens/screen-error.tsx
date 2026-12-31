@@ -11,6 +11,8 @@ import { Button } from "@onecli/ui/components/button";
 export interface ScreenErrorProps {
   /** What could not be loaded, as a sentence: "Could not load this page". */
   title: string;
+  /** What helps, when trying again alone does not. */
+  help?: string;
   /** The call's request id, to quote when asking for help. */
   requestId?: string | null;
   onRetry: () => void;
@@ -20,6 +22,7 @@ export interface ScreenErrorProps {
 /** A failed read, with retry in place. */
 export const ScreenError = ({
   title,
+  help = "Nothing changed. Try again.",
   requestId,
   onRetry,
   retrying = false,
@@ -28,7 +31,7 @@ export const ScreenError = ({
     <CircleAlert aria-hidden="true" />
     <AlertTitle>{title}</AlertTitle>
     <AlertDescription>
-      <p>Nothing changed. Try again.</p>
+      <p>{help}</p>
       {requestId ? (
         <p className="text-xs">
           Request id: <span className="font-mono">{requestId}</span>

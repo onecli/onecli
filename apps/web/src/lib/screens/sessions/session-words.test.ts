@@ -5,6 +5,7 @@ import {
   endsLabel,
   inListOrder,
   isNotOver,
+  startedByWords,
   starterNote,
   lastUsed,
   serviceCountLabel,
@@ -337,5 +338,39 @@ describe("a session an identity started", () => {
     // Paused: it starts nothing, and there is nothing left to pause.
     expect(starterNote(byIdentity({ paused: true }))).toBeNull();
     expect(starterNote(by({ via: "identity" }))).toBeNull();
+  });
+});
+
+describe("startedByWords", () => {
+  it("names a person, a device with its person, a machine, or a removed account", () => {
+    const by = {
+      via: "dashboard" as const,
+      person: null,
+      keyName: null,
+      yourKey: null,
+      identity: null,
+      mcpApp: null,
+    };
+    const identity = { id: "i1", paused: false, deleted: false };
+    expect(startedByWords({ ...by, person: "Ada Example" })).toBe(
+      "Started by Ada Example",
+    );
+    expect(
+      startedByWords({
+        ...by,
+        via: "identity",
+        person: "Ada Example",
+        identity: { ...identity, name: "ada-mbp", kind: "device" },
+      }),
+    ).toBe("Started by ada-mbp, Ada Example's device");
+    expect(
+      startedByWords({
+        ...by,
+        via: "identity",
+        identity: { ...identity, name: "ci-runner", kind: "machine" },
+      }),
+    ).toBe("Started by ci-runner");
+    // Mid-sentence, so not the dashboard's capital A.
+    expect(startedByWords(by)).toBe("Started by a removed account");
   });
 });

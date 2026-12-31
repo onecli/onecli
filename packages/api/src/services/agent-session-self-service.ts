@@ -117,7 +117,11 @@ const stateOf = (state: ServiceState): SessionServiceState =>
  * tools, and with a request that is none of them (other reads, other
  * writes). `allow` and `ask` both count as usable, and `ask` sets
  * `needsApproval`. A permission that is not set, or is `never`, allows
- * nothing here. `app` is the service's own, null for a key.
+ * nothing here, and neither does a tool the connection holds no permission
+ * for: the app refuses it. A connection given no permission to write does
+ * not write at all, and reads alike (`ungranted`). It can still send a
+ * request the other level decides, since some reads are a POST, so that
+ * level's `ask` counts. `app` is the service's own, null for a key.
  */
 export const allowsOf = (
   permissions: ServicePermissions,
@@ -133,12 +137,20 @@ export const allowsOf = (
         { class: "read", level: permissions.otherReads },
         { class: "write", level: permissions.otherWrites },
       ];
-  const usable = [...permissions.tools, ...others].filter(
-    ({ level }) => level === "allow" || level === "ask",
+  const usable = [
+    ...permissions.tools
+      .filter((tool) => tool.usable)
+      .map((tool) => ({ class: tool.class, level: tool.meets })),
+    ...others,
+  ].filter(({ level }) => level === "allow" || level === "ask");
+  const allows = TOOL_CLASSES.filter(
+    (cls) =>
+      !permissions.ungranted.includes(cls) &&
+      usable.some((u) => u.class === cls),
   );
   return {
-    allows: TOOL_CLASSES.filter((cls) => usable.some((u) => u.class === cls)),
-    needsApproval: usable.some((u) => u.level === "ask"),
+    allows,
+    needsApproval: allows.length > 0 && usable.some((u) => u.level === "ask"),
   };
 };
 
@@ -175,13 +187,13 @@ const toOwnService = (
 });
 
 /**
- * The ids of what the session was given: all of it, or the one service
- * `serviceId` names, which is then nothing when the session was not given
- * it.
+ * The ids of what the session was given: all of it, the one service
+ * `serviceId` names, or the accounts of one `app`. Nothing when the session
+ * was not given what is named.
  */
 const givenServiceIds = async (
   principal: AgentSessionPrincipal,
-  serviceId?: string,
+  { serviceId, app }: { serviceId?: string; app?: string } = {},
 ): Promise<{ secretIds: string[]; connectionIds: string[] }> => {
   const { sessionId, organizationId, vaultId } = principal;
   const given = await db.agentSessionAccess.findMany({
@@ -192,6 +204,7 @@ const givenServiceIds = async (
       ...(serviceId === undefined
         ? {}
         : { OR: [{ secretId: serviceId }, { appConnectionId: serviceId }] }),
+      ...(app === undefined ? {} : { appConnection: { provider: app } }),
     },
     select: { secretId: true, appConnectionId: true },
   });
@@ -248,6 +261,42 @@ export const pageAgentSessionServices = async (
   return toPage(rows, query, scope);
 };
 
+/** One account of an app that the session has. */
+export type SessionAccount = Pick<SessionOwnService, "id" | "name" | "state">;
+
+/**
+ * Every account of one app that the session may use, newest first, under the
+ * same fence as its list. Read by the app, so what else the session has
+ * costs nothing.
+ */
+export const listAgentSessionAccounts = async (
+  principal: AgentSessionPrincipal,
+  app: string,
+): Promise<SessionAccount[]> => {
+  const only = await givenServiceIds(principal, { app });
+  if (only.connectionIds.length === 0) return [];
+  const accounts = await readUsableServices(
+    principal.organizationId,
+    principal.vaultId,
+    { after: null, take: only.connectionIds.length },
+    only,
+  );
+  return accounts.map(({ view }) => ({
+    id: view.id,
+    name: view.name,
+    state: stateOf(view.state),
+  }));
+};
+
+/** An action the session's connection can use. `granted` and `usable` would
+ *  only ever be true here, and `fallsTo` is for whoever sets the levels: an
+ *  agent is told none of them. Its `level` is the one a call meets
+ *  (`ToolPermission.meets`). */
+export type SessionAction = Omit<
+  ToolPermission,
+  "granted" | "usable" | "meets" | "fallsTo"
+>;
+
 /** A service of the session's, with what it may do there action by action. */
 export interface SessionOwnServiceDetail extends SessionOwnService {
   /** A GET or HEAD that is none of the actions. null: not set. */
@@ -255,10 +304,11 @@ export interface SessionOwnServiceDetail extends SessionOwnService {
   /** Any other call that is none of the actions. null: not set. */
   otherWrites: PermissionLevel | null;
   /**
-   * The actions OneCLI knows for the service's app, each with the vault's
-   * level for it. Empty for a key, and for an app with no known actions.
+   * The actions OneCLI knows for the service's app that the connection can
+   * use, each with the vault's level for it. Empty for a key, and for an
+   * app with no known actions.
    */
-  actions: ToolPermission[];
+  actions: SessionAction[];
 }
 
 /**
@@ -274,7 +324,7 @@ export const getAgentSessionService = async (
   principal: AgentSessionPrincipal,
   serviceId: string,
 ): Promise<SessionOwnServiceDetail> => {
-  const only = await givenServiceIds(principal, serviceId);
+  const only = await givenServiceIds(principal, { serviceId });
   const [service] =
     only.secretIds.length + only.connectionIds.length === 0
       ? []
@@ -291,7 +341,15 @@ export const getAgentSessionService = async (
     ...toOwnService(service, agentGateway()),
     otherReads: service.permissions.otherReads,
     otherWrites: service.permissions.otherWrites,
-    actions: service.permissions.tools,
+    actions: service.permissions.tools
+      .filter(({ usable }) => usable)
+      .map(({ tool, name, description, class: cls, meets }) => ({
+        tool,
+        name,
+        description,
+        class: cls,
+        level: meets,
+      })),
   };
 };
 

@@ -1,3 +1,4 @@
+import { z } from "zod";
 import type {
   OAuthBuildAuthUrlParams,
   OAuthExchangeCodeParams,
@@ -5,6 +6,8 @@ import type {
   OAuthConfigField,
 } from "../types";
 import { completeCodeExchange } from "./code-exchange";
+import { sitesMetadata } from "./sites";
+import { lookUpToken } from "./token-lookup";
 
 export const buildAtlassianAuthUrl = ({
   appCredentials,
@@ -22,6 +25,10 @@ export const buildAtlassianAuthUrl = ({
   url.searchParams.set("prompt", "consent");
   return url.toString();
 };
+
+const sitesSchema = z.array(
+  z.object({ id: z.string(), name: z.string().nullish() }),
+);
 
 export const exchangeAtlassianCode = async ({
   appCredentials,
@@ -46,7 +53,7 @@ export const exchangeAtlassianCode = async ({
     );
   }
 
-  return completeCodeExchange(
+  const result = await completeCodeExchange(
     tokenRes,
     "https://api.atlassian.com/me",
     (user: { email?: string; name?: string; picture?: string }) => ({
@@ -55,6 +62,20 @@ export const exchangeAtlassianCode = async ({
       avatarUrl: user.picture,
     }),
   );
+
+  // With no profile there is no account to tell apart by its sites.
+  const accessToken = result.credentials.access_token;
+  if (!result.metadata || typeof accessToken !== "string") return result;
+  const sites = await lookUpToken(
+    "atlassian",
+    "https://api.atlassian.com/oauth/token/accessible-resources",
+    sitesSchema,
+    { headers: { Authorization: `Bearer ${accessToken}` } },
+  );
+  return {
+    ...result,
+    metadata: { ...result.metadata, ...sitesMetadata(sites ?? []) },
+  };
 };
 
 export const atlassianConfigFields: OAuthConfigField[] = [

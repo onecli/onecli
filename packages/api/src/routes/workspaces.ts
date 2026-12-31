@@ -8,6 +8,10 @@ import {
   updateOrgWorkspace,
   deleteOrgWorkspace,
 } from "../services/workspace-service";
+import {
+  getProductEvents,
+  vaultOriginOf,
+} from "../providers/hooks/product-events";
 import { roleOf } from "../providers/access-check";
 import { requireWorkspaceManagement } from "../services/workspace-management-guard";
 import {
@@ -79,6 +83,11 @@ export const workspaceRoutes = () => {
         metadata: { name: p.name, organizationId: authCtx.organizationId },
       }),
     );
+    getProductEvents().vaultCreated({
+      userId: authCtx.userId,
+      vaultId: workspace.id,
+      origin: vaultOriginOf(authCtx),
+    });
     return c.json(workspace, 201);
   });
 

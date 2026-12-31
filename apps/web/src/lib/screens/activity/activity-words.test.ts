@@ -15,6 +15,8 @@ import {
   statusTone,
   steppedIn,
   timeSpanFrom,
+  namesTwoSessionsShare,
+  waitedAgo,
   waitedFor,
   type ApprovalOutcome,
 } from "./activity-words";
@@ -26,6 +28,12 @@ describe("how long a request has waited", () => {
     expect(waitedFor("2026-11-27T14:56:00.000Z", now)).toBe("4 min");
     expect(waitedFor("2026-11-27T12:00:00.000Z", now)).toBe("3 h");
     expect(waitedFor("2026-11-27T14:59:59.000Z", now)).toBe("just now");
+  });
+
+  it("says it as time that passed, so it does not read as time left", () => {
+    expect(waitedAgo("2026-11-27T14:56:00.000Z", now)).toBe("4 min ago");
+    expect(waitedAgo("2026-11-27T14:59:59.000Z", now)).toBe("just now");
+    expect(waitedAgo("soon", now)).toBe("");
   });
 });
 
@@ -67,6 +75,15 @@ describe("the Provider and Status columns", () => {
       ),
     ).toEqual({ name: "internal.example.com", icon: null, darkIcon: null });
   });
+  it("recognizes a service icon with a default port but keeps a custom port visible", () => {
+    expect(
+      providerWords({ provider: "", host: "api.openai.com:443" }, null),
+    ).toMatchObject({ name: "OpenAI", icon: "/icons/openai-mark.svg" });
+    expect(
+      providerWords({ provider: "", host: "api.openai.com:8443" }, null),
+    ).toMatchObject({ name: "api.openai.com:8443", icon: null });
+  });
+
   it("colours a status by its class", () => {
     expect(statusTone(200)).toBe("ok");
     expect(statusTone(204)).toBe("ok");
@@ -166,6 +183,24 @@ describe("activity words", () => {
     // A name three sessions share is one repeated name.
     expect([...repeatedNames(["a", "a", "a"])]).toEqual(["a"]);
     expect(repeatedNames([]).size).toBe(0);
+  });
+
+  it("finds a name two sessions share, and not one session that asks twice", () => {
+    const row = (sessionId: string | null, sessionName: string | null) => ({
+      sessionId,
+      sessionName,
+    });
+    expect([
+      ...namesTwoSessionsShare([
+        row("s1", "scout"),
+        row("s2", "scout"),
+        row("s3", "deploy"),
+        row("s3", "deploy"),
+        row(null, "gone"),
+        row(null, "gone"),
+        row("s4", null),
+      ]),
+    ]).toEqual(["scout"]);
   });
 
   it("reads the time span, and an unknown one is any time", () => {

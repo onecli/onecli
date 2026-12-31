@@ -12,25 +12,30 @@ import type { ApproveSession } from "@/lib/api/approve-link";
 import { PageTitle } from "@/lib/components/page-title";
 import type { ApproveLinkTarget } from "@/lib/dashboard/vault-link";
 import { focusOnMount } from "@/lib/focus-on-mount";
-import { sessionPath } from "@/lib/navigation";
+import { approvePath, sessionPath } from "@/lib/navigation";
 import { approvalRefusalWords } from "@/lib/screens/activity/approval-refusal";
 import { AnswerDone } from "./answer-done";
+import { ApproveMain } from "./approve-main";
 import { ApproveSkeleton } from "./approve-skeleton";
 import {
   ANSWERED_LINE,
   NO_LONGER_WAITING,
   PAGE_TITLE,
-  REQUEST_WAITING,
+  requestPosition,
   type Answer,
 } from "./approve-words";
 import { CheckFailed } from "./check-failed";
 import { NothingWaiting } from "./nothing-waiting";
 import { RequestCard } from "./request-card";
+import { RequestGone } from "./request-gone";
 
 export interface SessionRequestsProps {
   /** The organization, vault and session, as the API answered them. */
   target: ApproveLinkTarget;
   session: Pick<ApproveSession, "name" | "kind" | "vault" | "startedBy">;
+  /** The request to show first (`?request=`), while it waits. Null: the
+   *  oldest. */
+  firstId: string | null;
 }
 
 /** The request on the card, and what of it says how an answer ends:
@@ -96,7 +101,8 @@ const leftWithCommand = (
 const NONE_ANSWERED: ReadonlyMap<string, number> = new Map();
 
 /**
- * What waits for one live session, one request at a time, oldest first.
+ * What waits for one live session, one request at a time: the one the
+ * address names, then oldest first. The heading says which of them this is.
  * After an answer the next request shows at once, under a line that says
  * what just happened. After the last one the page says it is done, and
  * keeps looking: a new request brings the card back. A request that leaves
@@ -108,7 +114,11 @@ const NONE_ANSWERED: ReadonlyMap<string, number> = new Map();
  * does not cover (a change, when the answered request only reads) stays
  * on the page.
  */
-export const SessionRequests = ({ target, session }: SessionRequestsProps) => {
+export const SessionRequests = ({
+  target,
+  session,
+  firstId,
+}: SessionRequestsProps) => {
   // Answered here: kept off the card even if a read that was already on
   // its way still lists it, and while it is being sent.
   const [answered, setAnswered] = useState(NONE_ANSWERED);
@@ -116,6 +126,8 @@ export const SessionRequests = ({ target, session }: SessionRequestsProps) => {
   const [last, setLast] = useState<Answer | "gone" | null>(null);
   /** The request on the card at the last draw. */
   const [shown, setShown] = useState<Shown | null>(null);
+  /** How many requests have left the card since the page last had none. */
+  const [passed, setPassed] = useState(0);
   /** The command approved by the last answer given here. Null: that
    *  answer was for one request. Kept only to tell which requests left
    *  with it. */
@@ -150,7 +162,12 @@ export const SessionRequests = ({ target, session }: SessionRequestsProps) => {
         row.sendFailure !== null)
     );
   });
-  const current = rows[0];
+  // Until the linked request has actually been shown, do not put another
+  // one under the person's finger. After it leaves, resume oldest first.
+  const openingLink = firstId !== null && shown === null && passed === 0;
+  const current =
+    rows.find((row) => row.id === firstId) ??
+    (openingLink ? undefined : rows[0]);
   const currentId = current?.id ?? null;
   const sentId = answer.variables?.approval.id ?? null;
 
@@ -162,12 +179,14 @@ export const SessionRequests = ({ target, session }: SessionRequestsProps) => {
       still.delete(currentId);
       return still;
     });
+    setPassed((count) => Math.max(0, count - 1));
     setLast(null);
   } else if (currentId !== (shown?.id ?? null)) {
     if (shown === null) {
       // A request arrived on a page that showed none: what happened to an
       // earlier one is no longer news.
       setLast(null);
+      setPassed(0);
     } else {
       // Ours: answered here, or its answer is on its way (the gateway can
       // let go of it before the answer's own reply lands).
@@ -176,7 +195,9 @@ export const SessionRequests = ({ target, session }: SessionRequestsProps) => {
         answered.has(shown.id) ||
         (sentId === shown.id && !answer.isError) ||
         leftWithCommand(shown, approvedCommand);
-      if (!ours && !rows.some((row) => row.id === shown.id)) setLast("gone");
+      const left = !rows.some((row) => row.id === shown.id);
+      if (!ours && left) setLast("gone");
+      if (left) setPassed((count) => count + 1);
     }
     setShown(current ? { id: current.id, ...cardOf(current) } : null);
   }
@@ -211,6 +232,22 @@ export const SessionRequests = ({ target, session }: SessionRequestsProps) => {
           {failed}
         </ConnectMain>
       );
+    if (openingLink) {
+      const next = rows[0];
+      return (
+        <ConnectMain>
+          {failed}
+          <RequestGone
+            sessionHref={sessionHref}
+            nextHref={
+              next
+                ? approvePath(target.vaultId, target.sessionId, next.id)
+                : null
+            }
+          />
+        </ConnectMain>
+      );
+    }
     return (
       <ConnectMain>
         {failed}
@@ -241,8 +278,10 @@ export const SessionRequests = ({ target, session }: SessionRequestsProps) => {
       : null;
 
   return (
-    <ConnectMain>
-      <PageTitle>{REQUEST_WAITING}</PageTitle>
+    <ApproveMain>
+      <PageTitle className="text-muted-foreground -mb-3 text-sm leading-5 font-normal tracking-normal">
+        {requestPosition(passed + 1, passed + rows.length)}
+      </PageTitle>
       {failed}
       {gone}
       {answeredAs !== null ? (
@@ -261,9 +300,9 @@ export const SessionRequests = ({ target, session }: SessionRequestsProps) => {
       ) : null}
       <RequestCard
         key={current.id}
+        orgId={target.orgId}
         approval={current}
         session={session}
-        moreAfter={rows.length - 1}
         busy={answer.isPending}
         sending={sending}
         refusal={refusal}
@@ -278,6 +317,6 @@ export const SessionRequests = ({ target, session }: SessionRequestsProps) => {
           })
         }
       />
-    </ConnectMain>
+    </ApproveMain>
   );
 };

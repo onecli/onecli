@@ -12,7 +12,7 @@ import {
   readPairedSource,
 } from "../../services/external-source-service";
 import type { VaultSourceView } from "../../services/external-source-service";
-import { sourceCapabilities } from "../../services/source-providers";
+import { canBrowse } from "../../services/source-providers";
 import {
   AUDIT_ACTIONS,
   AUDIT_RESOURCES,
@@ -69,7 +69,9 @@ export const sourceSchema = z
           description: "true: its entries can be listed level by level.",
         }),
         search: z.boolean().openapi({
-          description: "true: an item is found by a website.",
+          deprecated: true,
+          description:
+            "Deprecated, always false: every secret manager is browsed. ?search= on its entries narrows a level by name.",
         }),
       })
       .openapi({ description: "How a person finds an item in it." }),
@@ -94,7 +96,7 @@ const toWire = (row: VaultSourceView): z.infer<typeof sourceSchema> => ({
   provider: row.provider,
   name: row.name,
   status: row.status,
-  capabilities: sourceCapabilities(row.provider),
+  capabilities: { browse: canBrowse(row.provider), search: false },
   usedBy: row.usedBy,
   sessionsCanList: false,
   lastConnectedAt: row.lastConnectedAt?.toISOString() ?? null,
@@ -106,7 +108,7 @@ const sourceLiveSchema = z
     connected: z.boolean(),
     problem: z.enum(SOURCE_PROBLEMS).nullable().openapi({
       description:
-        "Why it does not work now. unavailable: the secret manager or the gateway cannot be reached. listener_offline: the paired listener is not running. rejected: the secret manager refused the stored connection. null: no problem.",
+        "Why it does not work now. unavailable: the secret manager or the gateway cannot be reached. rejected: the secret manager refused the stored connection, so connect it again. null: no problem.",
     }),
   })
   .openapi("SourceLive");
@@ -124,7 +126,7 @@ export const sourceEntrySchema = z
     name: z.string(),
     detail: z.string().nullable().openapi({
       description:
-        "More about it: an item's category, a field's type, or the username and site Bitwarden found.",
+        "More about it: an item's category or a field's type. null when there is nothing to add.",
     }),
     ref: z.string().nullable().openapi({
       description:
@@ -135,6 +137,15 @@ export const sourceEntrySchema = z
 
 const trimmed = (min: number, max: number) =>
   z.string().trim().min(min).max(max);
+
+/**
+ * A Bitwarden Secrets Manager access token:
+ * `0.<client id>.<client secret>:<seed>`. The shape only, so a pasted
+ * password or an API key is refused before it is sent anywhere. Whether
+ * Bitwarden accepts it is the gateway's to ask.
+ */
+const BITWARDEN_ACCESS_TOKEN =
+  /^0\.[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\.[A-Za-z0-9]{1,128}:[A-Za-z0-9+/]{22}(?:==)?$/;
 
 export const connectSourceBodySchema = z
   .discriminatedUnion("provider", [
@@ -149,13 +160,14 @@ export const connectSourceBodySchema = z
     z
       .object({
         provider: z.literal("bitwarden"),
-        pairingCode: z
+        accessToken: z
           .string()
           .trim()
-          .regex(/^[0-9a-fA-F]{64}_[0-9a-fA-F]{64}$/)
+          .max(512)
+          .regex(BITWARDEN_ACCESS_TOKEN)
           .openapi({
             description:
-              "The code `aac listen --psk` prints on the machine that runs the Bitwarden listener.",
+              "An access token of a Bitwarden Secrets Manager machine account. Never shown again.",
           }),
       })
       .strict(),
@@ -165,11 +177,10 @@ export const connectSourceBodySchema = z
 const entriesQuerySchema = pageQuerySchema.extend({
   parent: z.string().min(1).max(512).optional().openapi({
     description:
-      "The id of an entry from an earlier answer: list what is under it. Unset: the top. Browse providers only.",
+      "The id of an entry from an earlier answer: list what is under it. Unset: the top.",
   }),
   search: trimmed(1, 253).optional().openapi({
-    description:
-      "Browse providers: keep the names that contain it (any case). Search providers: required, the website to look for.",
+    description: "Keep the names that contain it (any case).",
   }),
 });
 
@@ -313,7 +324,7 @@ export const listSourceEntriesRoute = v2Route({
     404: errorJson("No such source in this organization, or no such parent."),
     409: errorJson("details[0].issue is not_connected."),
     422: errorJson(
-      "Not valid, or details[0].issue is not_supported: this secret manager cannot do that (search providers need search and take no parent).",
+      "Not valid, or details[0].issue is connection_rejected (the secret manager refused the stored connection, so connect it again) or not_supported (it cannot be browsed).",
     ),
     429: LIMITED,
     503: UNAVAILABLE,
@@ -349,7 +360,7 @@ export const checkSourceRoute = v2Route({
     404: errorJson("No such source in this organization."),
     409: errorJson("details[0].issue is not_connected."),
     422: errorJson(
-      "details[0].issue is not_found, not_header_safe (the value cannot go in a header) or invalid_ref.",
+      "details[0].issue is not_found, not_header_safe (the value cannot go in a header), invalid_ref or connection_rejected (the secret manager refused the stored connection, so connect it again).",
     ),
     429: LIMITED,
     503: UNAVAILABLE,
@@ -413,7 +424,7 @@ export const registerSourceRoutes = (app: OpenAPIHono<ApiEnv>) => {
     const { id } = c.req.valid("param");
     const body = c.req.valid("json");
     // Who may is settled first, so a refusal writes no row. Then the row
-    // (see `SOURCE_AUDIT`), the pairing, and the source read back.
+    // (see `SOURCE_AUDIT`), the connect, and the source read back.
     const plan = await planSourceConnect(auth, id, body.provider);
     await withAuditFirst(
       {
@@ -424,9 +435,9 @@ export const registerSourceRoutes = (app: OpenAPIHono<ApiEnv>) => {
         action: plan.replacing ? AUDIT_ACTIONS.UPDATE : AUDIT_ACTIONS.CREATE,
         resource: AUDIT_RESOURCES.SOURCE,
         source: AUDIT_SOURCE.API,
-        // Ids and the provider: never the token or the pairing code. A new
-        // source has no id until the gateway writes it: the vault and the
-        // provider name it, one per vault.
+        // Ids and the provider: never the token. A new source has no id
+        // until the gateway writes it: the vault and the provider name it,
+        // one per vault.
         metadata: {
           ...(plan.replacing ? { sourceId: plan.replacing } : {}),
           vaultId: id,

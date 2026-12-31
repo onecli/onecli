@@ -18,9 +18,11 @@
 //!    advisory lock, bounded so a stuck holder costs a waiter a fallback, not
 //!    a hang;
 //! 3. **re-read** the stored credentials. The caller's copy can be a cached
-//!    row up to a minute old, and if another instance (or a reconnect) has
-//!    moved the row on, there is nothing to spend. A row already flagged as
-//!    refused (`reauth_required_at`) is not sent to the provider again;
+//!    row up to a minute old, and if another instance has moved the row on,
+//!    there is nothing to spend. If a person reconnected it, the row may
+//!    hold another account, whose token is never given to a request decided
+//!    with the first one. A row already flagged as refused
+//!    (`reauth_required_at`) is not sent to the provider again;
 //! 4. otherwise exchange the stored refresh token and persist the result with
 //!    a compare-and-set against what was read, then commit (which releases
 //!    the lock). A provider that refuses the token itself (`invalid_grant`)
@@ -49,6 +51,9 @@ use crypto::owners;
 /// The pieces of an OAuth refresh the caller has already resolved.
 pub(crate) struct OAuthRefresh<'a> {
     pub connection_id: &'a str,
+    /// The sign-in the request was resolved with
+    /// ([`db::AppConnectionRow::account_version`]).
+    pub account_version: i32,
     pub provider: &'a str,
     pub workspace_id: &'a str,
     pub config: &'static apps::RefreshConfig,
@@ -75,8 +80,9 @@ pub(crate) enum RefreshOutcome {
     /// earlier attempt that flagged the row). Only the user reconnecting can
     /// fix it, so the request is answered with `service_needs_reconnect`.
     NeedsReconnect,
-    /// The refresh could not run or did not succeed. The caller keeps the
-    /// token it came in with, exactly as before serialization existed.
+    /// The refresh could not run or did not succeed, or a person reconnected
+    /// the connection since the caller read it. The caller keeps the token it
+    /// came in with, exactly as before serialization existed.
     Unavailable,
 }
 
@@ -166,6 +172,11 @@ pub(crate) async fn refresh_oauth_token(
             return RefreshOutcome::Unavailable;
         }
     };
+
+    if stored.account_version != refresh.account_version {
+        debug!(connection_id = %refresh.connection_id, "token refresh: reconnected since the request was resolved; using the token it came with");
+        return RefreshOutcome::Unavailable;
+    }
 
     let owner =
         owners::APP_CONNECTION_CREDENTIALS.owner(&stored.owner_org_id, refresh.connection_id);
@@ -429,6 +440,7 @@ mod tests {
                 &engine,
                 OAuthRefresh {
                     connection_id: "conn-held",
+                    account_version: 0,
                     provider: "gitlab",
                     workspace_id: "ws",
                     config: apps::refresh_config("gitlab").expect("gitlab refreshes"),

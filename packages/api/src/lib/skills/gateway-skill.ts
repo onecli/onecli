@@ -58,6 +58,11 @@ given, and you cannot add one yourself: whoever can manage your session
 can (the person or the agent that set you up here). \`onecli request <app>\`
 gives the one line to send your person for it.
 
+When your person means a different account of an app you have already (their
+personal Gmail next to their work one), run \`onecli request <app> --another\`.
+\`onecli request\` says which account is ready, and \`--another\` always gives
+the line to send for one more. Never build that link yourself.
+
 These errors, and others, carry a \`url\`: the page where your person
 fixes it. Give your person the link. Never open it yourself: onecli opens
 nothing, and neither do you. Show it as a bare URL on its own line (no
@@ -278,9 +283,10 @@ asks again. So does a call to another service.
 
 A read is a call that only reads: a GET or HEAD, or a request of git's
 clone or fetch. A GET that runs code or changes data is not a read: on AWS
-a GET that names an \`Action\` or goes to an API Gateway API
-(\`execute-api\`), on Salesforce \`executeAnonymous\` and Apex REST, on
-Vertex AI a GET with a custom method such as \`:restore\`. Such a GET is
+a GET that names an \`Action\`, goes to an API Gateway API
+(\`execute-api\`) or an S3 Object Lambda access point, or confirms an IoT
+destination, on Salesforce \`executeAnonymous\`, Apex tests and Apex REST,
+on Vertex AI a GET with a custom method such as \`:restore\`. Such a GET is
 told once like a change, and a command approved on a read does not cover
 it.
 
@@ -703,7 +709,9 @@ Slack's does, and Dropbox's with status 400.
   could serve this request: several accounts of one app, or several keys
   that set the same header or parameter on this host (those show
   \`provider: "custom"\` and their name as \`label\`). The request was not
-  sent. Pick the right one from the body's \`services\` (ask your person if the
+  sent. The message names up to five of them, each with its id: an app's
+  account by its address, or by the name a person gave it. Pick the right
+  one from the body's \`services\`, which has them all (ask your person if the
   choice is not obvious from the task) and re-send the identical request
   with the header \`x-onecli-service-id: <id>\`. Keep sending that header
   for later requests to the same API. The gateway strips it before
@@ -898,8 +906,9 @@ Slack's does, and Dropbox's with status 400.
   your own: the message says what to do, and with no message
   \`onecli status\` says which it is.
 - \`approval_no_longer_valid\` (403) means the call was approved, but while
-  it waited its service was taken out of your session, or the rules for it
-  changed, so nothing was sent. The approval (the error's
+  it waited its service was taken out of your session, a person reconnected
+  the service or replaced its key, or the rules for it changed, so nothing
+  was sent. The approval (the error's
   \`approval_id\`) is used up. Do not send it again on your own: run
   \`onecli check\` to see what the call would do now, and tell your person.
 - \`use_tls\` (407 or 401) means you sent your token over plain HTTP to a

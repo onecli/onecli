@@ -99,14 +99,15 @@ detect_bind_host() {
   echo ""
 }
 
+# Whether something listens on TCP port $1: yes when any tool here names a
+# listener. No one tool is enough. macOS has only lsof for this. On Linux,
+# lsof without root shows only your own processes, and BusyBox's lsof (Alpine)
+# ignores its options, lists every open file and exits 0. Stock Alpine has no
+# ss, but its netstat answers.
 port_in_use() {
-  if command -v lsof >/dev/null 2>&1; then
-    lsof -iTCP:"$1" -sTCP:LISTEN -P -n >/dev/null 2>&1
-  elif command -v ss >/dev/null 2>&1; then
-    ss -tlnp "sport = :$1" 2>/dev/null | grep -q LISTEN
-  else
-    false
-  fi
+  lsof -iTCP:"$1" -sTCP:LISTEN -P -n 2>/dev/null | grep -q '(LISTEN)' ||
+    ss -tln "sport = :$1" 2>/dev/null | grep -q '^LISTEN' ||
+    netstat -ltn 2>/dev/null | grep -q ":$1 .*LISTEN"
 }
 
 # End a file's last line, so the next append starts on a line of its own.
@@ -725,7 +726,7 @@ main() {
     echo "    docker compose -p $PROJECT_NAME -f $COMPOSE_FILE logs migrations" >&2
     echo "  Then the api itself:" >&2
     echo "    docker compose -p $PROJECT_NAME -f $COMPOSE_FILE logs api" >&2
-    echo "  Note: the stack needs Docker Compose >= 2.19." >&2
+    echo "  Note: the stack needs Docker Compose >= 2.24." >&2
     exit 1
   fi
 
@@ -796,6 +797,13 @@ if [ "$1" = "--print-resolved" ]; then
   echo "external=$RESOLVED_EXTERNAL"
   echo "api=$RESOLVED_API"
   echo "gateway=$RESOLVED_GATEWAY"
+  exit 0
+fi
+
+# Hidden verification hook: whether a port counts as taken, so tests can
+# assert it with stub tools on PATH.
+if [ "$1" = "--print-port-in-use" ]; then
+  if port_in_use "$2"; then echo yes; else echo no; fi
   exit 0
 fi
 

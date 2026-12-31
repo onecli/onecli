@@ -472,6 +472,29 @@ describe("with the standard boot wiring", () => {
     },
   );
 
+  it.each([
+    { path: "/v1/org/apps/keyapp/connect", legacy: false },
+    { path: "/v1/apps/keyapp/connect", legacy: true },
+  ])(
+    "keeps one more key beside the first at $path",
+    async ({ path, legacy }) => {
+      for (const another of [undefined, true]) {
+        const res = await app.request(path, {
+          method: "POST",
+          headers: {
+            ...orgKeyHeaders,
+            ...(legacy ? { "x-organization-id": "org-1" } : {}),
+          },
+          body: JSON.stringify({ fields: { apiKey: "sk-1" }, another }),
+        });
+        expect(res.status).toBe(200);
+      }
+      const [first, second] = store.connections.map(({ label }) => label);
+      expect(store.connections).toHaveLength(2);
+      expect(second).toBe(`${first} 2`);
+    },
+  );
+
   it("an org key held by a mere member dies at authentication", async () => {
     // The org-key admin re-check refuses the key itself (a demoted holder's
     // key stops working): the request never reaches the role gate or the

@@ -27,11 +27,13 @@ export const CIPHERTEXT_COLUMNS = {
 export type CiphertextColumn = keyof typeof CIPHERTEXT_COLUMNS;
 
 /**
- * The two sealed fields inside `external_sources.connection_data` (JSON).
+ * The sealed fields inside `external_sources.connection_data` (JSON).
  * Only the gateway seals and opens them. The names are a twin of the Rust
- * constants `EXTERNAL_SOURCE_ONEPASSWORD_TOKEN` and
- * `EXTERNAL_SOURCE_BITWARDEN_PAIRING`, FROZEN like the names above, and
- * `ciphertext-owners.test.ts` reads the Rust file to prove they match.
+ * constants `EXTERNAL_SOURCE_ONEPASSWORD_TOKEN`,
+ * `EXTERNAL_SOURCE_BITWARDEN_PAIRING` and `EXTERNAL_SOURCE_BITWARDEN_TOKEN`,
+ * FROZEN like the names above, and `ciphertext-owners.test.ts` reads the
+ * Rust file to prove they match. Nothing writes `bitwardenPairing` any more
+ * (the Agent Access pairing). It stays for the rows that still hold one.
  * `table` is that frozen name, not the live table: the table was called
  * `vault_connections` when these fields were first sealed.
  */
@@ -43,6 +45,10 @@ export const EXTERNAL_SOURCE_CELLS = {
   bitwardenPairing: {
     table: "vault_connections",
     column: "connectionData.encrypted",
+  },
+  bitwardenToken: {
+    table: "vault_connections",
+    column: "connectionData.encrypted_access_token",
   },
 } as const;
 

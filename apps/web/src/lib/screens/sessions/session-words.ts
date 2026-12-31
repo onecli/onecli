@@ -3,6 +3,7 @@ import {
   type AgentSessionStartedBy,
   type AgentSessionSummary,
   type SessionListState,
+  type SessionStarter,
 } from "@/lib/api/v2-agent-sessions";
 import { dateLabel } from "@/lib/screens/dates";
 import { providerLabel } from "./sandboxes";
@@ -139,7 +140,7 @@ export const starterLabel = ({
   identity,
   person,
   mcpApp,
-}: AgentSessionStartedBy): string => {
+}: SessionStarter): string => {
   if (!identity) {
     const who = person ?? "A removed account";
     return mcpApp ? `${who} from ${mcpApp.name}` : who;
@@ -149,19 +150,32 @@ export const starterLabel = ({
   return `${identity.name}${whose}${identity.deleted ? ", deleted" : ""}`;
 };
 
+/** "Says it is": a session's name is the agent's own word, and a page that
+ *  asks a person for it says so before the name. */
+export const SAYS_IT_IS = "Says it is";
+
+/**
+ * "Started by Ada Example": who started the session, as the dashboard
+ * names them (`starterLabel`). The session's name is the agent's own
+ * word. This is the server's: the one line of a page that says whose
+ * agent asks.
+ */
+export const startedByWords = (startedBy: AgentSessionStartedBy): string =>
+  `Started by ${
+    startedBy.identity || startedBy.person
+      ? starterLabel(startedBy)
+      : "a removed account"
+  }`;
+
 /**
  * The machine whose page the starter's name opens: a vault's machine that
  * is still there. A device has no page of its own, and a deleted machine
  * has none any more.
  */
-export const starterMachineId = (
-  startedBy: AgentSessionStartedBy,
-): string | null => {
-  const { identity } = startedBy;
-  return identity && identity.kind === "machine" && !identity.deleted
-    ? identity.id
-    : null;
-};
+export const starterMachineId = ({
+  identity,
+}: SessionStarter): string | null =>
+  identity?.kind === "machine" && !identity.deleted ? identity.id : null;
 
 /** An ISO time as a day ("3 Nov 2026"), or "" for one that cannot be read. */
 export const dayOf = (iso: string): string => dateLabel(iso);
