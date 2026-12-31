@@ -547,4 +547,85 @@ Content-Type: text/plain\r\n\r\nreply body";
             "List drafts"
         );
     }
+
+    const DRAFT: &str = "To: lea@example.com\r\nSubject: Budget\r\n\r\nPlease review";
+
+    #[test]
+    fn draft_send_only_shows_a_matching_draft() {
+        let path = "/gmail/v1/users/me/drafts/send?prettyPrint=false";
+        let body = br#"{"id":"r-42"}"#;
+        let mut s = summarize("POST", path, Some(body));
+        assert_eq!(detail(&s, "Draft"), Some("r-42"));
+        assert_eq!(
+            s.change_hint().map(|h| h.read_path.as_str()),
+            Some("/gmail/v1/users/me/drafts/r-42?format=raw")
+        );
+        let answer = |id: &str| {
+            let raw = base64::engine::general_purpose::URL_SAFE.encode(DRAFT);
+            format!(r#"{{"id":"{id}","message":{{"threadId":"t1","raw":"{raw}"}}}}"#)
+        };
+        for invalid in [
+            answer("r-43"),
+            r#"{"id":"r-42","message":{"raw":"!"}}"#.into(),
+        ] {
+            let mut other = s.clone();
+            other.apply_current(body, invalid.as_bytes());
+            assert_eq!(other.details, s.details);
+            assert_eq!(other.kind, None);
+        }
+        s.apply_current(body, answer("r-42").as_bytes());
+        assert_eq!(s.kind, Some(SummaryKind::Email));
+        assert_eq!(detail(&s, "Body"), Some("Please review"));
+        assert_eq!(detail(&s, "Thread"), None);
+    }
+
+    #[test]
+    fn draft_send_skips_lookups_for_ambiguous_requests() {
+        let send = "/gmail/v1/users/me/drafts/send";
+        for (path, body) in [
+            (send, r#"{"id":"r-42","id":"r-43"}"#),
+            (send, r#"["r-42",null]"#),
+            (send, r#"{"id":"r-42","message":null}"#),
+            (send, r#"{"id":"r-42","message":{"threadId":"t1"}}"#),
+            (send, r#"{"id":"r-42""#),
+            (send, r#"{"id":"../r-42"}"#),
+            (send, r#"{"id":""}"#),
+            ("/gmail/v1/users/a/b/drafts/send", r#"{"id":"r-42"}"#),
+            ("/gmail/v1/users/%2e%2e/drafts/send", r#"{"id":"r-42"}"#),
+            ("/upload/gmail/v1/users/me/drafts/send", r#"{"id":"r-42"}"#),
+        ] {
+            let s = summarize("POST", path, Some(body.as_bytes()));
+            assert!(s.change_hint().is_none(), "{path} {body}");
+        }
+    }
+
+    #[test]
+    fn draft_send_skips_a_lookup_when_the_body_might_be_truncated() {
+        let mut peek = br#"{"id":"r-42"}"#.to_vec();
+        peek.resize(super::super::BODY_PEEK, b' ');
+        let s = summarize("POST", "/gmail/v1/users/me/drafts/send", Some(&peek));
+        assert!(s.change_hint().is_none());
+    }
+
+    #[test]
+    fn draft_send_previews_the_replacement_without_reading_the_old_draft() {
+        let raw = b64url(DRAFT.as_bytes());
+        let path = "/gmail/v1/users/me/drafts/send";
+        let body = format!(r#"{{"id":"r-42","message":{{"raw":"{raw}"}}}}"#);
+        let s = summarize("POST", path, Some(body.as_bytes()));
+        assert!(s.change_hint().is_none());
+        assert_eq!(detail(&s, "To"), Some("lea@example.com"));
+        assert_eq!(detail(&s, "Body"), Some("Please review"));
+
+        let misplaced = format!(r#"{{"id":"r-42","raw":"{raw}"}}"#);
+        let s = summarize("POST", path, Some(misplaced.as_bytes()));
+        assert!(s.change_hint().is_none());
+        assert_eq!(detail(&s, "To"), None);
+
+        let unreadable = br#"{"id":"r-42","message":{"raw":"!"}}"#;
+        let s = summarize("POST", path, Some(unreadable));
+        assert!(s.change_hint().is_none());
+        assert_eq!(s.action, "Send updated draft");
+        assert_eq!(detail(&s, "Note"), Some("email contents not in preview"));
+    }
 }

@@ -1450,6 +1450,45 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn gmail_draft_send_previews_only_a_draft_the_agent_can_read() {
+        use base64::Engine;
+
+        let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode("To: lea@example.com\r\nSubject: Budget\r\n\r\nPlease review");
+        let up = serve(Duration::ZERO, move |_| {
+            (
+                "200 OK",
+                format!(r#"{{"id":"r-42","message":{{"raw":"{raw}"}}}}"#),
+            )
+        })
+        .await;
+        let fx = Fixture::new();
+        let path = "/gmail/v1/users/me/drafts/send?prettyPrint=false";
+        let body = br#"{"id":"r-42"}"#;
+        let card = || {
+            summary::summarize_request("gmail", "POST", path, Some("application/json"), Some(body))
+        };
+        let mut ctx = EnrichContext {
+            host: "gmail.googleapis.com",
+            path,
+            body: Some(body),
+            ..fx.ctx("https", Some("conn1"), DENY)
+        };
+        let mut denied = card();
+        resolve_current(&mut denied, &ctx, &up.origin).await;
+        assert_eq!(up.hits.load(Ordering::SeqCst), 0);
+        assert_eq!(denied.details, card().details);
+
+        ctx.may_get = &|p| p == "/gmail/v1/users/me/drafts/r-42?format=raw";
+        let mut allowed = card();
+        resolve_current(&mut allowed, &ctx, &up.origin).await;
+        assert_eq!(up.hits.load(Ordering::SeqCst), 1);
+        assert_eq!(row(&allowed, "To").value, "lea@example.com");
+        assert_eq!(row(&allowed, "Subject").value, "Budget");
+        assert_eq!(row(&allowed, "Body").value, "Please review");
+    }
+
     // ── Before → after ──────────────────────────────────────────────────
 
     const DEAL: &str = "/crm/v3/objects/deals/123456";
