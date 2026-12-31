@@ -1,3 +1,4 @@
+import { settledPath } from "../../lib/path-match";
 import type { OldCondition } from "../policy-translation/types";
 import type {
   NewIdentity,
@@ -9,7 +10,7 @@ import type { SecretHostSet } from "./secret-hosts";
 
 // Row → evaluator-rule mapper for the reflections. Mirrors
 // the gateway's row decode: identities decode all three
-// kinds (the verify path is agent-only by design and stays untouched), `secret`
+// kinds, `secret`
 // targets resolve to their gated host patterns via the fenced `SecretHostSet`,
 // and `connection` targets resolve to their connection's provider via the
 // fenced provider map (→ an app target carrying the target's own tools — empty
@@ -48,10 +49,10 @@ const decodeIdentities = (row: SimRuleRow): NewIdentity[] =>
     if (i.userId != null) return { type: "user", id: i.userId };
     if (i.groupId != null) return { type: "group", id: i.groupId };
     if (i.profileId != null) return { type: "profile", id: i.profileId };
-    // A row naming one agent, or one with no principal (impossible per the
-    // DB `one_principal` CHECK): mirror the gateway's
+    // A row with no principal (impossible per the DB `one_principal`
+    // CHECK): mirror the gateway's
     // `Identity::Unresolved`. Keep a NEVER-matching entry so the row narrows
-    // the rule; dropping it would flip `identities: []` = "any agent".
+    // the rule; dropping it would flip `identities: []` = "every session".
     return { type: "unresolved" };
   });
 
@@ -128,7 +129,8 @@ const decodeTarget = (
       return {
         kind: "network",
         hostPattern: target.hostPattern ?? "",
-        pathPattern: target.pathPattern,
+        pathPattern:
+          target.pathPattern === null ? null : settledPath(target.pathPattern),
         method: target.method,
       };
     default:
@@ -180,7 +182,6 @@ export const toSimRule = (
       row.source === "blocklist" ||
       row.source === "default" ||
       row.source === "equipment" ||
-      row.source === "grant" ||
       row.source === "permission"
         ? row.source
         : "custom",

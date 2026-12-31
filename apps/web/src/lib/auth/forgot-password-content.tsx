@@ -83,7 +83,7 @@ export const ForgotPasswordContent = () => {
           loading={submitting}
           disabled={!email.trim() || submitting}
         >
-          {submitting ? "Sending..." : "Send reset link"}
+          {submitting ? "Sending…" : "Send reset link"}
         </Button>
       </form>
 

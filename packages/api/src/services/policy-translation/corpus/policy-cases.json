@@ -28,7 +28,6 @@
       "host": "api.example.com",
       "path": "/admin",
       "method": "GET",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": false,
       "isLlmHost": false
@@ -66,7 +65,6 @@
       "host": "api.example.com",
       "path": "/public",
       "method": "GET",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": false,
       "isLlmHost": false
@@ -97,7 +95,6 @@
       "host": "api.example.com",
       "path": "/anything",
       "method": "POST",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false
@@ -129,7 +126,6 @@
       "host": "api.example.com",
       "path": "/anything",
       "method": "POST",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": false,
       "isLlmHost": false
@@ -160,7 +156,6 @@
       "host": "api.anthropic.com",
       "path": "/v1/messages",
       "method": "POST",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": true
@@ -198,7 +193,6 @@
       "host": "api.example.com",
       "path": "/send",
       "method": "POST",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": false,
       "isLlmHost": false
@@ -237,7 +231,6 @@
       "host": "api.example.com",
       "path": "/api/v1/send",
       "method": "GET",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": false,
       "isLlmHost": false
@@ -298,7 +291,6 @@
       "host": "api.example.com",
       "path": "/danger",
       "method": "POST",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": false,
       "isLlmHost": false
@@ -336,7 +328,64 @@
       "host": "github.com",
       "path": "/owner/repo.git/info/refs?service=git-receive-pack",
       "method": "GET",
-      "agentId": "agent-1",
+      "profileId": "profile-1",
+      "hasInjections": false,
+      "isLlmHost": false
+    },
+    "expected": {
+      "action": "block"
+    }
+  },
+  {
+    "name": "a git discovery naming both services matches the push block before the clone allow",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 0,
+        "isDefault": false,
+        "source": "custom",
+        "name": "block push",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "network",
+            "hostPattern": "github.com",
+            "pathPattern": "/*/*/git-receive-pack",
+            "method": "POST"
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 1,
+        "isDefault": false,
+        "source": "custom",
+        "name": "allow clone",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "network",
+            "hostPattern": "github.com",
+            "pathPattern": "/*/*/git-upload-pack",
+            "method": "POST"
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "github.com",
+      "path": "/owner/repo.git/info/refs?service=git-upload-pack&service=git-receive-pack",
+      "method": "GET",
       "profileId": "profile-1",
       "hasInjections": false,
       "isLlmHost": false
@@ -395,7 +444,6 @@
       "host": "api.example.com",
       "path": "/admin",
       "method": "GET",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": false,
       "isLlmHost": false
@@ -454,7 +502,6 @@
       "host": "api.example.com",
       "path": "/x",
       "method": "GET",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": false,
       "isLlmHost": false
@@ -518,7 +565,6 @@
       "host": "api.example.com",
       "path": "/send",
       "method": "POST",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": false,
       "isLlmHost": false
@@ -582,7 +628,6 @@
       "host": "api.example.com",
       "path": "/send",
       "method": "POST",
-      "agentId": "agent-2",
       "profileId": "profile-2",
       "hasInjections": false,
       "isLlmHost": false
@@ -620,7 +665,6 @@
       "host": "evil.com",
       "path": "/anything/here",
       "method": "GET",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": false,
       "isLlmHost": false
@@ -665,7 +709,6 @@
       "path": "/graphql",
       "method": "POST",
       "body": "mutation { delete(id: 1) }",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": false,
       "isLlmHost": false
@@ -710,7 +753,6 @@
       "path": "/graphql",
       "method": "POST",
       "body": "query { list }",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": false,
       "isLlmHost": false
@@ -790,7 +832,6 @@
       "host": "gmail.googleapis.com",
       "path": "/gmail/v1/users/me/messages/send",
       "method": "POST",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": false,
       "isLlmHost": false
@@ -902,7 +943,6 @@
       "host": "gmail.googleapis.com",
       "path": "/gmail/v1/users/me/messages/send",
       "method": "POST",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": false,
       "isLlmHost": false
@@ -954,7 +994,6 @@
       "host": "api.example.com",
       "path": "/x",
       "method": "GET",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false
@@ -1007,7 +1046,6 @@
       "host": "api.example.com",
       "path": "/x",
       "method": "GET",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": false,
       "isLlmHost": false
@@ -1059,7 +1097,6 @@
       "host": "api.example.com",
       "path": "/x",
       "method": "GET",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": true
@@ -1111,7 +1148,6 @@
       "host": "api.example.com",
       "path": "/x",
       "method": "GET",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false
@@ -1164,7 +1200,6 @@
       "host": "api.example.com",
       "path": "/x",
       "method": "GET",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false
@@ -1223,7 +1258,6 @@
       "host": "api.example.com",
       "path": "/x",
       "method": "GET",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": false,
       "isLlmHost": false
@@ -1284,7 +1318,6 @@
       "host": "api.example.com",
       "path": "/x",
       "method": "GET",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": false,
       "isLlmHost": false
@@ -1349,7 +1382,6 @@
       "host": "api.example.com",
       "path": "/x",
       "method": "GET",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": false,
       "isLlmHost": false
@@ -1406,7 +1438,6 @@
       "host": "gmail.googleapis.com",
       "path": "/gmail/v1/users/me/messages",
       "method": "GET",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false,
@@ -1464,7 +1495,6 @@
       "host": "gmail.googleapis.com",
       "path": "/gmail/v1/users/me/messages",
       "method": "GET",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false,
@@ -1523,7 +1553,6 @@
       "host": "gmail.googleapis.com",
       "path": "/gmail/v1/users/me/messages",
       "method": "GET",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false
@@ -1581,7 +1610,6 @@
       "host": "gmail.googleapis.com",
       "path": "/gmail/v1/users/me/drafts",
       "method": "POST",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false,
@@ -1639,7 +1667,6 @@
       "host": "gmail.googleapis.com",
       "path": "/gmail/v1/users/me/messages",
       "method": "GET",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false,
@@ -1698,7 +1725,6 @@
       "host": "api.github.com",
       "path": "/user",
       "method": "GET",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false,
@@ -1792,7 +1818,6 @@
       "host": "gmail.googleapis.com",
       "path": "/gmail/v1/users/me/messages",
       "method": "GET",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false,
@@ -1874,7 +1899,6 @@
       "path": "/graphql",
       "method": "POST",
       "body": "{\"query\": \"query { repository(owner: \\\"o\\\", name: \\\"r\\\") { pullRequests(first: 5) { nodes { title } } } }\"}",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false
@@ -1955,7 +1979,6 @@
       "path": "/graphql",
       "method": "POST",
       "body": "{\"query\": \"mutation { createPullRequest(input: {baseRefName: \\\"main\\\"}) { pullRequest { number } } }\"}",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false
@@ -2036,7 +2059,6 @@
       "path": "/graphql",
       "method": "POST",
       "body": "{\"query\": \"query Q { viewer { login } } mutation M { createPullRequest(input: {}) { clientMutationId } }\"}",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false
@@ -2116,7 +2138,6 @@
       "host": "api.github.com",
       "path": "/graphql",
       "method": "POST",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false
@@ -2196,7 +2217,6 @@
       "host": "github.com",
       "path": "/owner/repo.git/info/refs?service=git-upload-pack",
       "method": "GET",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false
@@ -2276,7 +2296,6 @@
       "host": "github.com",
       "path": "/owner/repo.git/info/refs?service=git-receive-pack",
       "method": "GET",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false
@@ -2357,7 +2376,6 @@
       "path": "/graphql?query=mutation%7BcreatePullRequest%7D",
       "method": "POST",
       "body": "{\"query\": \"query { viewer { login } }\"}",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false
@@ -2465,7 +2483,6 @@
       "path": "/graphql",
       "method": "POST",
       "body": "{\"query\": \"mutation { createPullRequest(input: {}) { clientMutationId } }\"}",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false,
@@ -2574,7 +2591,6 @@
       "path": "/graphql",
       "method": "POST",
       "body": "{\"query\": \"query { viewer { login } }\"}",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false,
@@ -2697,7 +2713,6 @@
       "host": "api.github.com",
       "path": "/installation/repositories",
       "method": "GET",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false,
@@ -2820,7 +2835,6 @@
       "host": "api.github.com",
       "path": "/installation/repositories",
       "method": "head",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false,
@@ -2943,7 +2957,6 @@
       "host": "api.github.com",
       "path": "/repos/o/r/labels",
       "method": "POST",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false,
@@ -3067,7 +3080,6 @@
       "host": "api.github.com",
       "path": "/search/code",
       "method": "GET",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false,
@@ -3164,7 +3176,6 @@
       "host": "api.github.com",
       "path": "/installation/repositories",
       "method": "GET",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false,
@@ -3261,7 +3272,6 @@
       "host": "api.github.com",
       "path": "/repos/o/r/labels/x",
       "method": "DELETE",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false,
@@ -3307,7 +3317,6 @@
       "host": "api.github.com",
       "path": "/repos/o/r/issues",
       "method": "POST",
-      "agentId": "agent-1",
       "profileId": "profile-1",
       "hasInjections": true,
       "isLlmHost": false,
@@ -3351,7 +3360,6 @@
       "host": "api.example.com",
       "path": "/x",
       "method": "GET",
-      "agentId": "agent-1",
       "hasInjections": false,
       "isLlmHost": false,
       "profileId": "profile-1"
@@ -3394,7 +3402,6 @@
       "host": "api.example.com",
       "path": "/x",
       "method": "GET",
-      "agentId": "agent-1",
       "hasInjections": false,
       "isLlmHost": false,
       "profileId": "profile-2"
@@ -3461,7 +3468,6 @@
       "host": "httpbin.org",
       "path": "/get",
       "method": "GET",
-      "agentId": "agent-1",
       "hasInjections": true,
       "isLlmHost": false,
       "profileId": "profile-1",
@@ -3530,7 +3536,6 @@
       "host": "httpbin.org",
       "path": "/get",
       "method": "GET",
-      "agentId": "agent-1",
       "hasInjections": true,
       "isLlmHost": false,
       "profileId": "profile-1",
@@ -3598,7 +3603,6 @@
       "host": "httpbin.org",
       "path": "/get",
       "method": "GET",
-      "agentId": "agent-1",
       "hasInjections": true,
       "isLlmHost": false,
       "profileId": "profile-1",
@@ -3667,7 +3671,6 @@
       "host": "api.attio.com",
       "path": "/v2/objects/people/records/r1",
       "method": "GET",
-      "agentId": "agent-1",
       "hasInjections": true,
       "isLlmHost": false,
       "profileId": "profile-1",
@@ -3737,7 +3740,6 @@
       "host": "httpbin.org",
       "path": "/get",
       "method": "GET",
-      "agentId": "agent-1",
       "hasInjections": true,
       "isLlmHost": false,
       "profileId": "profile-1",
@@ -3806,7 +3808,6 @@
       "host": "httpbin.org",
       "path": "/get",
       "method": "GET",
-      "agentId": "agent-1",
       "hasInjections": true,
       "isLlmHost": false,
       "profileId": "profile-1",
@@ -3874,7 +3875,6 @@
       "host": "httpbin.org",
       "path": "/get",
       "method": "GET",
-      "agentId": "agent-1",
       "hasInjections": true,
       "isLlmHost": false,
       "profileId": "profile-1",
@@ -3943,7 +3943,6 @@
       "host": "api.attio.com",
       "path": "/v2/objects/people/records/r1",
       "method": "GET",
-      "agentId": "agent-1",
       "hasInjections": true,
       "isLlmHost": false,
       "profileId": "profile-1",
@@ -4015,7 +4014,6 @@
       "host": "api.attio.com",
       "path": "/v2/objects/people/records/r1",
       "method": "GET",
-      "agentId": "agent-1",
       "hasInjections": true,
       "isLlmHost": false,
       "profileId": "profile-1",
@@ -4086,7 +4084,6 @@
       "host": "api.attio.com",
       "path": "/v2/objects/people/records/r1",
       "method": "GET",
-      "agentId": "agent-1",
       "hasInjections": true,
       "isLlmHost": false,
       "profileId": "profile-1",
@@ -4157,7 +4154,6 @@
       "host": "httpbin.org",
       "path": "/get",
       "method": "GET",
-      "agentId": "agent-1",
       "hasInjections": true,
       "isLlmHost": false,
       "profileId": "profile-1",
@@ -4227,7 +4223,6 @@
       "host": "httpbin.org",
       "path": "/get",
       "method": "GET",
-      "agentId": "agent-1",
       "hasInjections": true,
       "isLlmHost": false,
       "profileId": "profile-1",
@@ -4297,7 +4292,6 @@
       "host": "httpbin.org",
       "path": "/get",
       "method": "GET",
-      "agentId": "agent-1",
       "hasInjections": true,
       "isLlmHost": false,
       "profileId": "profile-1",
@@ -4354,7 +4348,6 @@
       "host": "httpbin.org",
       "path": "/get",
       "method": "GET",
-      "agentId": "agent-1",
       "hasInjections": true,
       "isLlmHost": false,
       "profileId": "profile-1",
@@ -4412,7 +4405,6 @@
       "host": "httpbin.org",
       "path": "/get",
       "method": "GET",
-      "agentId": "agent-1",
       "hasInjections": true,
       "isLlmHost": false,
       "profileId": "profile-1",
@@ -4480,7 +4472,6 @@
       "host": "httpbin.org",
       "path": "/get",
       "method": "GET",
-      "agentId": "agent-1",
       "hasInjections": false,
       "isLlmHost": false,
       "profileId": "profile-1",
@@ -4488,6 +4479,3631 @@
     },
     "expected": {
       "action": "allow"
+    }
+  },
+  {
+    "name": "lfs discrimination: a download batch rides the clone allow",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 0,
+        "isDefault": false,
+        "source": "grant",
+        "name": "github: clone allowed",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "app",
+            "provider": "github",
+            "tools": ["git_clone"],
+            "connectionScope": null
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 1,
+        "isDefault": false,
+        "source": "grant",
+        "name": "github: push asks",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "app",
+            "provider": "github",
+            "tools": ["git_push"],
+            "connectionScope": null
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 2,
+        "isDefault": false,
+        "source": "grant",
+        "name": "github: everything else",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "app",
+            "provider": "github",
+            "tools": [],
+            "connectionScope": null
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "github.com",
+      "path": "/acme/web.git/info/lfs/objects/batch",
+      "method": "POST",
+      "profileId": "profile-1",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "body": "{\"operation\":\"download\",\"transfers\":[\"basic\"],\"objects\":[{\"oid\":\"a1\",\"size\":12}]}"
+    },
+    "expected": {
+      "action": "allow"
+    }
+  },
+  {
+    "name": "lfs discrimination: an upload batch asks as a push",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 0,
+        "isDefault": false,
+        "source": "grant",
+        "name": "github: clone allowed",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "app",
+            "provider": "github",
+            "tools": ["git_clone"],
+            "connectionScope": null
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 1,
+        "isDefault": false,
+        "source": "grant",
+        "name": "github: push asks",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "app",
+            "provider": "github",
+            "tools": ["git_push"],
+            "connectionScope": null
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 2,
+        "isDefault": false,
+        "source": "grant",
+        "name": "github: everything else",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "app",
+            "provider": "github",
+            "tools": [],
+            "connectionScope": null
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "github.com",
+      "path": "/acme/web.git/info/lfs/objects/batch",
+      "method": "POST",
+      "profileId": "profile-1",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "body": "{\"operation\":\"upload\",\"objects\":[{\"oid\":\"a1\",\"size\":12}]}"
+    },
+    "expected": {
+      "action": "allow",
+      "requireApproval": true
+    }
+  },
+  {
+    "name": "lfs discrimination: an upload to a repository whose path holds /info/lfs/ asks as a push",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 0,
+        "isDefault": false,
+        "source": "grant",
+        "name": "github: clone allowed",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "app",
+            "provider": "github",
+            "tools": ["git_clone"],
+            "connectionScope": null
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 1,
+        "isDefault": false,
+        "source": "grant",
+        "name": "github: push asks",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "app",
+            "provider": "github",
+            "tools": ["git_push"],
+            "connectionScope": null
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 2,
+        "isDefault": false,
+        "source": "grant",
+        "name": "github: everything else",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "app",
+            "provider": "github",
+            "tools": [],
+            "connectionScope": null
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "github.com",
+      "path": "/info/lfs/info/lfs/objects/batch",
+      "method": "POST",
+      "profileId": "profile-1",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "body": "{\"operation\":\"upload\",\"objects\":[{\"oid\":\"a1\",\"size\":12}]}"
+    },
+    "expected": {
+      "action": "allow",
+      "requireApproval": true
+    }
+  },
+  {
+    "name": "lfs discrimination: a duplicate operation key fails closed to upload",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 0,
+        "isDefault": false,
+        "source": "grant",
+        "name": "github: clone allowed",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "app",
+            "provider": "github",
+            "tools": ["git_clone"],
+            "connectionScope": null
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 1,
+        "isDefault": false,
+        "source": "grant",
+        "name": "github: push asks",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "app",
+            "provider": "github",
+            "tools": ["git_push"],
+            "connectionScope": null
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 2,
+        "isDefault": false,
+        "source": "grant",
+        "name": "github: everything else",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "app",
+            "provider": "github",
+            "tools": [],
+            "connectionScope": null
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "github.com",
+      "path": "/acme/web.git/info/lfs/objects/batch",
+      "method": "POST",
+      "profileId": "profile-1",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "body": "{\"operation\":\"download\",\"operation\":\"upload\"}"
+    },
+    "expected": {
+      "action": "allow",
+      "requireApproval": true
+    }
+  },
+  {
+    "name": "lfs discrimination: a missing body fails closed to upload",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 0,
+        "isDefault": false,
+        "source": "grant",
+        "name": "github: clone allowed",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "app",
+            "provider": "github",
+            "tools": ["git_clone"],
+            "connectionScope": null
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 1,
+        "isDefault": false,
+        "source": "grant",
+        "name": "github: push asks",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "app",
+            "provider": "github",
+            "tools": ["git_push"],
+            "connectionScope": null
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 2,
+        "isDefault": false,
+        "source": "grant",
+        "name": "github: everything else",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "app",
+            "provider": "github",
+            "tools": [],
+            "connectionScope": null
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "github.com",
+      "path": "/acme/web.git/info/lfs/objects/batch",
+      "method": "POST",
+      "profileId": "profile-1",
+      "hasInjections": true,
+      "isLlmHost": false
+    },
+    "expected": {
+      "action": "allow",
+      "requireApproval": true
+    }
+  },
+  {
+    "name": "lfs discrimination: a query string fails closed to upload",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 0,
+        "isDefault": false,
+        "source": "grant",
+        "name": "github: clone allowed",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "app",
+            "provider": "github",
+            "tools": ["git_clone"],
+            "connectionScope": null
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 1,
+        "isDefault": false,
+        "source": "grant",
+        "name": "github: push asks",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "app",
+            "provider": "github",
+            "tools": ["git_push"],
+            "connectionScope": null
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 2,
+        "isDefault": false,
+        "source": "grant",
+        "name": "github: everything else",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "app",
+            "provider": "github",
+            "tools": [],
+            "connectionScope": null
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "github.com",
+      "path": "/acme/web.git/info/lfs/objects/batch?operation=download",
+      "method": "POST",
+      "profileId": "profile-1",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "body": "{\"operation\":\"download\"}"
+    },
+    "expected": {
+      "action": "allow",
+      "requireApproval": true
+    }
+  },
+  {
+    "name": "lfs discrimination: a lock asks as a push",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 0,
+        "isDefault": false,
+        "source": "grant",
+        "name": "github: clone allowed",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "app",
+            "provider": "github",
+            "tools": ["git_clone"],
+            "connectionScope": null
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 1,
+        "isDefault": false,
+        "source": "grant",
+        "name": "github: push asks",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "app",
+            "provider": "github",
+            "tools": ["git_push"],
+            "connectionScope": null
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 2,
+        "isDefault": false,
+        "source": "grant",
+        "name": "github: everything else",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "app",
+            "provider": "github",
+            "tools": [],
+            "connectionScope": null
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "github.com",
+      "path": "/acme/web.git/info/lfs/locks",
+      "method": "POST",
+      "profileId": "profile-1",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "body": "{\"path\":\"big.bin\"}"
+    },
+    "expected": {
+      "action": "allow",
+      "requireApproval": true
+    }
+  },
+  {
+    "name": "lfs discrimination: a lock check rides the clone allow",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 0,
+        "isDefault": false,
+        "source": "grant",
+        "name": "github: clone allowed",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "app",
+            "provider": "github",
+            "tools": ["git_clone"],
+            "connectionScope": null
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 1,
+        "isDefault": false,
+        "source": "grant",
+        "name": "github: push asks",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "app",
+            "provider": "github",
+            "tools": ["git_push"],
+            "connectionScope": null
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 2,
+        "isDefault": false,
+        "source": "grant",
+        "name": "github: everything else",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "app",
+            "provider": "github",
+            "tools": [],
+            "connectionScope": null
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "github.com",
+      "path": "/acme/web.git/info/lfs/locks/verify",
+      "method": "POST",
+      "profileId": "profile-1",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "body": "{\"ref\":{\"name\":\"refs/heads/main\"}}"
+    },
+    "expected": {
+      "action": "allow"
+    }
+  },
+  {
+    "name": "lfs discrimination: an unlock asks as a push",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 0,
+        "isDefault": false,
+        "source": "grant",
+        "name": "github: clone allowed",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "app",
+            "provider": "github",
+            "tools": ["git_clone"],
+            "connectionScope": null
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 1,
+        "isDefault": false,
+        "source": "grant",
+        "name": "github: push asks",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "app",
+            "provider": "github",
+            "tools": ["git_push"],
+            "connectionScope": null
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 2,
+        "isDefault": false,
+        "source": "grant",
+        "name": "github: everything else",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "app",
+            "provider": "github",
+            "tools": [],
+            "connectionScope": null
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "github.com",
+      "path": "/acme/web.git/info/lfs/locks/42/unlock",
+      "method": "POST",
+      "profileId": "profile-1",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "body": "{\"force\":false}"
+    },
+    "expected": {
+      "action": "allow",
+      "requireApproval": true
+    }
+  },
+  {
+    "name": "lfs discrimination: the pack service ignores the tag",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 0,
+        "isDefault": false,
+        "source": "grant",
+        "name": "github: clone allowed",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "app",
+            "provider": "github",
+            "tools": ["git_clone"],
+            "connectionScope": null
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 1,
+        "isDefault": false,
+        "source": "grant",
+        "name": "github: push asks",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "app",
+            "provider": "github",
+            "tools": ["git_push"],
+            "connectionScope": null
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 2,
+        "isDefault": false,
+        "source": "grant",
+        "name": "github: everything else",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "app",
+            "provider": "github",
+            "tools": [],
+            "connectionScope": null
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "github.com",
+      "path": "/acme/web.git/git-upload-pack",
+      "method": "POST",
+      "profileId": "profile-1",
+      "hasInjections": true,
+      "isLlmHost": false
+    },
+    "expected": {
+      "action": "allow"
+    }
+  },
+  {
+    "name": "gist: a clone of a gist rides the clone allow",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 0,
+        "isDefault": false,
+        "source": "grant",
+        "name": "github: clone allowed",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "app",
+            "provider": "github",
+            "tools": ["git_clone"],
+            "connectionScope": null
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 1,
+        "isDefault": false,
+        "source": "grant",
+        "name": "github: push asks",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "app",
+            "provider": "github",
+            "tools": ["git_push"],
+            "connectionScope": null
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 2,
+        "isDefault": false,
+        "source": "grant",
+        "name": "github: everything else",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "app",
+            "provider": "github",
+            "tools": [],
+            "connectionScope": null
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "gist.github.com",
+      "path": "/0a1b2c3d4e5f60718293a4b5c6d7e8f9.git/git-upload-pack",
+      "method": "POST",
+      "profileId": "profile-1",
+      "hasInjections": true,
+      "isLlmHost": false
+    },
+    "expected": {
+      "action": "allow"
+    }
+  },
+  {
+    "name": "gist: a push to a gist asks as a push",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 0,
+        "isDefault": false,
+        "source": "grant",
+        "name": "github: clone allowed",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "app",
+            "provider": "github",
+            "tools": ["git_clone"],
+            "connectionScope": null
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 1,
+        "isDefault": false,
+        "source": "grant",
+        "name": "github: push asks",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "app",
+            "provider": "github",
+            "tools": ["git_push"],
+            "connectionScope": null
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 2,
+        "isDefault": false,
+        "source": "grant",
+        "name": "github: everything else",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "app",
+            "provider": "github",
+            "tools": [],
+            "connectionScope": null
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "gist.github.com",
+      "path": "/acme/0a1b2c3d4e5f60718293a4b5c6d7e8f9.git/git-receive-pack",
+      "method": "POST",
+      "profileId": "profile-1",
+      "hasInjections": true,
+      "isLlmHost": false
+    },
+    "expected": {
+      "action": "allow",
+      "requireApproval": true
+    }
+  },
+  {
+    "name": "path spelling: a trailing slash does not get past a tool at never",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 0,
+        "isDefault": false,
+        "source": "permission",
+        "name": "refunds: never",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c-stripe",
+            "provider": "stripe",
+            "tools": ["create_refund"]
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 1,
+        "isDefault": false,
+        "source": "permission",
+        "name": "stripe: allow",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c-stripe",
+            "provider": "stripe",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.stripe.com",
+      "path": "/v1/refunds/",
+      "method": "POST",
+      "profileId": "profile-1",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "winningConnectionId": "c-stripe"
+    },
+    "expected": {
+      "action": "block"
+    }
+  },
+  {
+    "name": "path spelling: capitals does not get past a tool at never",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 0,
+        "isDefault": false,
+        "source": "permission",
+        "name": "refunds: never",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c-stripe",
+            "provider": "stripe",
+            "tools": ["create_refund"]
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 1,
+        "isDefault": false,
+        "source": "permission",
+        "name": "stripe: allow",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c-stripe",
+            "provider": "stripe",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.stripe.com",
+      "path": "/v1/Refunds",
+      "method": "POST",
+      "profileId": "profile-1",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "winningConnectionId": "c-stripe"
+    },
+    "expected": {
+      "action": "block"
+    }
+  },
+  {
+    "name": "path spelling: a doubled slash does not get past a tool at never",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 0,
+        "isDefault": false,
+        "source": "permission",
+        "name": "refunds: never",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c-stripe",
+            "provider": "stripe",
+            "tools": ["create_refund"]
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 1,
+        "isDefault": false,
+        "source": "permission",
+        "name": "stripe: allow",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c-stripe",
+            "provider": "stripe",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.stripe.com",
+      "path": "/v1//refunds",
+      "method": "POST",
+      "profileId": "profile-1",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "winningConnectionId": "c-stripe"
+    },
+    "expected": {
+      "action": "block"
+    }
+  },
+  {
+    "name": "path spelling: an encoded slash does not get past a tool at never",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 0,
+        "isDefault": false,
+        "source": "permission",
+        "name": "refunds: never",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c-stripe",
+            "provider": "stripe",
+            "tools": ["create_refund"]
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 1,
+        "isDefault": false,
+        "source": "permission",
+        "name": "stripe: allow",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c-stripe",
+            "provider": "stripe",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.stripe.com",
+      "path": "/v1%2Frefunds",
+      "method": "POST",
+      "profileId": "profile-1",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "winningConnectionId": "c-stripe"
+    },
+    "expected": {
+      "action": "block"
+    }
+  },
+  {
+    "name": "path spelling: a tool at ask still asks",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 0,
+        "isDefault": false,
+        "source": "permission",
+        "name": "refunds: ask",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c-stripe",
+            "provider": "stripe",
+            "tools": ["create_refund"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 1,
+        "isDefault": false,
+        "source": "permission",
+        "name": "stripe: allow",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c-stripe",
+            "provider": "stripe",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.stripe.com",
+      "path": "/v1/refunds/",
+      "method": "POST",
+      "profileId": "profile-1",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "winningConnectionId": "c-stripe"
+    },
+    "expected": {
+      "action": "allow",
+      "requireApproval": true
+    }
+  },
+  {
+    "name": "path spelling: a limited tool is still counted",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 0,
+        "isDefault": false,
+        "source": "permission",
+        "name": "refunds: limited",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c-stripe",
+            "provider": "stripe",
+            "tools": ["create_refund"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": 5,
+        "rateLimitWindow": "minute",
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 1,
+        "isDefault": false,
+        "source": "permission",
+        "name": "stripe: allow",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c-stripe",
+            "provider": "stripe",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.stripe.com",
+      "path": "/v1/refunds/",
+      "method": "POST",
+      "profileId": "profile-1",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "winningConnectionId": "c-stripe"
+    },
+    "expected": {
+      "action": "allow",
+      "rateLimit": 5,
+      "rateLimitWindow": "minute"
+    }
+  },
+  {
+    "name": "path spelling: a tool at allow opens only its exact path",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 0,
+        "isDefault": false,
+        "source": "permission",
+        "name": "refunds: allow",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c-stripe",
+            "provider": "stripe",
+            "tools": ["create_refund"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 1,
+        "isDefault": false,
+        "source": "permission",
+        "name": "stripe: never",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c-stripe",
+            "provider": "stripe",
+            "tools": []
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.stripe.com",
+      "path": "/v1/refunds/",
+      "method": "POST",
+      "profileId": "profile-1",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "winningConnectionId": "c-stripe"
+    },
+    "expected": {
+      "action": "block"
+    }
+  },
+  {
+    "name": "path spelling: a custom block covers the other spellings of its path",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 0,
+        "isDefault": false,
+        "source": "custom",
+        "name": "admin",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "network",
+            "hostPattern": "api.example.com",
+            "pathPattern": "/admin",
+            "method": null
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.example.com",
+      "path": "/Admin/",
+      "method": "GET",
+      "profileId": "profile-1",
+      "hasInjections": false,
+      "isLlmHost": false
+    },
+    "expected": {
+      "action": "block"
+    }
+  },
+  {
+    "name": "permission split: reads at ask hold an unlisted GET",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission get_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["get_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 11,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission delete_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["delete_record"]
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 12,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission create_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["create_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 13,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other reads",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": [],
+            "method": "GET,HEAD"
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 14,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other writes",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.attio.com",
+      "path": "/v2/meetings",
+      "method": "GET",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": [],
+      "winningConnectionId": "c1"
+    },
+    "expected": {
+      "action": "allow",
+      "requireApproval": true
+    }
+  },
+  {
+    "name": "permission split: reads at ask hold an unlisted HEAD, in any letter case",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission get_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["get_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 11,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission delete_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["delete_record"]
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 12,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission create_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["create_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 13,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other reads",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": [],
+            "method": "GET,HEAD"
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 14,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other writes",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.attio.com",
+      "path": "/v2/meetings",
+      "method": "head",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": [],
+      "winningConnectionId": "c1"
+    },
+    "expected": {
+      "action": "allow",
+      "requireApproval": true
+    }
+  },
+  {
+    "name": "permission split: reads at ask let an unlisted POST fall to the writes row",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission get_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["get_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 11,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission delete_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["delete_record"]
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 12,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission create_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["create_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 13,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other reads",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": [],
+            "method": "GET,HEAD"
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 14,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other writes",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.attio.com",
+      "path": "/v2/meetings",
+      "method": "POST",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": [],
+      "winningConnectionId": "c1"
+    },
+    "expected": {
+      "action": "allow"
+    }
+  },
+  {
+    "name": "permission split: reads at ask do not hold a read tool with its own row at allow",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission get_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["get_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 11,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission delete_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["delete_record"]
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 12,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission create_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["create_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 13,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other reads",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": [],
+            "method": "GET,HEAD"
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 14,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other writes",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.attio.com",
+      "path": "/v2/objects/people/records/r1",
+      "method": "GET",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": [],
+      "winningConnectionId": "c1"
+    },
+    "expected": {
+      "action": "allow"
+    }
+  },
+  {
+    "name": "permission split: writes at allow do not open a write tool with its own row at never",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission get_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["get_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 11,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission delete_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["delete_record"]
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 12,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission create_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["create_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 13,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other reads",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": [],
+            "method": "GET,HEAD"
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 14,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other writes",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.attio.com",
+      "path": "/v2/objects/people/records/r1",
+      "method": "DELETE",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": [],
+      "winningConnectionId": "c1"
+    },
+    "expected": {
+      "action": "block"
+    }
+  },
+  {
+    "name": "permission split: reads at never refuse an unlisted GET",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission get_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["get_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 11,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission create_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["create_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 12,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other reads",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": [],
+            "method": "GET,HEAD"
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 13,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other writes",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.attio.com",
+      "path": "/v2/meetings",
+      "method": "GET",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": [],
+      "winningConnectionId": "c1"
+    },
+    "expected": {
+      "action": "block"
+    }
+  },
+  {
+    "name": "permission split: reads at never leave an unlisted PATCH to the writes row at ask",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission get_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["get_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 11,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission create_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["create_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 12,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other reads",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": [],
+            "method": "GET,HEAD"
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 13,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other writes",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.attio.com",
+      "path": "/v2/meetings",
+      "method": "PATCH",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": [],
+      "winningConnectionId": "c1"
+    },
+    "expected": {
+      "action": "allow",
+      "requireApproval": true
+    }
+  },
+  {
+    "name": "permission split: writes at ask hold an unlisted POST",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission get_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["get_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 11,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission create_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["create_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 12,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission delete_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["delete_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 13,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other writes",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": [],
+            "method": "!GET,HEAD"
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 14,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other reads",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.attio.com",
+      "path": "/v2/meetings",
+      "method": "POST",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": [],
+      "winningConnectionId": "c1"
+    },
+    "expected": {
+      "action": "allow",
+      "requireApproval": true
+    }
+  },
+  {
+    "name": "permission split: writes at ask hold an unlisted DELETE",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission get_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["get_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 11,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission create_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["create_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 12,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission delete_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["delete_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 13,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other writes",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": [],
+            "method": "!GET,HEAD"
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 14,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other reads",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.attio.com",
+      "path": "/v2/meetings",
+      "method": "DELETE",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": [],
+      "winningConnectionId": "c1"
+    },
+    "expected": {
+      "action": "allow",
+      "requireApproval": true
+    }
+  },
+  {
+    "name": "permission split: writes at ask let an unlisted GET fall to the reads row",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission get_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["get_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 11,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission create_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["create_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 12,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission delete_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["delete_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 13,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other writes",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": [],
+            "method": "!GET,HEAD"
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 14,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other reads",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.attio.com",
+      "path": "/v2/meetings",
+      "method": "GET",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": [],
+      "winningConnectionId": "c1"
+    },
+    "expected": {
+      "action": "allow"
+    }
+  },
+  {
+    "name": "permission split: writes at ask let an unlisted HEAD fall to the reads row",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission get_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["get_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 11,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission create_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["create_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 12,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission delete_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["delete_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 13,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other writes",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": [],
+            "method": "!GET,HEAD"
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 14,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other reads",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.attio.com",
+      "path": "/v2/meetings",
+      "method": "HEAD",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": [],
+      "winningConnectionId": "c1"
+    },
+    "expected": {
+      "action": "allow"
+    }
+  },
+  {
+    "name": "permission split: writes at ask do not hold a write tool with its own row at allow",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission get_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["get_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 11,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission create_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["create_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 12,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission delete_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["delete_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 13,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other writes",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": [],
+            "method": "!GET,HEAD"
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 14,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other reads",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.attio.com",
+      "path": "/v2/objects/people/records",
+      "method": "POST",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": [],
+      "winningConnectionId": "c1"
+    },
+    "expected": {
+      "action": "allow"
+    }
+  },
+  {
+    "name": "permission split: reads at allow do not release a read tool with its own row at ask",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission get_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["get_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 11,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission create_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["create_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 12,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission delete_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["delete_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 13,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other writes",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": [],
+            "method": "!GET,HEAD"
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 14,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other reads",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.attio.com",
+      "path": "/v2/objects/people/records/r1",
+      "method": "GET",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": [],
+      "winningConnectionId": "c1"
+    },
+    "expected": {
+      "action": "allow",
+      "requireApproval": true
+    }
+  },
+  {
+    "name": "permission split: writes at never refuse an unlisted PUT",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission get_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["get_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 11,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission create_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["create_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 12,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other writes",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": [],
+            "method": "!GET,HEAD"
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 13,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other reads",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.attio.com",
+      "path": "/v2/meetings",
+      "method": "PUT",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": [],
+      "winningConnectionId": "c1"
+    },
+    "expected": {
+      "action": "block"
+    }
+  },
+  {
+    "name": "permission split: writes at never leave an unlisted GET to the reads row at allow",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission get_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["get_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 11,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission create_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["create_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 12,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other writes",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": [],
+            "method": "!GET,HEAD"
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 13,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other reads",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.attio.com",
+      "path": "/v2/meetings",
+      "method": "GET",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": [],
+      "winningConnectionId": "c1"
+    },
+    "expected": {
+      "action": "allow"
+    }
+  },
+  {
+    "name": "permission split: equal levels write one row with no method, which holds reads and writes alike",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission get_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["get_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 11,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.attio.com",
+      "path": "/v2/meetings",
+      "method": "POST",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": [],
+      "winningConnectionId": "c1"
+    },
+    "expected": {
+      "action": "allow",
+      "requireApproval": true
     }
   }
 ]

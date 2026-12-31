@@ -15,7 +15,7 @@ import {
 import type { AppConfigState } from "../../services/app-config-service";
 import {
   AUDIT_ACTIONS,
-  AUDIT_SERVICES,
+  AUDIT_RESOURCES,
   AUDIT_SOURCE,
   withAudit,
 } from "../../services/audit-service";
@@ -72,7 +72,7 @@ export const orgAppSchema = z
     dependents: z
       .object({
         orgConnections: z.number().int(),
-        workspaceConnections: z.number().int(),
+        vaultConnections: z.number().int(),
       })
       .openapi({
         description:
@@ -247,7 +247,7 @@ const readOrgApp = async (
     hasClientSecret: config?.hasCredentials ?? false,
     dependents: {
       orgConnections: dependents.orgConnections,
-      workspaceConnections: dependents.workspaceConnections,
+      vaultConnections: dependents.workspaceConnections,
     },
   };
 };
@@ -381,7 +381,7 @@ export const registerOrgAppRoutes = (app: OpenAPIHono<ApiEnv>) => {
         userId: auth.userId,
         userEmail: auth.userEmail,
         action: AUDIT_ACTIONS.UPDATE,
-        service: AUDIT_SERVICES.APP_CONFIG,
+        resource: AUDIT_RESOURCES.APP_CONFIG,
         source: AUDIT_SOURCE.API,
         // Ids and names only: which fields were sent, never what they held.
         metadata: {
@@ -407,9 +407,12 @@ export const registerOrgAppRoutes = (app: OpenAPIHono<ApiEnv>) => {
         userId: auth.userId,
         userEmail: auth.userEmail,
         action: AUDIT_ACTIONS.DELETE,
-        service: AUDIT_SERVICES.APP_CONFIG,
+        resource: AUDIT_RESOURCES.APP_CONFIG,
         source: AUDIT_SOURCE.API,
-        metadata: { provider, scope: "organization" },
+        metadata: {
+          provider,
+          scope: "organization",
+        },
       }),
     );
     return c.body(null, 204);

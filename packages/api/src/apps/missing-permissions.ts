@@ -129,8 +129,8 @@ export const lacksScope = (
  * resolves them against the app's own list), plus what "Try again" needs to
  * re-authenticate the SAME connection: its id (`connectionId`, the popup's
  * existing "re-authenticate this connection" param) and the scope it lives in
- * (`workspaceId` or `orgId`; the popup page is outside both, so it can't read
- * them from its own URL). Shared by the workspace and org callbacks; the
+ * (`vaultId` or `orgId` on the address, the names the connect window reads;
+ * the page is outside both, so it can't read them from its own path). Shared by the workspace and org callbacks; the
  * authorize leg re-checks the caller's access to that scope and connection.
  */
 export const setPartialGrantParams = (
@@ -147,7 +147,8 @@ export const setPartialGrantParams = (
   params.set("missing", missing.map((p) => p.scope).join(" "));
   params.set("connectionId", retry.connectionId);
   if ("workspaceId" in retry.scope) {
-    params.set("workspaceId", retry.scope.workspaceId);
+    // The window's name for the vault is `vaultId`. It reads no other.
+    params.set("vaultId", retry.scope.workspaceId);
   } else {
     params.set("orgId", retry.scope.orgId);
   }

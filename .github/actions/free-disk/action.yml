@@ -1,0 +1,45 @@
+name: Free runner disk
+description: >-
+  Deletes preinstalled toolchains no job here uses, cheapest first, until /
+  has the free space the job asks for. Fails, with the numbers, when even
+  the last one leaves too little.
+
+inputs:
+  need-gb:
+    description: Free space on / (whole GB) the job needs before it starts building.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Free runner disk
+      shell: bash
+      env:
+        NEED_GB: ${{ inputs.need-gb }}
+      run: |
+        [[ "$NEED_GB" =~ ^[1-9][0-9]*$ ]] || { echo "::error::need-gb must be a whole number of GB, got '$NEED_GB'"; exit 1; }
+        # Cheapest first, by what each takes to delete on the ubuntu-26.04
+        # image: the first five free about 11 GB in a few seconds together,
+        # .NET about 6 GB in 12 s, CodeQL 1.4 GB in 8 s, and the Android SDK
+        # 12 GB in about a minute, so it goes last.
+        dirs=(
+          /opt/microsoft
+          /usr/share/swift
+          /usr/local/share/powershell
+          /usr/lib/jvm
+          /usr/local/.ghcup
+          /usr/share/dotnet
+          /opt/hostedtoolcache/CodeQL
+          /usr/local/lib/android
+        )
+        avail() { df --output=avail -BG / | tail -1 | tr -dc 0-9; }
+        df -h /
+        for dir in "${dirs[@]}"; do
+          (( $(avail) >= NEED_GB )) && break
+          sudo rm -rf "$dir"
+        done
+        df -h /
+        if (( $(avail) < NEED_GB )); then
+          echo "::error::$(avail) GB free on /, the job needs $NEED_GB GB"
+          exit 1
+        fi

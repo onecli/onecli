@@ -60,6 +60,9 @@ function CommandDialog({
   );
 }
 
+// Local deviation to re-apply after `shadcn add`: `pointer-coarse:text-base`
+// keeps the words 16px on a touch screen, so iOS does not zoom the page when
+// the search takes focus. A mouse keeps the generated size.
 function CommandInput({
   className,
   ...props
@@ -73,7 +76,7 @@ function CommandInput({
       <CommandPrimitive.Input
         data-slot="command-input"
         className={cn(
-          "flex h-10 w-full rounded-md bg-transparent py-3 text-sm outline-hidden placeholder:text-muted-foreground disabled:cursor-not-allowed disabled:opacity-50",
+          "flex h-10 w-full rounded-md bg-transparent py-3 text-sm pointer-coarse:text-base outline-hidden placeholder:text-muted-foreground disabled:cursor-not-allowed disabled:opacity-50",
           className,
         )}
         {...props}

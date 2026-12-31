@@ -1,5 +1,4 @@
 import { Hono } from "hono";
-import { db } from "@onecli/db";
 import {
   getSessionProvider,
   getSessionEnforcer,
@@ -9,18 +8,16 @@ import type { SessionUser } from "../providers/types";
 import { withLegacyProjectId } from "../lib/legacy-project-compat";
 import { logger } from "../lib/logger";
 import { findUsableDefaultWorkspace } from "../services/default-workspace";
-import { ensureUserOrganization } from "../services/organization-service";
+import {
+  ensureUserOrganization,
+  findUserFirstOrganizationId,
+} from "../services/organization-service";
 import { canUseVault } from "../providers/access-check";
-
-/** Extra attributes to spread into the user upsert (create + update). */
-type SessionAttributes = Record<string, unknown>;
-
-/** The DB user a conflicting session's email already belongs to. */
-export interface ExistingIdentity {
-  id: string;
-  email: string;
-  externalAuthId: string;
-}
+import {
+  syncSessionUserRow,
+  type IdentityDecider,
+  type SessionAttributes,
+} from "../services/user-identity-service";
 
 /** Single user-facing message for a rejected identity relink (409). */
 export const IDENTITY_CONFLICT_ERROR =
@@ -45,10 +42,12 @@ export interface SessionHooks {
    */
   beforeIdentitySync(session: SessionUser): Promise<void>;
   /**
-   * Fires once when the session upsert created a new user row — for every
-   * flow, not just organic signups. `context.bootstrappedOrg` says whether
-   * the default org bootstrap ran for this user; editions use it to tell
-   * organic signups apart from users the build places in an existing org.
+   * Fires once when the session sync created a new user row — for every
+   * flow, not just organic signups. A first sign-in that lost the race to
+   * make the row (two tabs) did not make it and does not fire.
+   * `context.bootstrappedOrg` says whether the default org bootstrap ran
+   * for this user; editions use it to tell organic signups apart from users
+   * the build places in an existing org.
    */
   onUserCreated(
     user: { email: string; name: string | null },
@@ -58,7 +57,10 @@ export interface SessionHooks {
   /**
    * Whether a user with no organization should be given one now.
    *
-   * `context.isNewUser` says whether THIS request created the user row.
+   * `context.isNewUser` says whether the person had no user row when THIS
+   * request began: a first sign-in. Two first sign-ins at once (two tabs)
+   * both say true; the bootstrap is serialized per person, so only one of
+   * them makes the organization and the other lands in it.
    * Editions differ on whether that matters: where the identity layer creates
    * the row before this endpoint ever sees it, requiring it would mean a user
    * whose provisioning failed could never be repaired.
@@ -73,12 +75,11 @@ export interface SessionHooks {
    * a DIFFERENT auth identity (`externalAuthId` mismatch): "link" re-points
    * the user to the session's identity; "reject" refuses the sign-in (409).
    * The default preserves the historical behavior (always link) — editions
-   * with untrusted identity sources override this with a real policy.
+   * with untrusted identity sources override this with a real policy. Asked
+   * in two steps (`IdentityDecider`): the session before the row is locked,
+   * then the locked row inside the re-point's transaction.
    */
-  resolveIdentityConflict(
-    existing: ExistingIdentity,
-    session: SessionUser,
-  ): "link" | "reject" | Promise<"link" | "reject">;
+  resolveIdentityConflict: IdentityDecider;
   /**
    * Ensure the build's own org membership for the session's identity (a
    * hook that may add the user to an org) before the default org-bootstrap
@@ -96,11 +97,17 @@ const defaultHooks: SessionHooks = {
   getSessionAttributes: () => ({}),
   beforeIdentitySync: async () => {},
   onUserCreated: () => {},
-  // Only a user this request created — the historical behavior, kept as the
-  // default so an edition that does not opt in is unaffected.
+  // Only a first sign-in: the historical behavior, kept as the default so
+  // an edition that does not opt in is unaffected.
   shouldBootstrapOrg: (_request, { isNewUser }) => isNewUser,
-  augmentSessionResponse: async () => ({}),
-  resolveIdentityConflict: () => "link",
+  // A member with no vault of their own (they joined an organization, and
+  // nothing is shared with them yet) is still in an organization. The
+  // dashboard reads this to open that organization instead of asking them
+  // to make one. Suspended-only users read as org-less.
+  augmentSessionResponse: async (userId) => ({
+    hasOrg: (await findUserFirstOrganizationId(userId)) !== null,
+  }),
+  resolveIdentityConflict: () => () => "link",
   ensureSessionMembership: async () => {},
 };
 
@@ -143,36 +150,13 @@ export const syncSessionIdentity = async (
 
   const extra = _hooks.getSessionAttributes(request);
 
-  const existingUser = await db.user.findUnique({
-    where: { email: user.email },
-    select: { id: true, email: true, externalAuthId: true, name: true },
-  });
-
-  if (existingUser && existingUser.externalAuthId !== user.id) {
-    const decision = await _hooks.resolveIdentityConflict(existingUser, user);
-    if (decision === "reject") return { kind: "conflict" };
-  }
-
-  const dbUser = await db.user.upsert({
-    where: { email: user.email },
-    create: {
-      externalAuthId: user.id,
-      email: user.email,
-      name: user.name,
-      lastLoginAt: new Date(),
-      ...extra,
-    },
-    // The provider's name only fills a row that has none (one a directory
-    // made without a name). A name the person saved (`PATCH /v2/me`)
-    // survives every later sign-in.
-    update: {
-      externalAuthId: user.id,
-      ...(existingUser?.name ? {} : { name: user.name }),
-      lastLoginAt: new Date(),
-      ...extra,
-    },
-    select: { id: true, email: true, name: true },
-  });
+  const synced = await syncSessionUserRow(
+    user,
+    _hooks.resolveIdentityConflict,
+    extra,
+  );
+  if (synced === "conflict") return { kind: "conflict" };
+  const { user: dbUser, firstSignIn, madeRow } = synced;
 
   // The build's membership hook runs before the default
   // workspace resolution so a just-created membership's workspace is what
@@ -201,22 +185,23 @@ export const syncSessionIdentity = async (
   let bootstrappedOrg = false;
   if (
     !defaultWorkspace &&
-    _hooks.shouldBootstrapOrg(request, { isNewUser: !existingUser })
+    _hooks.shouldBootstrapOrg(request, { isNewUser: firstSignIn })
   ) {
     const result = await ensureUserOrganization(dbUser.id, dbUser.email);
     // The bootstrap can hand back a workspace that already existed,
-    // found by its creator. That one is checked like any other.
+    // found by its creator. That one is checked like any other. It hands
+    // back none for a person who joined an organization and made no vault.
     defaultWorkspace =
-      result.created || (await canUseVault(dbUser.id, result.workspace))
+      result.workspace &&
+      (result.created || (await canUseVault(dbUser.id, result.workspace)))
         ? result.workspace
         : null;
     bootstrappedOrg = result.created;
   }
 
-  // No user row existed for this email before the upsert → it was created
-  // by this request. Fires outside the bootstrap branch so a signup that
-  // skipped the bootstrap reaches the hook too.
-  if (!existingUser) {
+  // This request's write made the user row. Fires outside the bootstrap
+  // branch so a signup that skipped the bootstrap reaches the hook too.
+  if (madeRow) {
     _hooks.onUserCreated({ email: dbUser.email, name: dbUser.name }, extra, {
       bootstrappedOrg,
     });

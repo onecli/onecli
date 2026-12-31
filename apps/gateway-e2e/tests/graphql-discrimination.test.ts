@@ -62,7 +62,7 @@ describe("graphql operation discrimination (wire-level)", () => {
     const res = await throughProxy(gw.origin, {
       method: "POST",
       url: graphqlUrl,
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
       headers: { "content-type": "application/json" },
       body: envelope(
         'mutation { createPullRequest(input: {baseRefName: "main"}) { pullRequest { number } } }',
@@ -85,7 +85,7 @@ describe("graphql operation discrimination (wire-level)", () => {
       const res = await throughProxy(gw.origin, {
         method: "POST",
         url: graphqlUrl,
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         headers: { "content-type": "application/json" },
         body: envelope(
           'query { repository(owner: "o", name: "r") { pullRequests(first: 5) { nodes { title } } } }',
@@ -110,7 +110,7 @@ describe("graphql operation discrimination (wire-level)", () => {
     const res = await throughProxy(gw.origin, {
       method: "POST",
       url: graphqlUrl,
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
       headers: { "content-type": "application/json" },
       body: envelope(
         "query Q { viewer { login } } mutation M { createPullRequest(input: {}) { clientMutationId } }",
@@ -131,7 +131,7 @@ describe("graphql operation discrimination (wire-level)", () => {
     const res = await throughProxy(gw.origin, {
       method: "POST",
       url: graphqlUrl,
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
 
     expect(res.status).toBe(403);
@@ -148,7 +148,7 @@ describe("graphql operation discrimination (wire-level)", () => {
     const res = await throughProxy(gw.origin, {
       method: "POST",
       url: graphqlUrl,
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
       headers: { "content-type": "application/json" },
       body: '{"query": "query { viewer ', // truncated mid-document
     });
@@ -172,7 +172,7 @@ describe("graphql operation discrimination (wire-level)", () => {
       const res = await throughProxy(gw.origin, {
         method: "POST",
         url: "http://api.github.com/repos/o/r/issues",
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         headers: { "content-type": "application/json" },
         body: envelope("mutation { x }"),
       });

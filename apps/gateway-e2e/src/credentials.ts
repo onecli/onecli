@@ -7,7 +7,7 @@ import {
 } from "@onecli/api/lib/credentials";
 
 /**
- * Credentials made the way the API makes them, for the gateway to check.
+ * Tokens and keys made the way the API makes them, for the gateway to check.
  *
  * The hash is computed by the API's own code (`@onecli/api/lib/credentials`)
  * and checked by the gateway binary, so every scenario that uses one is a
@@ -15,18 +15,14 @@ import {
  * the same HMAC, or the gateway refuses.
  */
 
-/** The pepper the gateway under test is started with. A test value. */
-export const E2E_PEPPER = "e2e-credential-pepper-0123456789abcdefghijklmnop";
-/** An earlier pepper, for the rotation scenarios. */
-export const E2E_PEPPER_EARLIER =
-  "e2e-credential-pepper-earlier-0123456789abcdefgh";
+export { E2E_PEPPER, E2E_PEPPER_EARLIER } from "./pepper.js";
 
 const ID_ALPHABET = "abcdefghijklmnopqrstuvwxyz234567";
 
 const randomId = (): string =>
   [...randomBytes(12)].map((b) => ID_ALPHABET[b % 32]).join("");
 
-export interface MadeCredential {
+export interface MadeToken {
   /** The whole token. */
   readonly token: string;
   /** The 12-character id inside it. */
@@ -35,10 +31,8 @@ export interface MadeCredential {
   readonly secret: string;
 }
 
-/** A token of one of the three new families, exactly the API's shape. */
-export const newToken = (
-  prefix: "oc_agent_" | "oc_connect_" | "oc_key_",
-): MadeCredential => {
+/** A token of one of the two new families, exactly the API's shape. */
+export const newToken = (prefix: "oc_agent_" | "oc_key_"): MadeToken => {
   const tokenId = randomId();
   const secret = encodeSecret(randomBytes(32));
   return { token: `${prefix}${tokenId}_${secret}`, tokenId, secret };

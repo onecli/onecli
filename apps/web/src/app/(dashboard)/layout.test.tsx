@@ -13,7 +13,7 @@ import { act, cleanup, render, screen } from "@testing-library/react";
 
 const state = vi.hoisted(() => {
   const session: Record<string, unknown> = { workspaceId: "ws1", hasOrg: true };
-  return { pathname: "/", session };
+  return { pathname: "/", session, holdSession: false };
 });
 
 vi.mock("next/navigation", () => ({
@@ -29,8 +29,12 @@ vi.mock("@/providers/auth-provider", () => ({
   }),
 }));
 vi.mock("@/lib/api-fetch", () => ({
-  apiFetch: async () =>
-    new Response(JSON.stringify(state.session), { status: 200 }),
+  apiFetch: () =>
+    state.holdSession
+      ? new Promise<Response>(() => {})
+      : Promise.resolve(
+          new Response(JSON.stringify(state.session), { status: 200 }),
+        ),
 }));
 vi.mock("@/lib/dashboard/screens-shell/screens-shell", () => ({
   ScreensShell: ({ children }: { children: React.ReactNode }) => (
@@ -43,6 +47,7 @@ const { default: DashboardLayout } = await import("./layout");
 afterEach(() => {
   cleanup();
   state.session = { workspaceId: "ws1", hasOrg: true };
+  state.holdSession = false;
 });
 
 const open = async (pathname: string) => {
@@ -58,13 +63,8 @@ const open = async (pathname: string) => {
 };
 
 describe("DashboardLayout", () => {
-  it("keeps the landing skeleton up on an old address, the page in its panel", async () => {
-    for (const path of [
-      "/org",
-      "/w/ws1",
-      "/w/ws1/connections/llms",
-      "/w/ws1/agents/ag1/connections",
-    ]) {
+  it("keeps the landing skeleton up on an address that only forwards, the page in its panel", async () => {
+    for (const path of ["/org", "/o/o1/settings"]) {
       const page = await open(path);
       expect(screen.queryByTestId("screens-shell"), path).toBeNull();
       const skeleton = page.querySelector("[aria-busy]");
@@ -90,8 +90,8 @@ describe("DashboardLayout", () => {
     }
   });
 
-  // The 3.0 screens draw the new shell, like every page that renders.
-  it("draws the new shell around every 3.0 screen", async () => {
+  // The organization's screens draw the new shell, like every page that renders.
+  it("draws the new shell around every screen", async () => {
     for (const path of ["/o/o1", "/o/o1/vaults", "/o/o1/v/v1", "/o/o1/a/a1"]) {
       const page = await open(path);
       expect(
@@ -105,7 +105,24 @@ describe("DashboardLayout", () => {
     }
   });
 
-  it("keeps a member with no workspace on a 3.0 screen", async () => {
+  // A first load: while the session check runs, the shell's skeleton holds
+  // the page's own picture, so the page lands where it stood.
+  it("draws the page's own skeleton while the session check runs", async () => {
+    state.holdSession = true;
+    for (const [path, words] of [
+      ["/o/o1/v/v1/sessions", "Loading agent sessions"],
+      ["/o/o1/settings/rules", "Loading the rules"],
+      ["/account", "Loading your account"],
+    ] as const) {
+      await open(path);
+      expect(screen.queryByTestId("screens-shell"), path).toBeNull();
+      expect(screen.getByText(words), path).toBeInTheDocument();
+      expect(screen.queryByTestId("page"), path).toBeNull();
+      cleanup();
+    }
+  });
+
+  it("keeps a member with no vault on a screen", async () => {
     state.session = { hasOrg: true };
     await open("/o/o1/vaults");
     expect(screen.getByTestId("screens-shell")).toBeTruthy();

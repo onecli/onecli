@@ -7,7 +7,7 @@ export const metadata: Metadata = {
 
 /**
  * Every `/account` address: the person's own account (name, password,
- * deleting the account), as a page in the 3.0 shell. The same page for
+ * deleting the account), as a page in the shell. The same page for
  * everyone, with an organization or without one.
  *
  * It reads nothing on the server, so the link prefetches all of it and the

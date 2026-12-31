@@ -1,6 +1,5 @@
 "use client";
 
-import Link from "next/link";
 import { Skeleton } from "@onecli/ui/components/skeleton";
 import {
   Table,
@@ -10,10 +9,9 @@ import {
   TableHeader,
   TableRow,
 } from "@onecli/ui/components/table";
-import { cn } from "@onecli/ui/lib/utils";
 import { useVaultIntent } from "@/hooks/use-vault-intent";
 import type { Vault } from "@/lib/api/v2-vaults";
-import { TEXT_LINK_CLASS } from "@/lib/components/text-link-class";
+import { RowName } from "@/lib/components/row-name";
 import { vaultPath } from "@/lib/navigation";
 import { VaultRowMenu } from "@/lib/screens/vaults/vault-row-menu";
 import { VaultTile } from "@/lib/screens/vaults/vault-tile";
@@ -45,7 +43,7 @@ const SKELETON_ROWS = [0, 1, 2, 3];
 /**
  * The vaults list. Its columns are what `GET /v2/vaults` returns: a name,
  * two counts and the day it was made. On a narrow screen the day and the
- * agent count give way, and the name, the item count and the menu stay.
+ * agent count give way, and the name, the service count and the menu stay.
  */
 export const VaultsTable = ({
   orgId,
@@ -67,8 +65,10 @@ export const VaultsTable = ({
         <TableHeader>
           <TableRow>
             <TableHead>Vault</TableHead>
-            <TableHead className="w-24">Items</TableHead>
-            <TableHead className="hidden w-24 sm:table-cell">Agents</TableHead>
+            <TableHead className="w-24">Services</TableHead>
+            <TableHead className="hidden w-28 sm:table-cell">
+              Active sessions
+            </TableHead>
             <TableHead className="hidden w-40 md:table-cell">Created</TableHead>
             <TableHead className="w-12">
               <span className="sr-only">Actions</span>
@@ -106,41 +106,34 @@ export const VaultsTable = ({
                 const second = vaultSecondLine(vault, shared);
                 return (
                   <TableRow key={vault.id}>
-                    <TableCell className="max-w-0 whitespace-normal">
-                      <div className="flex min-w-0 items-center gap-3">
-                        {/* Gives way on a phone, as an agent's tile. */}
-                        <VaultTile
-                          name={vault.name}
-                          personal={vault.personal}
-                          logoUrl={vault.logoUrl}
-                          size="row"
-                          className="hidden sm:flex"
-                        />
-                        <div className="min-w-0">
-                          <Link
-                            href={vaultPath(orgId, vault.id)}
-                            className={cn(
-                              TEXT_LINK_CLASS,
-                              "block truncate text-sm font-medium",
-                            )}
-                            title={vault.name}
-                            {...intent(vault.id)}
-                          >
-                            {vault.name}
-                          </Link>
-                          {second !== null ? (
-                            <span className="text-muted-foreground block truncate font-mono text-xs">
-                              {second}
-                            </span>
-                          ) : null}
-                        </div>
-                      </div>
+                    <TableCell className="max-w-0">
+                      <RowName
+                        name={vault.name}
+                        href={vaultPath(orgId, vault.id)}
+                        linkProps={intent(vault.id)}
+                        tile={
+                          // Gives way on a phone, as an agent's tile.
+                          <VaultTile
+                            name={vault.name}
+                            logoUrl={vault.logoUrl}
+                            color={vault.color}
+                            size="row"
+                            className="hidden sm:flex"
+                          />
+                        }
+                      >
+                        {second !== null ? (
+                          <span className="text-muted-foreground truncate font-mono text-xs">
+                            {second}
+                          </span>
+                        ) : null}
+                      </RowName>
                     </TableCell>
                     <TableCell className="tabular-nums">
-                      {vault.itemCount}
+                      {vault.serviceCount}
                     </TableCell>
                     <TableCell className="hidden tabular-nums sm:table-cell">
-                      {vault.agentCount}
+                      {vault.sessionCount}
                     </TableCell>
                     <TableCell className="text-muted-foreground hidden md:table-cell">
                       <time dateTime={vault.createdAt}>
@@ -150,16 +143,14 @@ export const VaultsTable = ({
                     <TableCell className="py-1 text-right">
                       <VaultRowMenu
                         name={vault.name}
-                        onRename={
-                          vault.personal
-                            ? undefined
-                            : (opener) => onRename(vault, opener)
-                        }
-                        onDelete={
-                          vault.personal
-                            ? undefined
-                            : (opener) => onDelete(vault, opener)
-                        }
+                        // Only who manages the vault is offered these. With neither,
+                        // there is no menu.
+                        {...(vault.canManage && {
+                          onRename: (opener: HTMLElement | null) =>
+                            onRename(vault, opener),
+                          onDelete: (opener: HTMLElement | null) =>
+                            onDelete(vault, opener),
+                        })}
                       />
                     </TableCell>
                   </TableRow>

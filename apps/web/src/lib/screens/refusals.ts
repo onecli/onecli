@@ -13,6 +13,30 @@ export const isNotYours = (error: unknown): boolean =>
 export const isNotFound = (error: unknown): boolean =>
   error instanceof V2ApiError && error.status === 404;
 
+/**
+ * A refusal that asking again will not change: not signed in, not allowed,
+ * no such thing. A `429` is a wait, never this.
+ */
+export const isRefused = (error: unknown): boolean =>
+  error instanceof V2ApiError &&
+  error.status >= 400 &&
+  error.status < 500 &&
+  error.status !== 429;
+
+/**
+ * Whether a read's error takes the place of its content: nothing was ever
+ * read, or the API now refuses it. The live screens read again every few
+ * seconds, so one dropped answer must not wipe what is already shown: it
+ * stays, and the next read brings it up to date.
+ */
+export const failedToShow = ({
+  data,
+  error,
+}: {
+  data: unknown;
+  error: unknown;
+}): boolean => error !== null && (data === undefined || isRefused(error));
+
 /** The request id of a failed call, to quote when asking for help. */
 export const requestIdOf = (error: unknown): string | null =>
   error instanceof V2ApiError ? error.requestId : null;
@@ -25,3 +49,10 @@ export const requestIdOf = (error: unknown): string | null =>
 export const retryUnlessRefused = (failures: number, error: unknown): boolean =>
   failures < 1 &&
   !(error instanceof V2ApiError && error.status >= 400 && error.status < 500);
+
+/**
+ * A later page's cursor that the API no longer takes (400): a dead link,
+ * not a failure. The list offers its first page, not Try again.
+ */
+export const isDeadCursor = (cursor: string | null, error: unknown): boolean =>
+  cursor !== null && error instanceof V2ApiError && error.status === 400;

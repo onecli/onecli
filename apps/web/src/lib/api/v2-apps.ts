@@ -3,7 +3,7 @@ import type { appSchema } from "@onecli/api/lib/openapi/apps";
 import { v2Page, type V2Page } from "./v2-client";
 
 /**
- * `GET /v2/apps`: the apps that can be connected, for Add item. The answer
+ * `GET /v2/apps`: the apps that can be connected, for Add service. The answer
  * says what an app is and whether its sign-in can start. It carries no
  * setting of the server and nothing of another organization.
  */

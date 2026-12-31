@@ -14,7 +14,15 @@ vi.mock("@/lib/api-fetch", () => ({
   apiFetch: (path: string, init?: RequestInit) => apiFetch(path, init),
 }));
 
-const { ApiError, apiPost, refusal, refusalMessage } = await import("./client");
+const {
+  ApiError,
+  apiDelete,
+  apiGet,
+  apiPost,
+  refusal,
+  refusalMessage,
+  vaultScope,
+} = await import("./client");
 
 beforeEach(() => {
   apiFetch.mockReset();
@@ -75,4 +83,60 @@ describe("the JSON verbs", () => {
     expect(error).toBeInstanceOf(ApiError);
     expect(error).toMatchObject({ status: 409 });
   });
+
+  it("apiGet reads the answer, passes its init on, and throws a refusal with its status", async () => {
+    apiFetch.mockResolvedValueOnce(new Response('{"a":1}'));
+    const init = { headers: { "X-Workspace-Id": "vault-1" } };
+    await expect(apiGet("/v1/example", init)).resolves.toEqual({ a: 1 });
+    expect(apiFetch).toHaveBeenCalledWith("/v1/example", init);
+
+    apiFetch.mockResolvedValueOnce(
+      new Response('{"error":"Not yours"}', { status: 403 }),
+    );
+    const error = await apiGet("/v1/example").catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error).toMatchObject({ status: 403, message: "Not yours" });
+  });
+
+  it("apiDelete sends the method and nothing else, and reads no answer", async () => {
+    apiFetch.mockResolvedValue(new Response(null, { status: 204 }));
+    await expect(apiDelete("/v1/example")).resolves.toBeUndefined();
+    expect(apiFetch.mock.calls).toEqual([
+      ["/v1/example", { method: "DELETE" }],
+    ]);
+  });
+
+  it("apiPost sends the body as JSON, with the method and nothing else", async () => {
+    apiFetch.mockResolvedValue(new Response('{"ok":true}'));
+    await expect(apiPost("/v1/example", { plan: "team" })).resolves.toEqual({
+      ok: true,
+    });
+    expect(apiFetch.mock.calls).toEqual([
+      ["/v1/example", { method: "POST", body: '{"plan":"team"}' }],
+    ]);
+  });
+
+  it("apiDelete throws a refusal with its status", async () => {
+    apiFetch.mockResolvedValue(
+      new Response('{"error":{"message":"Still in use"}}', { status: 409 }),
+    );
+    const error = await apiDelete("/v1/example").catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error).toMatchObject({ status: 409, message: "Still in use" });
+  });
+});
+
+describe("vaultScope", () => {
+  it("names the vault in the header the API reads", () => {
+    expect(vaultScope("vault-1")).toEqual({
+      headers: { "X-Workspace-Id": "vault-1" },
+    });
+  });
+
+  it.each([[undefined], [""]])(
+    "sends no header for %j, so the call keeps the scope of its page",
+    (vaultId) => {
+      expect(vaultScope(vaultId)).toBeUndefined();
+    },
+  );
 });

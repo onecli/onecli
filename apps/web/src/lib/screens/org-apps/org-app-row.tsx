@@ -3,7 +3,7 @@ import { ChevronRight } from "lucide-react";
 import { Badge } from "@onecli/ui/components/badge";
 import type { OrgAppSummary } from "@/lib/api/v2-org-apps";
 import { orgAppPath } from "@/lib/navigation";
-import { AppIcon } from "@/lib/screens/add-item/app-icon";
+import { AppIcon } from "@/lib/screens/add-service/app-icon";
 import { appClient, clientWords } from "./org-app-words";
 
 export interface OrgAppRowProps {

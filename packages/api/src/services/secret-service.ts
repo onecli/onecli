@@ -1,20 +1,25 @@
 import { db, Prisma } from "@onecli/db";
 import { getCrypto } from "../providers";
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { ownerOrgId, scopedOwner } from "../lib/ciphertext-owners";
 import {
   keyFenceOf,
   lockKeyInTx,
   versionConfigOf,
   writeVersionInTx,
-} from "./item-version-service";
+} from "./service-version-service";
 import { ServiceError } from "./errors";
-import { attachLlmKeyToKeylessAgents } from "./llm-autoattach-service";
+import { withAuditTx } from "./audit-service";
+import type { AuditParams } from "./audit-service";
+import { sourceColumns } from "./key-source-service";
+import { sourceMetadata, valueMetadata } from "./key-metadata";
+import { allowLlmKeyOnKeylessVault } from "./llm-key-vault-allow";
+import { wakeAfterNewValue } from "./llm-key-rest-service";
 import { isLlmProviderId } from "../llm/registry";
 import type { TenantScope } from "./tenant-scope";
 import { scopeWhere, scopeCreate, scopeOwnership } from "./tenant-scope";
 import {
-  detectAnthropicAuthMode,
   detectOpenaiAuthMode,
   isHeaderInjection,
   isParamInjection,
@@ -23,8 +28,9 @@ import {
   isPathSafeValue,
   isPathTemplateInjection,
   parseOpenaiAuthJson,
-  parseOpenaiOAuthJson,
   type CreateSecretInput,
+  type SecretCreate,
+  type SecretUpdate,
   type UpdateSecretInput,
 } from "../validations/secret";
 
@@ -92,20 +98,15 @@ const buildInjectionConfig = (
 };
 
 // A path-injected secret is substituted into the URL path verbatim, so an inline
-// value containing a path-structural char would reshape the request. 1Password
-// values are resolved at request time and guarded by the gateway, so only inline
-// values are checked here; the gateway's `is_path_safe` is the authoritative guard.
+// value containing a path-structural char would reshape the request. A value
+// from a source is read at request time and guarded by the gateway, so only
+// inline values are checked here; the gateway's `is_path_safe` is the
+// authoritative guard.
 const assertPathValueSafe = (
   config: CreateSecretInput["injectionConfig"],
-  valueSource: string | undefined,
   value: string | undefined,
 ): void => {
-  if (
-    isPathInjection(config) &&
-    valueSource !== "onepassword" &&
-    value &&
-    !isPathSafeValue(value.trim())
-  ) {
+  if (isPathInjection(config) && value && !isPathSafeValue(value.trim())) {
     throw new ServiceError(
       "BAD_REQUEST",
       "Secret value can't contain / ? # % whitespace or control characters when injected into the URL path",
@@ -113,37 +114,14 @@ const assertPathValueSafe = (
   }
 };
 
-const buildMetadata = (
-  type: string,
-  value: string,
-): Prisma.InputJsonValue | typeof Prisma.JsonNull => {
-  if (type === "anthropic") {
-    return {
-      authMode: detectAnthropicAuthMode(value) ?? "api-key",
-    } as Prisma.InputJsonValue;
+/** A source needs a vault: the gateway reads it through the key's own. */
+const assertSourceInVault = (scope: { workspaceId?: string | null }) => {
+  if (!scope.workspaceId) {
+    throw new ServiceError(
+      "BAD_REQUEST",
+      "A secret manager can give the value of a key in a vault only",
+    );
   }
-  if (type === "openai") {
-    const authMode = detectOpenaiAuthMode(value);
-    const parsed = authMode === "oauth" ? parseOpenaiOAuthJson(value) : null;
-    return {
-      authMode,
-      ...(parsed ? { accountId: parsed.tokens.account_id ?? null } : {}),
-    } as Prisma.InputJsonValue;
-  }
-  return Prisma.JsonNull;
-};
-
-const buildOnePasswordMetadata = (
-  type: string,
-  opDisplay: CreateSecretInput["opDisplay"],
-): Prisma.InputJsonValue | typeof Prisma.JsonNull => {
-  const meta: Record<string, unknown> = {};
-  // LLM keys resolved from 1Password are always API-key mode (no value to inspect, no OAuth).
-  if (type === "anthropic" || type === "openai") meta.authMode = "api-key";
-  if (opDisplay) meta.opDisplay = opDisplay;
-  return Object.keys(meta).length > 0
-    ? (meta as Prisma.InputJsonValue)
-    : Prisma.JsonNull;
 };
 
 export type { CreateSecretInput, UpdateSecretInput };
@@ -240,8 +218,7 @@ export const listSecrets = async (scope: TenantScope) => {
         // hostPattern is typically bare ("api.anthropic.com") while the log
         // stores the CONNECT authority verbatim — usually "host:443", but the
         // port varies and the case is whatever the client sent. Match any
-        // port, case-insensitively (house precedent for this column:
-        // request-log-service.ts).
+        // port, case-insensitively.
         const hostWhere = {
           OR: [
             { host: { equals: host, mode: "insensitive" as const } },
@@ -296,51 +273,40 @@ export const listSecrets = async (scope: TenantScope) => {
 };
 
 /**
- * Hand a newly created WORKSPACE LLM key to the agents that can reach no key
- * at all (`llm-autoattach-service`), applied to BOTH creation arms (inline
- * and 1Password). A second key would re-point an agent's provider, so an
- * agent that has one is skipped.
- *
- * A CUSTOM (generic) secret is granted to no agent: the user picks who gets
- * it (the workspace's "choose agents" window, or the agent page that created
- * it, which attaches it to that agent explicitly).
- *
- * Workspace scope only. An ORG-level secret is reachable by every workspace in
- * the org, and quietly granting it across all of them is a widening nobody
- * asked for; org secrets stay an explicit attach.
- *
- * Best-effort by contract: the secret is already created, and a convenience
- * grant must never turn that into a failed request.
+ * Allows a newly created vault LLM key on its vault when the vault reaches
+ * no LLM key yet (`llm-key-vault-allow`), for both creation arms (inline
+ * and 1Password). A custom key and an organization's key are never allowed
+ * by themselves. Best-effort: the key is already created.
  */
-const attachNewLlmKey = async (
+const allowNewLlmKey = async (
   scope: TenantScope,
   secret: { id: string; type: string },
   userId: string | null,
-): Promise<string[]> => {
-  if (!scope.workspaceId || !isLlmProviderId(secret.type)) return [];
-  const { agentIds } = await attachLlmKeyToKeylessAgents(
+): Promise<boolean> => {
+  if (!scope.workspaceId || !isLlmProviderId(secret.type)) return false;
+  const { allowed } = await allowLlmKeyOnKeylessVault(
     scope.workspaceId,
     secret.id,
     userId,
-  ).catch(() => ({ agentIds: [] as string[] }));
-  return agentIds;
+  );
+  return allowed;
 };
 
 /**
  * Checks a new secret and builds its row: the name, host, injection config
  * and, for an inline value, its ciphertext. No write. `createSecret` and the
- * `/v2` item create (which writes the row and its permission in one
+ * `/v2` service create (which writes the row and its permission in one
  * transaction) both build it here, so the two can never check differently.
  * `preview` is the masked form the `/v1` answer shows; it is never stored.
  */
 export const buildSecretCreate = async (
   scope: Parameters<typeof scopeCreate>[0],
-  input: CreateSecretInput,
+  input: SecretCreate,
 ): Promise<{
   data: Prisma.SecretUncheckedCreateInput;
   preview: string | null;
-  /** The value as given, for its first version. Null for a 1Password
-   *  reference. In memory only: never returned to a client. */
+  /** The value as given, for its first version. Null for a value read
+   *  from a source. In memory only: never returned to a client. */
   plaintext: string | null;
 }> => {
   const name = input.name.trim();
@@ -366,7 +332,7 @@ export const buildSecretCreate = async (
         "Header name, parameter name, or URL path template is required for generic secrets",
       );
     }
-    assertPathValueSafe(config, input.valueSource, input.value);
+    assertPathValueSafe(config, input.value);
   }
 
   const pathPattern = input.pathPattern?.trim() || null;
@@ -375,26 +341,12 @@ export const buildSecretCreate = async (
       ? buildInjectionConfig(input.injectionConfig)
       : Prisma.JsonNull;
 
-  // Default to "inline" so existing callers and API clients that omit
-  // valueSource keep storing the value in Postgres exactly as before.
-  const valueSource = input.valueSource ?? "inline";
-
-  // ── Value resolved from 1Password at request time (nothing stored in PG) ──
-  if (valueSource === "onepassword") {
-    // 1Password connections are per-workspace: the gateway resolves op:// refs via
-    // the requesting agent's workspace connection. An org-scoped secret
-    // has no single workspace, so its value would silently fail to resolve —
-    // reject it here instead of creating a secret that can never inject.
-    if (!scope.workspaceId) {
-      throw new ServiceError(
-        "BAD_REQUEST",
-        "1Password is only available for workspace-scoped secrets",
-      );
-    }
-    if (!input.opRef) {
-      throw new ServiceError("BAD_REQUEST", "Select a 1Password field");
-    }
-    // LLM keys from 1Password are treated as plain API keys on their fixed host.
+  // ── Value read from a source at request time (nothing stored in PG) ──
+  if (input.source) {
+    // The gateway reads it through the key's own vault: a key of the
+    // organization has none, so it would never get a value.
+    assertSourceInVault(scope);
+    // An LLM key read from a source is a plain API key on its fixed host.
     if (input.type === "anthropic") hostPattern = "api.anthropic.com";
     if (input.type === "openai") hostPattern = "api.openai.com";
 
@@ -402,13 +354,12 @@ export const buildSecretCreate = async (
       data: {
         name,
         type: input.type,
-        valueSource: "onepassword",
+        ...sourceColumns(input.source),
         encryptedValue: null,
-        opRef: input.opRef,
         hostPattern,
         pathPattern,
         injectionConfig,
-        metadata: buildOnePasswordMetadata(input.type, input.opDisplay),
+        metadata: sourceMetadata(input.type, input.source.label ?? null),
         ...scopeCreate(scope),
       },
       preview: null,
@@ -434,7 +385,7 @@ export const buildSecretCreate = async (
       id,
       name,
       type: input.type,
-      valueSource: "inline",
+      ...sourceColumns(null),
       encryptedValue: await getCrypto().encrypt(
         value,
         await scopedOwner("secret", scope, id),
@@ -442,7 +393,7 @@ export const buildSecretCreate = async (
       hostPattern,
       pathPattern,
       injectionConfig,
-      metadata: buildMetadata(input.type, value),
+      metadata: valueMetadata(input.type, value),
       ...scopeCreate(scope),
     },
     preview: buildPreview(value),
@@ -463,8 +414,9 @@ const createdSecretSelect = {
 
 export const createSecret = async (
   scope: TenantScope,
-  input: CreateSecretInput,
-  /** Who to record as the grantor of an auto-attached LLM key grant. */
+  input: SecretCreate,
+  /** Who made it: recorded on the permission a new LLM key gets when it
+   *  is allowed on a vault that had no LLM key. */
   userId: string | null = null,
 ) => {
   const { data, preview, plaintext } = await buildSecretCreate(scope, input);
@@ -487,14 +439,15 @@ export const createSecret = async (
   return {
     ...secret,
     ...(preview === null ? {} : { preview }),
-    attachedAgents: await attachNewLlmKey(scope, secret, userId),
+    allowedOnVault: await allowNewLlmKey(scope, secret, userId),
   };
 };
 
 /**
  * Deletes a key. A vault (workspace) key is deleted softly: it leaves every
  * read at once and stays restorable until the daily job destroys it. An
- * organization key (deprecated) has no restore, so it goes at once.
+ * organization key (a shared service, where the build has them) has no
+ * restore, so it goes at once.
  */
 export const deleteSecret = async (scope: TenantScope, secretId: string) => {
   const where = { ...scopeOwnership(scope, secretId), deletedAt: null };
@@ -506,16 +459,36 @@ export const deleteSecret = async (scope: TenantScope, secretId: string) => {
 };
 
 /**
- * Whether an update sets a new value (an inline value, or a 1Password
+ * Whether an update sets a new value (an inline value, or a source's
  * reference): a rotation, audited as `rotate`, which moves `rotated_at`.
  */
-export const isRotation = (input: UpdateSecretInput): boolean =>
-  input.valueSource === "onepassword" || input.value !== undefined;
+export const isRotation = (input: SecretUpdate): boolean =>
+  input.source !== undefined || input.value !== undefined;
+
+/** The fields that say where a key is sent. */
+const DESTINATION_FIELDS = [
+  "hostPattern",
+  "pathPattern",
+  "injectionConfig",
+] as const;
+
+/**
+ * The refusal of a change to where a key is sent that keeps its value. A
+ * value is given for one destination: a new host, path or injection asks
+ * for the value (or the source's reference) again in the same request, so
+ * whoever may edit a key cannot send a value they never held somewhere
+ * else.
+ */
+const destinationNeedsValue = (): ServiceError =>
+  new ServiceError(
+    "UNPROCESSABLE",
+    "Changing where a key is sent needs its value again. Send the value, or the source's reference, in the same request.",
+  );
 
 export const updateSecret = async (
   scope: TenantScope,
   secretId: string,
-  input: UpdateSecretInput,
+  input: SecretUpdate,
   opts: {
     /** Who set it, recorded on the version a new value writes. */
     userId?: string | null;
@@ -529,11 +502,25 @@ export const updateSecret = async (
       metadata: Prisma.InputJsonObject;
       refreshCiphertext: string;
     };
+    /**
+     * The write's audit row, written in the write's own transaction
+     * (`withAuditTx`): no row, no write. The read and the checks above it
+     * run before the transaction opens.
+     */
+    audit?: () => AuditParams;
   } = {},
 ) => {
   const secret = await db.secret.findFirst({
     where: { ...scopeOwnership(scope, secretId), deletedAt: null },
-    select: { id: true, type: true, organizationId: true, workspaceId: true },
+    select: {
+      id: true,
+      type: true,
+      organizationId: true,
+      workspaceId: true,
+      hostPattern: true,
+      pathPattern: true,
+      injectionConfig: true,
+    },
   });
 
   if (!secret) throw new ServiceError("NOT_FOUND", "Secret not found");
@@ -548,26 +535,17 @@ export const updateSecret = async (
     data.name = name;
   }
 
-  if (input.valueSource === "onepassword") {
-    // Switch to / update a value resolved from 1Password. Per-workspace only, as in
-    // createSecret: the gateway resolves op:// refs via the agent's workspace
-    // connection, so org scope has no connection to resolve through.
-    if (!scope.workspaceId) {
-      throw new ServiceError(
-        "BAD_REQUEST",
-        "1Password is only available for workspace-scoped secrets",
-      );
-    }
-    if (!input.opRef)
-      throw new ServiceError("BAD_REQUEST", "Select a 1Password field");
-    data.valueSource = "onepassword";
+  if (input.source) {
+    // Switch to, or re-point, a value read from a source. A key in a vault
+    // only, as in buildSecretCreate.
+    assertSourceInVault(scope);
+    Object.assign(data, sourceColumns(input.source));
     data.encryptedValue = null;
-    data.opRef = input.opRef;
     data.rotatedAt = new Date();
     newValue = { plaintext: null };
     if (secret.type === "anthropic") data.hostPattern = "api.anthropic.com";
     if (secret.type === "openai") data.hostPattern = "api.openai.com";
-    data.metadata = buildOnePasswordMetadata(secret.type, input.opDisplay);
+    data.metadata = sourceMetadata(secret.type, input.source.label ?? null);
   } else if (input.value !== undefined) {
     let value = input.value.trim();
     if (!value)
@@ -579,24 +557,21 @@ export const updateSecret = async (
       data.hostPattern = normalized.hostPattern;
     }
 
-    data.valueSource = "inline";
+    Object.assign(data, sourceColumns(null));
     data.encryptedValue = await getCrypto().encrypt(
       value,
       await scopedOwner("secret", secret, secret.id),
     );
-    data.opRef = null;
-    // A new value: the item was rotated now.
+    // A new value: the service was rotated now.
     data.rotatedAt = new Date();
     newValue = { plaintext: value };
-
-    if (secret.type === "anthropic" || secret.type === "openai") {
-      data.metadata = buildMetadata(secret.type, value);
-    }
+    // Also clears what a source left (its label).
+    data.metadata = valueMetadata(secret.type, value);
   }
 
   if (newValue) {
     // A sign-in's refresh token goes with the value it came with. Any other
-    // new value (pasted, from 1Password) leaves nothing to refresh, so the
+    // new value (pasted, from a source) leaves nothing to refresh, so the
     // job never puts the old account's token back over it.
     data.refreshCiphertext = opts.refreshed?.refreshCiphertext ?? null;
     if (opts.refreshed) data.metadata = opts.refreshed.metadata;
@@ -606,16 +581,29 @@ export const updateSecret = async (
     const hostPattern = input.hostPattern.trim();
     if (!hostPattern)
       throw new ServiceError("BAD_REQUEST", "Host pattern is required");
+    if (!newValue && hostPattern !== secret.hostPattern) {
+      throw destinationNeedsValue();
+    }
     data.hostPattern = hostPattern;
   }
 
   if (input.pathPattern !== undefined) {
-    data.pathPattern = input.pathPattern?.trim() || null;
+    const pathPattern = input.pathPattern?.trim() || null;
+    if (!newValue && pathPattern !== secret.pathPattern) {
+      throw destinationNeedsValue();
+    }
+    data.pathPattern = pathPattern;
   }
 
   if (input.injectionConfig !== undefined && secret.type === "generic") {
-    data.injectionConfig = buildInjectionConfig(input.injectionConfig);
-    assertPathValueSafe(input.injectionConfig, input.valueSource, input.value);
+    const injectionConfig = buildInjectionConfig(input.injectionConfig);
+    const unchanged =
+      injectionConfig === Prisma.JsonNull
+        ? secret.injectionConfig === null
+        : isDeepStrictEqual(injectionConfig, secret.injectionConfig);
+    if (!newValue && !unchanged) throw destinationNeedsValue();
+    data.injectionConfig = injectionConfig;
+    assertPathValueSafe(input.injectionConfig, input.value);
   }
 
   if (input.allowPlainHttp !== undefined) {
@@ -626,26 +614,43 @@ export const updateSecret = async (
     throw new ServiceError("BAD_REQUEST", "No fields to update");
   }
 
+  // With no value, the destination this update writes is the one read
+  // above, before the lock. It is checked again under the lock below.
+  const kept = DESTINATION_FIELDS.filter((field) => !newValue && field in data);
+
   // The read above ran outside the transaction. The lock checks again that
   // the key is still where `scope` says, so a key moved to another vault
   // since is not found, and this write never lands there.
   const fence = keyFenceOf(scope);
-  await db.$transaction(async (tx) => {
+  const write = async (tx: Prisma.TransactionClient) => {
     const current = await lockKeyInTx(tx, secretId, fence);
     if (current === null)
       throw new ServiceError("NOT_FOUND", "Secret not found");
     if (opts.ifVersion !== undefined && current !== opts.ifVersion) {
       throw new ServiceError(
         "CONFLICT",
-        `This item changed since you loaded it (now version ${current}). Reload and try again.`,
+        `This service changed since you loaded it (now version ${current}). Reload and try again.`,
       );
+    }
+    // A write that moved the key since the read (a new value with a new
+    // destination) would otherwise get its old destination back here, with
+    // the new value.
+    if (kept.length > 0) {
+      const now = await tx.secret.findFirst({
+        where: { ...scopeOwnership(scope, secretId), deletedAt: null },
+        select: { hostPattern: true, pathPattern: true, injectionConfig: true },
+      });
+      if (now === null) throw new ServiceError("NOT_FOUND", "Secret not found");
+      if (kept.some((field) => !isDeepStrictEqual(now[field], secret[field])))
+        throw destinationNeedsValue();
     }
     const after = await tx.secret.update({
       where: { id: secretId },
       data,
       select: {
         valueSource: true,
-        opRef: true,
+        sourceRef: true,
+        metadata: true,
         hostPattern: true,
         pathPattern: true,
         injectionConfig: true,
@@ -660,5 +665,11 @@ export const updateSecret = async (
         opts.userId ?? null,
       );
     }
-  });
+  };
+  await (opts.audit ? withAuditTx(write, opts.audit) : db.$transaction(write));
+  // Not after the refresh job's new value: it is the same sign-in, and the
+  // provider's word on it still stands.
+  if (newValue && !opts.refreshed) {
+    await wakeAfterNewValue(secret, secretId, secret.type);
+  }
 };

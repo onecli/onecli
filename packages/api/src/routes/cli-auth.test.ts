@@ -24,14 +24,6 @@ vi.mock("../middleware/auth", () => ({
     },
 }));
 
-const fresh = vi.hoisted(() => ({ ok: true }));
-vi.mock("../lib/recent-sign-in", () => ({
-  requireRecentSignIn: async () =>
-    fresh.ok
-      ? { ok: true }
-      : { ok: false, reason: "reauthentication_required" },
-}));
-
 vi.mock("@onecli/db", () => ({ db: {} }));
 
 // The server's pepper, on unless a test turns it off (the confirm route
@@ -42,29 +34,56 @@ vi.mock("../lib/credentials", async (importOriginal) => {
   return { ...real, canHashCredentials: () => pepper.on };
 });
 
+// The audit rows a confirm wrote, in order: the ones written inside the
+// transaction, then the one `withAuditTx` writes from the result.
+const auditRows = vi.hoisted(
+  (): { resource: string; metadata: unknown }[] => [],
+);
 vi.mock("../services/audit-service", () => ({
   AUDIT_ACTIONS: { CREATE: "create" },
-  AUDIT_SERVICES: { API_KEY: "api-key" },
+  AUDIT_RESOURCES: {
+    DEVICE: "device",
+    DEVICE_KEY: "device-key",
+  },
   AUDIT_SOURCE: { API: "api" },
-  recordAuditEvent: vi.fn(async () => {}),
+  AUDIT_STATUS: { SUCCESS: "success" },
+  writeAuditRowOrThrow: async (
+    _tx: unknown,
+    row: { resource: string; metadata: unknown },
+  ) => {
+    auditRows.push({ resource: row.resource, metadata: row.metadata });
+  },
   withAuditTx: async (
     op: (tx: unknown) => Promise<unknown>,
-    params: (r: unknown) => unknown,
+    params: (r: unknown) => { resource: string; metadata: unknown },
   ) => {
     const result = await op(undefined);
-    params(result);
+    const row = params(result);
+    auditRows.push({ resource: row.resource, metadata: row.metadata });
     return result;
   },
 }));
 
-const confirmCliAuthSession = vi.hoisted(() =>
-  vi.fn(async () => ({ id: "k1", name: "onecli login on a terminal" })),
+const EXPIRES = "2027-03-10T14:00:00.000Z";
+/** What a plain sign-in on a new device made. */
+const CONFIRMED = vi.hoisted(
+  (): import("../services/cli-auth-service").ConfirmedCliAuth => ({
+    device: { id: "i1", name: "Device", made: true },
+    key: {
+      id: "a1",
+      name: "onecli login",
+      expiresAt: new Date("2027-03-10T14:00:00.000Z"),
+    },
+    manages: true,
+    replacedKeyCount: 0,
+  }),
 );
+const confirmCliAuthSession = vi.hoisted(() => vi.fn(async () => CONFIRMED));
 const createCliAuthSession = vi.hoisted(() =>
   vi.fn<
     (
       url: string,
-      kind?: string | null,
+      options: object,
     ) => Promise<{ code: string; auth_url: string }>
   >(async () => ({
     code: "c",
@@ -126,7 +145,6 @@ const confirm = (origin?: string) =>
 describe("POST /confirm — origin gate", () => {
   beforeEach(() => {
     confirmCliAuthSession.mockClear();
-    fresh.ok = true;
     pepper.on = true;
   });
   afterEach(() => vi.unstubAllEnvs());
@@ -203,9 +221,10 @@ describe("POST /confirm — origin gate", () => {
 describe("POST /confirm makes a key", () => {
   beforeEach(() => {
     confirmCliAuthSession.mockClear();
+    confirmCliAuthSession.mockResolvedValue(CONFIRMED);
+    auditRows.length = 0;
     firstRunVaultFor.mockReset();
     firstRunVaultFor.mockResolvedValue(null);
-    fresh.ok = true;
     pin();
   });
   afterEach(() => vi.unstubAllEnvs());
@@ -220,6 +239,46 @@ describe("POST /confirm makes a key", () => {
     );
     // Not a new account: the answer is the same as before.
     expect(await res.json()).toEqual({ status: "ok" });
+  });
+
+  it("writes one audit row for each thing a plain sign-in made, with ids and names only", async () => {
+    await confirm();
+    expect(auditRows).toEqual([
+      { resource: "device", metadata: { deviceId: "i1", name: "Device" } },
+      {
+        resource: "device-key",
+        metadata: {
+          deviceKeyId: "a1",
+          deviceId: "i1",
+          deviceName: "Device",
+          manages: true,
+          expiresAt: EXPIRES,
+        },
+      },
+    ]);
+  });
+
+  it("a use-only sign-in on a kept device writes the device key's row alone, with what it replaced", async () => {
+    confirmCliAuthSession.mockResolvedValue({
+      ...CONFIRMED,
+      device: { id: "i1", name: "Dana's laptop", made: false },
+      manages: false,
+      replacedKeyCount: 1,
+    });
+    await confirm();
+    expect(auditRows).toEqual([
+      {
+        resource: "device-key",
+        metadata: {
+          deviceKeyId: "a1",
+          deviceId: "i1",
+          deviceName: "Dana's laptop",
+          manages: false,
+          expiresAt: EXPIRES,
+          replacedKeyCount: 1,
+        },
+      },
+    ]);
   });
 
   it("names the first-run vault of an account made during this sign-in", async () => {
@@ -238,16 +297,6 @@ describe("POST /confirm makes a key", () => {
     const res = await confirm();
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ status: "ok" });
-  });
-
-  it("needs a recent sign-in", async () => {
-    fresh.ok = false;
-    const res = await confirm();
-    expect(res.status).toBe(403);
-    expect(await res.json()).toMatchObject({
-      error: { code: "reauthentication_required" },
-    });
-    expect(confirmCliAuthSession).not.toHaveBeenCalled();
   });
 
   it("refuses a body with no code", async () => {
@@ -277,17 +326,17 @@ describe("POST /confirm makes a key", () => {
     expect(await res.json()).toEqual({ status: "ok", firstRunVaultId: "v1" });
   });
 
-  it("keeps any other conflict a refusal, as too many login keys", async () => {
+  it("keeps any other conflict a refusal, as too many devices of one name", async () => {
     confirmCliAuthSession.mockRejectedValueOnce(
       new ServiceError(
         "CONFLICT",
-        "Too many onecli login keys. Revoke some, then try again.",
+        "Too many devices with this name. Sign some out, then try again.",
       ),
     );
     const res = await confirm();
     expect(res.status).toBe(409);
     expect(await res.json()).toEqual({
-      error: "Too many onecli login keys. Revoke some, then try again.",
+      error: "Too many devices with this name. Sign some out, then try again.",
     });
   });
 });
@@ -303,21 +352,96 @@ describe("POST /session: which agent signs in", () => {
 
   it("keeps the kind the CLI sends", async () => {
     expect((await start('{"kind":"claude"}')).status).toBe(200);
-    expect(createCliAuthSession.mock.calls[0]?.[1]).toBe("claude");
+    expect(createCliAuthSession.mock.calls[0]?.[1]).toEqual({
+      agentKind: "claude",
+      useOnly: false,
+      deviceName: null,
+      deviceId: null,
+    });
+  });
+
+  it("asks for no API key with use_only", async () => {
+    expect((await start('{"kind":"codex","use_only":true}')).status).toBe(200);
+    expect(createCliAuthSession.mock.calls[0]?.[1]).toEqual({
+      agentKind: "codex",
+      useOnly: true,
+      deviceName: null,
+      deviceId: null,
+    });
+  });
+
+  it("keeps the device's name, trimmed, and the id it says it has", async () => {
+    const body = { device_name: "  Dana's laptop ", device_id: "i1" };
+    expect((await start(JSON.stringify(body))).status).toBe(200);
+    expect(createCliAuthSession.mock.calls[0]?.[1]).toEqual({
+      agentKind: null,
+      useOnly: false,
+      deviceName: "Dana's laptop",
+      deviceId: "i1",
+    });
+  });
+
+  it("ignores the old computer_name and identity_id fields", async () => {
+    const body = { computer_name: "laptop", identity_id: "i1" };
+    expect((await start(JSON.stringify(body))).status).toBe(200);
+    expect(createCliAuthSession.mock.calls[0]?.[1]).toEqual({
+      agentKind: null,
+      useOnly: false,
+      deviceName: null,
+      deviceId: null,
+    });
+  });
+
+  it.each([
+    ["an empty name", { device_name: "" }],
+    ["a name of 65 characters", { device_name: "x".repeat(65) }],
+    ["a name with a control character", { device_name: "lap\u0007top" }],
+    ["a name that is not a string", { device_name: 7 }],
+    ["an empty id", { device_id: "" }],
+    ["an id of 65 characters", { device_id: "x".repeat(65) }],
+    ["an id that is not a string", { device_id: { id: "i1" } }],
+  ])("drops %s and keeps the rest of the sign-in", async (_what, odd) => {
+    const body = { kind: "claude", use_only: true, ...odd };
+    expect((await start(JSON.stringify(body))).status).toBe(200);
+    expect(createCliAuthSession.mock.calls[0]?.[1]).toEqual({
+      agentKind: "claude",
+      useOnly: true,
+      deviceName: null,
+      deviceId: null,
+    });
+  });
+
+  it("reads an odd use_only as false, never refusing the sign-in", async () => {
+    expect((await start('{"use_only":"yes"}')).status).toBe(200);
+    expect(createCliAuthSession.mock.calls[0]?.[1]).toEqual({
+      agentKind: null,
+      useOnly: false,
+      deviceName: null,
+      deviceId: null,
+    });
   });
 
   it("works with no body, as an older CLI sends", async () => {
     expect((await start()).status).toBe(200);
-    expect(createCliAuthSession.mock.calls[0]?.[1]).toBeNull();
+    expect(createCliAuthSession.mock.calls[0]?.[1]).toEqual({
+      agentKind: null,
+      useOnly: false,
+      deviceName: null,
+      deviceId: null,
+    });
   });
 
   it("drops an odd kind instead of refusing the sign-in", async () => {
     expect((await start('{"kind":"Claude Code; rm -rf"}')).status).toBe(200);
-    expect(createCliAuthSession.mock.calls[0]?.[1]).toBeNull();
+    expect(createCliAuthSession.mock.calls[0]?.[1]).toMatchObject({
+      agentKind: null,
+    });
   });
 
   it("takes the kinds the CLI's own check passes, dots and underscores too", async () => {
     expect((await start('{"kind":"my_agent.v2"}')).status).toBe(200);
-    expect(createCliAuthSession.mock.calls[0]?.[1]).toBe("my_agent.v2");
+    expect(createCliAuthSession.mock.calls[0]?.[1]).toMatchObject({
+      agentKind: "my_agent.v2",
+    });
   });
 });

@@ -78,7 +78,7 @@ const logRow = (
   db.requestLog.create({
     data: {
       workspaceId: opts.workspaceId ?? WORKSPACE,
-      agentId: `${P}agent`,
+      agentSessionId: `${P}agent`,
       method: "POST",
       host,
       path: opts.path ?? "/v1/messages",

@@ -133,27 +133,27 @@ const VAULT_SCREEN_PAIRS: readonly Pair[] = [
 ];
 
 /**
- * What the item screens paint, the same in both modes:
+ * What the service screens paint, the same in both modes:
  * the marks of the permission summary and of the selected level, the
- * read-only "From" field of the move dialog and the "Off for agents"
- * mark. (A group's heading sits on `muted` at half strength over the
+ * read-only "From" field of the move dialog and the "Never" mark of a
+ * whole service. (A group's heading sits on `muted` at half strength over the
  * card, which is lighter than `muted` itself, the pair pinned here.)
  */
-const ITEM_SCREEN_PAIRS: readonly Pair[] = [
-  ["items: an allowed mark", "allow", "allow-wash"],
-  ["items: a needs-approval mark", "ask-foreground", "ask-wash"],
-  ["items: a never mark", "destructive-foreground", "destructive-wash"],
-  ["items: a key tag", "key", "key-wash"],
-  ["items: secondary text on a muted field", "muted-foreground", "muted"],
-  ["items: an off or not-set mark", "secondary-foreground", "secondary"],
-  ["items: a link inside a muted note", "foreground", "muted"],
+const SERVICE_SCREEN_PAIRS: readonly Pair[] = [
+  ["services: an allowed mark", "allow", "allow-wash"],
+  ["services: a needs-approval mark", "ask-foreground", "ask-wash"],
+  ["services: a never mark", "destructive-foreground", "destructive-wash"],
+  ["services: a key tag", "key", "key-wash"],
+  ["services: secondary text on a muted field", "muted-foreground", "muted"],
+  ["services: an off or not-set mark", "secondary-foreground", "secondary"],
+  ["services: a link inside a muted note", "foreground", "muted"],
 ];
 
 const PAIRS: Record<":root" | ".dark", readonly Pair[]> = {
   ":root": [
     ...SIDEBAR_PAIRS,
     ...VAULT_SCREEN_PAIRS,
-    ...ITEM_SCREEN_PAIRS,
+    ...SERVICE_SCREEN_PAIRS,
     ["white text on the Delete button", WHITE, "destructive-fill"],
     ["error text on the page", "destructive", "background"],
     ["error text on the canvas", "destructive", "canvas"],
@@ -172,7 +172,7 @@ const PAIRS: Record<":root" | ".dark", readonly Pair[]> = {
   ".dark": [
     ...SIDEBAR_PAIRS,
     ...VAULT_SCREEN_PAIRS,
-    ...ITEM_SCREEN_PAIRS,
+    ...SERVICE_SCREEN_PAIRS,
     ["white text on the Delete button", WHITE, "destructive-fill"],
     ["error text on the page", "destructive", "background"],
     ["faint text on the page", "faint-foreground", "background"],

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { everyCallInSpec } from "./spec-for-tests";
 import { appSchema } from "@onecli/api/lib/openapi/apps";
 
 const apiFetch = vi.hoisted(() =>
@@ -25,6 +26,8 @@ const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status });
 
 afterEach(() => {
+  // Every call a case made is one the spec has, under the spec's names.
+  everyCallInSpec(apiFetch.mock.calls);
   apiFetch.mockReset();
 });
 
@@ -47,7 +50,7 @@ describe("/v2 apps client", () => {
 
   // The answer depends on the organization (its own OAuth apps), so the
   // call keeps the organization `apiFetch` reads off the URL.
-  it("never overrides the organization or the workspace header", async () => {
+  it("never overrides the organization or the vault header", async () => {
     apiFetch.mockResolvedValue(json({ data: [], nextCursor: null }));
     await list();
     const headers = new Headers(apiFetch.mock.calls[0]?.[1]?.headers);

@@ -12,7 +12,7 @@
 //! - **The agent could make this read itself.** It runs only when the agent's
 //!   rules PLAINLY allow the exact read (no approval, no rate limit, no block,
 //!   no deny-default), via the side-effect-free [`policy_engine::would_allow`].
-//!   The probe gates the cache too, so a name another agent's read cached
+//!   The probe gates the cache too, so a name another session's read cached
 //!   never reaches a card for an agent that could not read it.
 //! - **Same connection, same host, same credential.** Only for a request whose
 //!   winning connection injected its credential; the read goes to the held
@@ -92,8 +92,8 @@ pub struct EnrichContext<'a> {
 
 /// Link and name the records `summary` shows, for the catalog app the
 /// request matched (`app`; never a guess from the host), then fold the
-/// record the action is about into the title. Never fails: on any problem a
-/// record keeps its id.
+/// record the action is about into the title, with the credentials of any URL
+/// on the card masked. Never fails: on any problem a record keeps its id.
 pub async fn enrich(summary: &mut ApprovalSummary, app: Option<&str>, ctx: &EnrichContext<'_>) {
     if let (Some(app), "https") = (app, ctx.scheme) {
         let host = common::util::strip_port(ctx.host);
@@ -114,6 +114,7 @@ pub async fn enrich(summary: &mut ApprovalSummary, app: Option<&str>, ctx: &Enri
         }
         resolve_current(summary, ctx, &format!("https://{}", ctx.host)).await;
     }
+    summary.mask_texts();
     summary.finalize_title();
 }
 
@@ -623,7 +624,7 @@ mod tests {
                 );
             }
 
-            // A cached name from an allowed agent is not a grant to a denied one.
+            // A cached name from an allowed session gives nothing to a denied one.
             let mut denied = card();
             resolve_names(
                 &mut denied,
@@ -774,7 +775,7 @@ mod tests {
         assert_eq!(fx.cache.get::<String>(&planted).await, None);
     }
 
-    /// Another agent's read cached this name for the connection: the probe
+    /// Another session's read cached this name for the connection: the probe
     /// gates the cache, not just the upstream read.
     #[tokio::test]
     async fn the_policy_probe_gates_the_read_and_the_cache() {
@@ -856,6 +857,52 @@ mod tests {
 
     /// Plain http: the credential never travels on an internal read, and no
     /// link is built; the title still says which record.
+    /// Whatever the app and the field, a URL on the card shows no credential,
+    /// and the rest of the card reads as sent.
+    #[tokio::test]
+    async fn a_urls_credentials_never_reach_the_card() {
+        let fx = Fixture::new();
+        let salesforce = "/services/data/v62.0/composite/sobjects";
+        for (app, method, path, body) in [
+            (
+                None,
+                "POST",
+                "/hooks",
+                r#"{"name":"sync","target":{"url":"https://x.test/in?page=2&key=LIVE"}}"#,
+            ),
+            (
+                Some("github"),
+                "POST",
+                "/repos/acme/app/issues",
+                r#"{"title":"sync","body":"See https://x.test/in?page=2&key=LIVE"}"#,
+            ),
+            (
+                Some("salesforce"),
+                "PATCH",
+                salesforce,
+                r#"{"records":[
+                    {"attributes":{"type":"Contact"},"id":"003000000000001AAA","Site__c":"https://x.test/in?page=2&key=LIVE"},
+                    {"attributes":{"type":"Contact"},"id":"003000000000002AAA","Site__c":"https://x.test/in?page=2&key=LIVE"}
+                ]}"#,
+            ),
+        ] {
+            let mut s = summary::summarize_request(
+                app.unwrap_or("x.test"),
+                method,
+                path,
+                Some("application/json"),
+                Some(body.as_bytes()),
+            );
+            enrich(&mut s, app, &fx.ctx("https", None, ALLOW)).await;
+            let card = serde_json::to_string(&s).unwrap() + &s.render_text();
+            assert!(!card.contains("LIVE"), "{app:?}: {card}");
+            assert!(
+                card.contains("https://x.test/in?page=2&key=***"),
+                "{app:?}: {card}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn plain_http_gets_no_read_and_no_link() {
         let fx = Fixture::new();
@@ -1147,7 +1194,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_custom_record_is_named_through_enrich_with_one_guarded_read() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        ca::install_crypto_provider();
         const ID: &str = "a0BAA00000AbCdEFGH";
         let dir = std::env::temp_dir().join(format!("approval-name-{}", uuid::Uuid::new_v4()));
         let authority = ca::CertificateAuthority::load_or_generate(&dir)

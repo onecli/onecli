@@ -89,7 +89,7 @@ const logoOf = (org: string) =>
 
 const auditOf = (org: string) =>
   db.auditLog.findMany({
-    where: { organizationId: org, service: "organization" },
+    where: { organizationId: org, resource: "organization" },
     select: { action: true, userId: true, metadata: true },
     orderBy: { createdAt: "asc" },
   });
@@ -129,10 +129,6 @@ describe.skipIf(!PROOF_URL)("/v2/org/logo (real PostgreSQL)", () => {
           },
         },
         {
-          sessionFreshness: {
-            lastConfirmedAt: async () => new Date(Date.now() - 1_000),
-            confirm: async () => "unsupported",
-          },
           hooks: { accessCheck },
         },
       );

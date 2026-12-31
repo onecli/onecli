@@ -3,6 +3,8 @@ import { fileURLToPath } from "node:url";
 
 import { defineConfig } from "vitest/config";
 
+import { E2E_PEPPER } from "./src/pepper.js";
+
 // Two projects, one per binary. `tests/` runs the public gateway on the
 // in-memory stores. `private/` (absent from the open-source build) runs the
 // private build with every private feature switched on. The harness reads
@@ -54,6 +56,10 @@ export default defineConfig({
       // not read what the fixtures encrypted.
       EDITION: "onprem",
       NEXT_PUBLIC_EDITION: "onprem",
+      // The in-process API makes session tokens (`src/session.ts` starts
+      // sessions through its session service) under the pepper every
+      // spawned gateway checks them with.
+      CREDENTIAL_PEPPER_SECRET: E2E_PEPPER,
     },
     projects: projects.map(({ name, include, target }) => ({
       extends: true,

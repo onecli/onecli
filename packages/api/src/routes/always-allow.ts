@@ -20,14 +20,15 @@ const body = z
 /**
  * POST /v1/policy/always-allow {approvalIds}: a card's "Always allow" from
  * the dashboard. Approves these held requests AND moves each one's tool from
- * "needs approval" to "allowed" in the agent's connection grant. Workspace
+ * "needs approval" to "allowed" in the vault's permissions. Workspace
  * scope; org admins and owners only (any active member on a flat team).
  * 422 when it isn't offered for a request (it reaches another person, or
- * there is no single grant toggle to flip), deciding nothing.
+ * there is no single tool to move), deciding nothing.
  *
- * The auth middleware sits on this route alone: this router shares the
- * `/v1/policy` base with the retired workspace rule paths, whose 410
- * tombstones must keep answering without credentials.
+ * The auth middleware sits on this route itself: the `/v1/policy` base it
+ * is mounted on has none, as for the read-only reflections beside it.
+ * Without it the route would answer a caller nobody checked (the route's
+ * test pins the 401).
  */
 export const alwaysAllowRoutes = () => {
   const app = new Hono<ApiEnv>();

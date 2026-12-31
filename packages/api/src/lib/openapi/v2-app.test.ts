@@ -52,7 +52,7 @@ describe("/v2 in createApiApp", () => {
     const body: unknown = await missing.json();
     expect(body).toMatchObject({ error: { type: "invalid_request_error" } });
     expect(errorBodySchema.safeParse(body).success).toBe(false);
-    const unauthorized = await app.request("/v1/agents");
+    const unauthorized = await app.request("/v1/secrets");
     expect(unauthorized.status).toBe(401);
     expect(await unauthorized.json()).toEqual({
       error: {

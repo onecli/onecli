@@ -128,6 +128,19 @@ impl Signal {
     }
 }
 
+/// Test-only signal on a channel of its own, with the call that fires it.
+/// It never touches the process's signal, so firing it leaves every
+/// [`subscribe`]d connection alone, and tests in one binary do not see each
+/// other's. Not `#[cfg(test)]`: a dependency's test cfg is invisible to a
+/// dependent's test build. Hidden instead: test support, not API.
+#[doc(hidden)]
+pub fn test_signal() -> (Signal, impl FnOnce()) {
+    let (tx, rx) = watch::channel(false);
+    (Signal(rx), move || {
+        let _ = tx.send(true);
+    })
+}
+
 /// Keeps [`drain_connections`] waiting for as long as it is alive.
 pub struct TaskGuard {
     _tx: mpsc::Sender<()>,
@@ -235,6 +248,28 @@ mod tests {
             .map(|_| TaskGuard { _tx: tx.clone() })
             .collect::<Vec<_>>();
         ((tx, rx), guards)
+    }
+
+    /// Whether `signal` has fired, without waiting for it.
+    async fn fired(signal: &mut Signal) -> bool {
+        tokio::select! {
+            biased;
+            () = signal.wait() => true,
+            () = std::future::ready(()) => false,
+        }
+    }
+
+    /// The test signal fires alone: the process's own signal stays unfired.
+    #[tokio::test]
+    async fn a_test_signal_fires_without_the_process_signal() {
+        let (mut test, fire) = test_signal();
+        let mut process = subscribe();
+
+        assert!(!fired(&mut test).await);
+        fire();
+        assert!(fired(&mut test).await);
+        assert!(!fired(&mut process).await);
+        assert!(!*signal_tx().borrow());
     }
 
     #[tokio::test]

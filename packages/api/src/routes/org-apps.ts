@@ -30,7 +30,7 @@ import { flushGatewayCache } from "../lib/gateway-invalidate";
 import {
   withAudit,
   AUDIT_ACTIONS,
-  AUDIT_SERVICES,
+  AUDIT_RESOURCES,
   AUDIT_SOURCE,
 } from "../services/audit-service";
 
@@ -173,9 +173,12 @@ export const orgAppRoutes = () => {
         userId: authCtx.userId,
         userEmail: authCtx.userEmail,
         action: AUDIT_ACTIONS.UPDATE,
-        service: AUDIT_SERVICES.APP_CONFIG,
+        resource: AUDIT_RESOURCES.APP_CONFIG,
         source: AUDIT_SOURCE.API,
-        metadata: { provider, scope: "organization" },
+        metadata: {
+          provider,
+          scope: "organization",
+        },
       }),
     );
     return c.json({ success: true }, 201);
@@ -192,9 +195,12 @@ export const orgAppRoutes = () => {
         userId: authCtx.userId,
         userEmail: authCtx.userEmail,
         action: AUDIT_ACTIONS.DELETE,
-        service: AUDIT_SERVICES.APP_CONFIG,
+        resource: AUDIT_RESOURCES.APP_CONFIG,
         source: AUDIT_SOURCE.API,
-        metadata: { provider, scope: "organization" },
+        metadata: {
+          provider,
+          scope: "organization",
+        },
       }),
     );
     return c.body(null, 204);
@@ -224,7 +230,7 @@ export const orgAppRoutes = () => {
         userId: authCtx.userId,
         userEmail: authCtx.userEmail,
         action: AUDIT_ACTIONS.UPDATE,
-        service: AUDIT_SERVICES.APP_CONFIG,
+        resource: AUDIT_RESOURCES.APP_CONFIG,
         source: AUDIT_SOURCE.API,
         metadata: {
           provider,

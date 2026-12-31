@@ -1,4 +1,7 @@
-import { extractLabel } from "../lib/connection-display";
+import {
+  CONNECTED_WITH_METADATA_KEY,
+  extractLabel,
+} from "../lib/connection-display";
 import { logger } from "../lib/logger";
 import { ensureOrgAwsExternalId } from "../services/aws-external-id-service";
 import { ClientCredentialsExchangeError } from "./oauth/client-credentials";
@@ -15,9 +18,6 @@ export interface ConnectRequestBody {
   connectionId?: string;
   label?: string;
   method?: string;
-  /** The agent a workspace connect started from: a created or re-added
-   * connection is switched on for it (`agent-connect-grant-service`). */
-  agentId?: string;
 }
 
 /** Successful direct connect, with the resolved connection in either scope. */
@@ -26,7 +26,7 @@ export interface ConnectResponse {
   connectionId: string;
   /** Present only for a newly created connection, in either scope: the
    * dashboard takes it on from there (a vault's agent access, a shared
-   * item's vaults). A reconnect or a re-added account never carries it. */
+   * service's vaults). A reconnect or a re-added account never carries it. */
   connection?: { id: string; label: string | null };
 }
 
@@ -254,13 +254,23 @@ export const resolveConnectCredentials = async (
     }
 
     // A key that names no account (the provider has no identity call, or
-    // the key may not read it) is named after its app, so its item reads
+    // the key may not read it) is named after its app, so its service reads
     // "Cloudflare", not "API Key". The name is also its duplicate key: a
     // second unnamed key of the app replaces the first, a labelled one
     // stays apart.
     if (!extractLabel(metadata)) {
       metadata = { ...metadata, name: appDef.name };
     }
+  }
+
+  // Which form made it: an app can offer one beside its sign-in, so the app
+  // alone does not say. Only beside other metadata: a connect that sends
+  // none leaves a connection's metadata as it is (`reconnectConnection`).
+  if (metadata) {
+    metadata = {
+      ...metadata,
+      [CONNECTED_WITH_METADATA_KEY]: activeMethod.type,
+    };
   }
 
   return { ok: true, credentials, scopes, metadata, activeMethod, fields };

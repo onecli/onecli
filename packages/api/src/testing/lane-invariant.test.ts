@@ -51,11 +51,11 @@ import { createApiApp } from "../app";`;
   });
 
   it("a static import of anything else keeps the suite in both lanes", () => {
-    const source = `import { isBuildFeature } from "../lib/build-feature-labels";\n${pinInBeforeAll}`;
+    const source = `import { parseEdition } from "../lib/edition";\n${pinInBeforeAll}`;
     expect(classifyPgSuite(source)).toEqual({
       invariant: false,
       reason: "static-import-before-pin",
-      imports: ["../lib/build-feature-labels"],
+      imports: ["../lib/edition"],
     });
   });
 

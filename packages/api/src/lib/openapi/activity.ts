@@ -3,6 +3,8 @@ import type { OpenAPIHono } from "@hono/zod-openapi";
 import type { ApiEnv } from "../../types";
 import {
   ACTIVITY_RESULTS,
+  ACTIVITY_SEARCH_MAX,
+  APPROVAL_OUTCOMES,
   listActivity,
 } from "../../services/vault-activity-service";
 import type { ActivityView } from "../../services/vault-activity-service";
@@ -22,9 +24,9 @@ export const activitySchema = z
     id: z.string(),
     createdAt: z.string().openapi({ description: "ISO 8601." }),
     vaultId: z.string(),
-    agentId: z.string(),
-    agentName: z.string().nullable().openapi({
-      description: "null: the agent was removed since.",
+    sessionId: z.string(),
+    sessionName: z.string().nullable().openapi({
+      description: "null: the session was deleted since.",
     }),
     method: z.string(),
     host: z.string(),
@@ -42,12 +44,32 @@ export const activitySchema = z
       description:
         "What the rules did with the request. null: an older row, written before this was kept.",
     }),
-    itemIds: z.array(z.string()).openapi({
-      description: "The items the request used. Ids only.",
-    }),
-    items: z.array(z.object({ id: z.string(), name: z.string() })).openapi({
+    approval: z.enum(APPROVAL_OUTCOMES).nullable().openapi({
       description:
-        "The names of the request's items you can use now. An item you cannot use, or a deleted one, is left out.",
+        "How a request held for a person ended: approved (a person approved it: `status` says what came of the request), denied (a person denied it), expired (nobody answered in time) or cancelled (the agent cancelled the request, replaced it, or closed its connection while it waited: nothing was sent). null: the request was not held, it still waits, or how it ended is not known.",
+    }),
+    answeredBy: z
+      .object({
+        person: z.string().nullable().openapi({
+          description:
+            "The name of who answered, or their email. null: they were removed from the organization, or their account is gone.",
+        }),
+        left: z.boolean().openapi({
+          description:
+            "true: the person who answered is no longer an active member.",
+        }),
+      })
+      .nullable()
+      .openapi({
+        description:
+          "Who approved or denied a request held for a person. An answer given with an API key names the key's owner, and a request let through by an approved command names who approved the command. null: approval is neither approved nor denied, or who answered is not known. Never a person's id.",
+      }),
+    serviceIds: z.array(z.string()).openapi({
+      description: "The services the request used. Ids only.",
+    }),
+    services: z.array(z.object({ id: z.string(), name: z.string() })).openapi({
+      description:
+        "The names of the request's services you can use now. A service you cannot use, or a deleted one, is left out.",
     }),
   })
   .openapi("Activity");
@@ -60,22 +82,26 @@ export const activityQuerySchema = pageQuerySchema.extend({
   vault: z.string().min(1).max(64).optional().openapi({
     description: "Only requests on this vault.",
   }),
-  agent: z.string().min(1).max(64).optional().openapi({
-    description: "Only requests this agent made.",
+  session: z.string().min(1).max(64).optional().openapi({
+    description: "Only requests this agent session made.",
   }),
   result: z.enum(ACTIVITY_RESULTS).optional().openapi({
     description: "Only requests with this result.",
   }),
   from: instant("ISO 8601. Only requests at or after this."),
   to: instant("ISO 8601. Only requests at or before this."),
+  q: z.string().trim().min(1).max(ACTIVITY_SEARCH_MAX).optional().openapi({
+    description:
+      "Only requests whose host or path holds these words, or whose agent session's name does. Any case, read as text and never as a pattern.",
+  }),
 });
 
 const toWire = (row: ActivityView): z.infer<typeof activitySchema> => ({
   id: row.id,
   createdAt: row.createdAt.toISOString(),
   vaultId: row.vaultId,
-  agentId: row.agentId,
-  agentName: row.agentName,
+  sessionId: row.sessionId,
+  sessionName: row.sessionName,
   method: row.method,
   host: row.host,
   path: row.path,
@@ -83,8 +109,10 @@ const toWire = (row: ActivityView): z.infer<typeof activitySchema> => ({
   status: row.status,
   latencyMs: row.latencyMs,
   result: row.result,
-  itemIds: row.itemIds,
-  items: row.items.map(({ id, name }) => ({ id, name })),
+  approval: row.approval,
+  answeredBy: row.answeredBy,
+  serviceIds: row.serviceIds,
+  services: row.services.map(({ id, name }) => ({ id, name })),
 });
 
 export const listActivityRoute = v2Route({
@@ -115,20 +143,22 @@ export const registerActivityRoutes = (app: OpenAPIHono<ApiEnv>) => {
       organizationId: auth.organizationId,
       filters: {
         vault: query.vault,
-        agent: query.agent,
+        session: query.session,
         result: query.result,
         from: query.from,
         to: query.to,
+        q: query.q,
       },
     };
     const rows = await listActivity(
       auth,
       {
         vaultId: query.vault,
-        agentId: query.agent,
+        sessionId: query.session,
         result: query.result,
         from: query.from ? new Date(query.from) : undefined,
         to: query.to ? new Date(query.to) : undefined,
+        q: query.q,
       },
       pageArgs(query, scope),
     );

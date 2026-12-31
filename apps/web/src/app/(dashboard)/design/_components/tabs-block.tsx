@@ -13,7 +13,7 @@ import { FORCED } from "./forced-states";
 import { GalleryBlock } from "./gallery-block";
 import { StateCell } from "./state-cell";
 
-const SECTIONS = ["Items", "Agents", "People", "Activity"] as const;
+const SECTIONS = ["Services", "Agent sessions", "People", "Activity"] as const;
 
 export const TabsBlock = () => (
   <GalleryBlock
@@ -21,7 +21,7 @@ export const TabsBlock = () => (
     summary="Page tabs: one bordered box, a hairline between tabs, the open one filled. 32px, 13px words."
   >
     <StateCell state="default, first selected" wide>
-      <Tabs defaultValue="Items">
+      <Tabs defaultValue="Services">
         <TabsList>
           {SECTIONS.map((section) => (
             <TabsTrigger key={section} value={section}>
@@ -29,17 +29,17 @@ export const TabsBlock = () => (
             </TabsTrigger>
           ))}
         </TabsList>
-        <TabsContent value="Items" className="text-muted-foreground text-sm">
+        <TabsContent value="Services" className="text-muted-foreground text-sm">
           Arrow keys move between tabs.
         </TabsContent>
       </Tabs>
     </StateCell>
-    <StateCell state="hover on Agents, focus on People" wide>
-      <Tabs defaultValue="Items">
+    <StateCell state="hover on Agent sessions, focus on People" wide>
+      <Tabs defaultValue="Services">
         <TabsList>
-          <TabsTrigger value="Items">Items</TabsTrigger>
-          <TabsTrigger value="Agents" className={FORCED.hoverSegment}>
-            Agents
+          <TabsTrigger value="Services">Services</TabsTrigger>
+          <TabsTrigger value="Agent sessions" className={FORCED.hoverSegment}>
+            Agent sessions
           </TabsTrigger>
           <TabsTrigger value="People" className={FORCED.focusInset}>
             People

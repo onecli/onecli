@@ -10,6 +10,12 @@
 //! nothing else: never a value, a token, a ciphertext or a key. A message of
 //! any other shape is refused with a fixed log line, never its body.
 //!
+//! The same channel carries a second message, for a source value a
+//! destination refused (`proxy::source_refresh`): every process drops that
+//! value from its own value cache, so none sends it again. It is
+//! `{"v":1,"vault":"<vault id>","provider":"<provider id>","ref":"<reference>"}`:
+//! the ids and the reference, never the value.
+//!
 //! A single gateway has no signal ([`none`]): its own flush already drops its
 //! own entries. A build that runs several gateways supplies a [`FlushSignal`]
 //! through the composition root.
@@ -44,6 +50,8 @@ pub enum Refused {
     Version,
     /// No workspace to drop.
     NoWorkspace,
+    /// A source value message with an empty id or reference.
+    NoSourceValue,
 }
 
 impl FlushMessage {
@@ -80,6 +88,71 @@ impl FlushMessage {
     }
 }
 
+/// A source value a destination refused, named by its vault, provider and
+/// reference. Unknown keys are refused, as in [`FlushMessage`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceValueMessage {
+    v: u32,
+    pub vault: String,
+    pub provider: String,
+    #[serde(rename = "ref")]
+    pub source_ref: String,
+}
+
+impl SourceValueMessage {
+    #[must_use]
+    pub fn new(vault: &str, provider: &str, source_ref: &str) -> Self {
+        Self {
+            v: VERSION,
+            vault: vault.to_string(),
+            provider: provider.to_string(),
+            source_ref: source_ref.to_string(),
+        }
+    }
+
+    /// The message as sent.
+    ///
+    /// # Errors
+    /// Never in practice (three strings and a number always serialize).
+    pub fn encode(&self) -> serde_json::Result<String> {
+        serde_json::to_string(self)
+    }
+
+    fn decode(payload: &str) -> Result<Self, Refused> {
+        let message: Self = serde_json::from_str(payload).map_err(|_| Refused::Shape)?;
+        if message.v != VERSION {
+            return Err(Refused::Version);
+        }
+        if message.vault.is_empty() || message.provider.is_empty() || message.source_ref.is_empty()
+        {
+            return Err(Refused::NoSourceValue);
+        }
+        Ok(message)
+    }
+}
+
+/// Either message the channel carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Signal {
+    Workspace(FlushMessage),
+    SourceValue(SourceValueMessage),
+}
+
+impl Signal {
+    /// Read a received message as whichever of the two shapes it has.
+    ///
+    /// # Errors
+    /// [`Refused`], which names the reason and nothing of the body.
+    pub fn decode(payload: &str) -> Result<Self, Refused> {
+        match FlushMessage::decode(payload) {
+            Ok(message) => Ok(Self::Workspace(message)),
+            Err(Refused::Shape) => SourceValueMessage::decode(payload).map(Self::SourceValue),
+            Err(other) => Err(other),
+        }
+    }
+}
+
 /// What a process does with the signal.
 pub trait FlushHandler: Send + Sync {
     /// A message arrived (its raw body, not yet checked).
@@ -96,6 +169,9 @@ pub trait FlushSignal: Send + Sync {
     /// message leaves an entry until its TTL, and a lost subscription clears
     /// everything when it comes back.
     async fn publish(&self, org: &str, workspace: &str);
+    /// Tell every process to drop the value of `source_ref` in `vault` from
+    /// its own value cache. Best effort, as [`FlushSignal::publish`].
+    async fn publish_source_value(&self, vault: &str, provider: &str, source_ref: &str);
     /// Start delivering received messages to `handler`, for the life of the
     /// process.
     fn subscribe(&self, handler: Arc<dyn FlushHandler>);
@@ -112,6 +188,7 @@ struct NoSignal;
 #[async_trait]
 impl FlushSignal for NoSignal {
     async fn publish(&self, _org: &str, _workspace: &str) {}
+    async fn publish_source_value(&self, _vault: &str, _provider: &str, _source_ref: &str) {}
     fn subscribe(&self, _handler: Arc<dyn FlushHandler>) {}
 }
 
@@ -155,6 +232,12 @@ impl InProcessBus {
 impl FlushSignal for InProcessBus {
     async fn publish(&self, org: &str, workspace: &str) {
         if let Ok(payload) = FlushMessage::new(org, workspace).encode() {
+            self.deliver(&payload);
+        }
+    }
+
+    async fn publish_source_value(&self, vault: &str, provider: &str, source_ref: &str) {
+        if let Ok(payload) = SourceValueMessage::new(vault, provider, source_ref).encode() {
             self.deliver(&payload);
         }
     }
@@ -215,6 +298,58 @@ mod tests {
             "",
         ] {
             assert_eq!(FlushMessage::decode(body), Err(Refused::Shape), "{body}");
+        }
+    }
+
+    #[test]
+    fn the_source_value_message_is_exactly_the_version_ids_and_reference() {
+        let encoded = SourceValueMessage::new("v1", "onepassword", "op://a/b/c")
+            .encode()
+            .expect("encode");
+        assert_eq!(
+            encoded,
+            r#"{"v":1,"vault":"v1","provider":"onepassword","ref":"op://a/b/c"}"#
+        );
+        assert_eq!(
+            Signal::decode(&encoded),
+            Ok(Signal::SourceValue(SourceValueMessage::new(
+                "v1",
+                "onepassword",
+                "op://a/b/c"
+            )))
+        );
+    }
+
+    #[test]
+    fn a_workspace_message_still_reads_as_one() {
+        let encoded = FlushMessage::new("o", "w").encode().expect("encode");
+        assert_eq!(
+            Signal::decode(&encoded),
+            Ok(Signal::Workspace(FlushMessage::new("o", "w")))
+        );
+    }
+
+    #[test]
+    fn a_source_value_message_of_another_shape_is_refused() {
+        for (body, refused) in [
+            (
+                r#"{"v":2,"vault":"v","provider":"p","ref":"r"}"#,
+                Refused::Version,
+            ),
+            (
+                r#"{"v":1,"vault":"v","provider":"p","ref":"r","value":"sk-x"}"#,
+                Refused::Shape,
+            ),
+            (
+                r#"{"v":1,"vault":"","provider":"p","ref":"r"}"#,
+                Refused::NoSourceValue,
+            ),
+            (
+                r#"{"v":1,"vault":"v","provider":"p","ref":""}"#,
+                Refused::NoSourceValue,
+            ),
+        ] {
+            assert_eq!(Signal::decode(body), Err(refused), "{body}");
         }
     }
 

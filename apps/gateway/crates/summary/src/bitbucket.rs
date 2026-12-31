@@ -3,7 +3,7 @@
 //! its path as Repository `workspace/repo` (plus Pull request or Branch)
 //! instead of the generic reading ("Repository: acme"); the requests agents
 //! make most also get Bitbucket's title ("Open pull request", "Merge pull
-//! request #7"), and the sensitive reads a default grant holds say why they
+//! request #7"), and the sensitive reads a default permission holds say why they
 //! ask. Every body field, the masking, the before/after read of an edit and
 //! the endpoint row stay the generic reader's (see `generic.rs`).
 //!
@@ -98,7 +98,7 @@ fn is_id(id: &str) -> bool {
     !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// The title, and why a read a default grant holds asks first, for the
+/// The title, and why a read a default permission holds asks first, for the
 /// requests agents make in a repository. `None` keeps the generic title.
 fn card(method: &str, rest: &[&str]) -> Option<(String, Option<&'static str>)> {
     let action = match (method, rest) {

@@ -1,7 +1,7 @@
 import { describe, expect } from "vitest";
 
 import { decideApproval, waitForApproval } from "../src/control.js";
-import { startHeldRequest } from "../src/proxy.js";
+import { keepRequest } from "../src/proxy.js";
 import { scenario } from "../src/scenario.js";
 
 /**
@@ -36,9 +36,9 @@ const WORLD = {
     {
       name: "sf reads",
       action: "allow" as const,
-      source: "grant" as const,
+      source: "permission" as const,
       priority: 1,
-      identities: ["agent"] as const,
+      identities: ["vault"] as const,
       targets: [
         {
           kind: "connection" as const,
@@ -51,9 +51,9 @@ const WORLD = {
       name: "sf writes need approval",
       action: "allow" as const,
       requireApproval: true,
-      source: "grant" as const,
+      source: "permission" as const,
       priority: 2,
-      identities: ["agent"] as const,
+      identities: ["vault"] as const,
       targets: [
         {
           kind: "connection" as const,
@@ -72,24 +72,20 @@ describe("salesforce approval card (wire-level)", () => {
       await cx.seed(WORLD);
       const gw = await cx.startGateway();
 
-      const held = await startHeldRequest(
-        gw.origin,
-        {
-          method: "POST",
-          url: `http://${HOST}/services/data/v59.0/sobjects/Contact`,
-          token: cx.ids.agentToken,
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            AccountId: "001QO000010eH0cYAF",
-            Email: "jordan.rivera@initech.example",
-            FirstName: "Jordan K",
-            LastName: "Rivera",
-            LeadSource: "Partner",
-            Title: "Operations Lead",
-          }),
-        },
-        300,
-      );
+      const kept = await keepRequest(gw.origin, {
+        method: "POST",
+        url: `http://${HOST}/services/data/v59.0/sobjects/Contact`,
+        token: cx.ids.sessionToken,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          AccountId: "001QO000010eH0cYAF",
+          Email: "jordan.rivera@initech.example",
+          FirstName: "Jordan K",
+          LastName: "Rivera",
+          LeadSource: "Partner",
+          Title: "Operations Lead",
+        }),
+      });
       const row = await waitForApproval(gw, cx.ids.apiKey);
 
       // Structure only: the exact title and rows are pinned through the same
@@ -119,7 +115,7 @@ describe("salesforce approval card (wire-level)", () => {
       expect(JSON.stringify(row)).not.toContain("e2e-sf-token");
 
       await decideApproval(gw, cx.ids.apiKey, row.id, "deny");
-      const res = await held.response;
+      const res = await kept.collect();
       expect(res.status).toBe(403);
     },
   );

@@ -17,13 +17,13 @@ const makeServer = () => {
   const lines: RequestLine[] = [];
   const api = new Hono();
   api.use(
-    "/v1/agents",
+    "/v1/user",
     createMiddleware(async (c, next) => {
       recordRequestOrg(c.req.raw, ORG);
       await next();
     }),
   );
-  api.get("/v1/agents", (c) => c.json([]));
+  api.get("/v1/user", (c) => c.json([]));
   api.get("/v1/health", (c) => c.json({ ok: true }));
   api.get("/v2/health", (c) => c.json({ ok: true }));
   api.get("/v2/vaults", (c) => c.json({ data: [] }));
@@ -43,12 +43,12 @@ const makeServer = () => {
 describe("request log: organization", () => {
   it("a /v1 line carries the organization", async () => {
     const { app, lines } = makeServer();
-    const res = await app.request("/v1/agents");
+    const res = await app.request("/v1/user");
     expect(res.status).toBe(200);
     expect(lines).toHaveLength(1);
     expect(lines[0]).toMatchObject({
       method: "GET",
-      path: "/v1/agents",
+      path: "/v1/user",
       status: 200,
       orgId: ORG,
     });
@@ -56,10 +56,10 @@ describe("request log: organization", () => {
 
   it("an /api line carries the organization too", async () => {
     const { app, lines } = makeServer();
-    const res = await app.request("/api/agents");
+    const res = await app.request("/api/user");
     expect(res.status).toBe(200);
     expect(lines).toHaveLength(1);
-    expect(lines[0]).toMatchObject({ path: "/api/agents", orgId: ORG });
+    expect(lines[0]).toMatchObject({ path: "/api/user", orgId: ORG });
   });
 
   it("an unauthenticated line has no organization", async () => {
@@ -92,13 +92,13 @@ describe("request log: organization", () => {
 
   it("the X-Request-Id header matches the logged requestId", async () => {
     const { app, lines } = makeServer();
-    const res = await app.request("/v1/agents");
+    const res = await app.request("/v1/user");
     expect(res.headers.get("X-Request-Id")).toBe(lines[0]?.requestId);
   });
 
   it("the client fields reach the line", async () => {
     const { app, lines } = makeServer();
-    await app.request("/api/agents", { headers: { "user-agent": "node" } });
+    await app.request("/api/user", { headers: { "user-agent": "node" } });
     expect(lines[0]).toMatchObject({ client: "node-client", orgId: ORG });
   });
 });

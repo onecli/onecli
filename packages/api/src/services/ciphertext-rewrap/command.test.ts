@@ -255,17 +255,8 @@ describe("the re-encrypt pass is never served", () => {
   });
 
   it("only the command's entry point imports it in the server", () => {
+    // Also the scan's control: it finds the one import that is there.
     expect(importers(serverSrc, () => false)).toEqual([ENTRY]);
-  });
-
-  it("the control: the same scan does find an import that is there", () => {
-    // The data move is imported the same way by its own entry point.
-    const found = sources(serverSrc).filter((path) =>
-      /from\s+"[^"]*services\/vault-move\//.test(readFileSync(path, "utf8")),
-    );
-    expect(found.map((path) => relative(serverSrc, path))).toEqual([
-      "vault-move.ts",
-    ]);
   });
 
   it("the entry point starts no server", () => {

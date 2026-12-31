@@ -109,7 +109,7 @@ export const ResetPasswordContent = () => {
           loading={submitting}
           disabled={!canSubmit}
         >
-          {submitting ? "Saving..." : "Set new password"}
+          {submitting ? "Saving…" : "Set new password"}
         </Button>
       </form>
 

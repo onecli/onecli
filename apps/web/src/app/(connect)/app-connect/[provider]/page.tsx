@@ -3,6 +3,7 @@ import { notFound } from "next/navigation";
 import { getApp } from "@onecli/api/apps/registry";
 import { describeScopes } from "@onecli/api/apps/missing-permissions";
 import { checkAppConfigExists } from "@/lib/server/app-config";
+import { appConnectPreview } from "@/lib/link-previews";
 import { ConnectFlow } from "../_components/connect-flow";
 import { ConnectLayout } from "../_components/connect-layout";
 import { ConnectUpdated } from "../_components/connect-updated";
@@ -16,10 +17,11 @@ interface Props {
     /** The freshly-created connection (the callback's success redirect) —
      * distinct from `connectionId`, which means "re-authenticate". */
     connected?: string;
-    agent_name?: string;
-    /** The agent the connect started from (its page, its connect link): the API switches the new account on for it. */
-    agent_id?: string;
-    workspaceId?: string;
+    /** `api_key`: the connection was made with a pasted key, so an app
+     *  that also signs in opens on its key form. */
+    method?: string;
+    /** The vault the connect is for. */
+    vaultId?: string;
     orgId?: string;
     /** The organization whose settings hold this app's OAuth app, for a
      * full-page connect (an agent's link). Only ever a link target: it does
@@ -30,6 +32,8 @@ interface Props {
      * Resolved to the app's own permission names, so only scopes the app
      * requests and describes are ever shown. */
     missing?: string;
+    /** `now`: a link the person opened to connect just this app. */
+    start?: string;
   }>;
 }
 
@@ -37,7 +41,7 @@ export const generateMetadata = async ({
   params,
 }: Pick<Props, "params">): Promise<Metadata> => {
   const app = getApp((await params).provider);
-  return { title: app ? `Connect ${app.name}` : "Connect an app" };
+  return appConnectPreview(app?.name ?? null);
 };
 
 export default async function ConnectPage({ params, searchParams }: Props) {
@@ -47,12 +51,12 @@ export default async function ConnectPage({ params, searchParams }: Props) {
     message,
     connectionId,
     connected,
-    agent_name,
-    agent_id,
-    workspaceId,
+    method,
+    vaultId,
     orgId,
     settingsOrg,
     missing,
+    start,
   } = await searchParams;
 
   const app = getApp(provider);
@@ -132,12 +136,12 @@ export default async function ConnectPage({ params, searchParams }: Props) {
       errorMessage={message}
       connectionId={connectionId}
       connectedId={connected}
-      agentName={agent_name}
-      agentId={agent_id}
-      workspaceId={workspaceId}
+      startWithApiKey={method === "api_key"}
+      vaultId={vaultId}
       orgId={orgId}
       settingsOrgId={settingsOrg ?? orgId}
       missingPermissions={missingPermissions}
+      startNow={start === "now"}
     />
   );
 }

@@ -10,23 +10,15 @@ const rulesApi = vi.hoisted(() => ({
   create: vi.fn(),
   update: vi.fn(),
   remove: vi.fn(),
-  // What a rule may name: the API answers it without the personal vault.
-  ruleVaults: vi.fn(async () => [
-    { id: "v1", name: "Prod" },
-    { id: "v2", name: "Staging" },
-  ]),
 }));
 vi.mock("@/lib/api/v2-org-rules", async (real) => ({
   ...(await real<typeof import("@/lib/api/v2-org-rules")>()),
   ...rulesApi,
 }));
-const gateway = vi.hoisted(() => ({ invalidateGatewayCache: vi.fn() }));
-vi.mock("@/lib/api/cache", () => gateway);
 const usageApi = vi.hoisted(() => ({
   vaultNames: vi.fn(async () => [
     { id: "v1", name: "Prod" },
     { id: "v2", name: "Staging" },
-    { id: "vp", name: "Personal" },
   ]),
 }));
 vi.mock("@/lib/api/v2-usage", async (real) => ({
@@ -34,6 +26,28 @@ vi.mock("@/lib/api/v2-usage", async (real) => ({
   ...usageApi,
 }));
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
+// The feature gate, as the organization layout's would answer it.
+const gate = vi.hoisted(() => ({
+  locked: [] as string[],
+  guarded: [] as string[],
+  // Made-up words: this also runs in the open-source build.
+  words: {
+    tab: "tab-word",
+    limitLocked: "limit-locked-word",
+    limitKept: "limit-kept-word",
+    seeOptions: "options-word",
+  },
+}));
+vi.mock("@/lib/feature-gate", () => ({
+  useFeatureGate: () => ({
+    isLocked: (feature: string) => gate.locked.includes(feature),
+    guard: (feature: string) => {
+      gate.guarded.push(feature);
+      return gate.locked.includes(feature);
+    },
+    words: gate.words,
+  }),
+}));
 // The app pickers read a catalogue this page does not need in a test.
 vi.mock("@/lib/policy-editor/_components/app-select", () => ({
   AppSelect: () => null,
@@ -100,7 +114,9 @@ const show = (rules: OrgRule[] | Error) => {
   if (rules instanceof Error) rulesApi.list.mockRejectedValue(rules);
   else rulesApi.list.mockResolvedValue({ data: rules, nextCursor: null });
   const client = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
+    // The hook's own rule stays (one more try after a server error), with
+    // no wait before it.
+    defaultOptions: { queries: { retry: false, retryDelay: 0 } },
   });
   return render(
     <QueryClientProvider client={client}>
@@ -116,6 +132,8 @@ beforeAll(() => {
 
 afterEach(() => {
   vi.clearAllMocks();
+  gate.locked = [];
+  gate.guarded = [];
 });
 
 describe("Organization rules", () => {
@@ -137,7 +155,7 @@ describe("Organization rules", () => {
     show([]);
     expect(await screen.findByText("No organization rules")).toBeTruthy();
     expect(
-      screen.getByText("Each item's permission decides on its own."),
+      screen.getByText("Each service's permission decides on its own."),
     ).toBeTruthy();
     expect(screen.getByRole("button", { name: "New rule" })).toBeTruthy();
   });
@@ -145,11 +163,7 @@ describe("Organization rules", () => {
   it("shows a failed read with its request id and Try again", async () => {
     show(refusal(500));
     // A server error is asked once more (retryUnlessRefused) before it shows.
-    expect(
-      await screen.findByText("Could not load the rules", undefined, {
-        timeout: 4000,
-      }),
-    ).toBeTruthy();
+    expect(await screen.findByText("Could not load the rules")).toBeTruthy();
     expect(rulesApi.list).toHaveBeenCalledTimes(2);
     expect(screen.getByText("req-1")).toBeTruthy();
     rulesApi.list.mockResolvedValue({ data: [], nextCursor: null });
@@ -213,7 +227,6 @@ describe("Organization rules", () => {
       expect(rulesApi.update).toHaveBeenCalledWith("r1", { enabled: false }),
     );
     await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
-    expect(gateway.invalidateGatewayCache).not.toHaveBeenCalled();
   });
 
   it("sends nothing when a switch is cancelled", async () => {
@@ -338,9 +351,6 @@ describe("Organization rules", () => {
     await userEvent.click(
       await screen.findByRole("checkbox", { name: "Prod" }),
     );
-    // The person's personal vault is never offered: a rule cannot name it.
-    expect(screen.queryByRole("checkbox", { name: "Personal" })).toBeNull();
-    expect(rulesApi.ruleVaults).toHaveBeenCalled();
     await userEvent.keyboard("{Escape}");
     rulesApi.create.mockResolvedValue(rule());
     await userEvent.click(
@@ -370,7 +380,7 @@ describe("Organization rules", () => {
     await userEvent.click(within(dialog).getByLabelText("Limit how often"));
     expect(
       within(dialog).getByText(
-        "Over the limit, a request is refused and costs no credit. Counted for each agent.",
+        "Over the limit, a request is refused and costs no credit. Counted for each agent session.",
       ),
     ).toBeTruthy();
     await userEvent.type(within(dialog).getByLabelText("Name"), "Slow");
@@ -393,6 +403,89 @@ describe("Organization rules", () => {
     });
   });
 
+  it("with limits locked, locks the switch and opens the upgrade instead", async () => {
+    gate.locked = ["policy.rate_limit"];
+    show([]);
+    await userEvent.click(
+      await screen.findByRole("button", { name: "New rule" }),
+    );
+    const dialog = await screen.findByRole("dialog");
+    await userEvent.click(within(dialog).getByRole("radio", { name: "Allow" }));
+    expect(within(dialog).getByText(gate.words.limitLocked)).toBeTruthy();
+    const limit = within(dialog).getByLabelText("Limit how often");
+    expect(limit).toHaveAccessibleDescription(gate.words.limitLocked);
+    await userEvent.click(limit);
+    expect(gate.guarded).toEqual(["policy.rate_limit"]);
+    expect(limit.getAttribute("aria-checked")).toBe("false");
+    expect(within(dialog).queryByLabelText("Requests")).toBeNull();
+    await userEvent.click(
+      within(dialog).getByRole("button", { name: gate.words.seeOptions }),
+    );
+    expect(gate.guarded).toEqual(["policy.rate_limit", "policy.rate_limit"]);
+  });
+
+  it("with limits locked, renames a limited rule without sending its limit", async () => {
+    gate.locked = ["policy.rate_limit"];
+    show([rule({ action: "allow", rateLimit: 600, rateLimitWindow: "hour" })]);
+    await userEvent.click(
+      await screen.findByRole("button", { name: "Actions for No deletes" }),
+    );
+    await userEvent.click(
+      await screen.findByRole("menuitem", { name: "Edit" }),
+    );
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText(gate.words.limitKept)).toBeTruthy();
+    expect(
+      (within(dialog).getByLabelText("Requests") as HTMLInputElement).disabled,
+    ).toBe(true);
+    const name = within(dialog).getByLabelText("Name");
+    await userEvent.clear(name);
+    await userEvent.type(name, "Slow");
+    await userEvent.click(
+      within(dialog).getByRole("button", { name: "Save rule" }),
+    );
+    rulesApi.update.mockResolvedValue(rule({ name: "Slow" }));
+    await userEvent.click(
+      within(await screen.findByRole("alertdialog")).getByRole("button", {
+        name: "Save",
+      }),
+    );
+    await waitFor(() => expect(rulesApi.update).toHaveBeenCalledTimes(1));
+    const body = rulesApi.update.mock.calls[0]?.[1];
+    expect(body).toMatchObject({ name: "Slow", action: "allow" });
+    expect(body).not.toHaveProperty("rateLimit");
+    expect(body).not.toHaveProperty("rateLimitWindow");
+    expect(gate.guarded).toEqual([]);
+  });
+
+  it("with limits locked, still turns a rule's limit off", async () => {
+    gate.locked = ["policy.rate_limit"];
+    show([rule({ action: "allow", rateLimit: 600, rateLimitWindow: "hour" })]);
+    await userEvent.click(
+      await screen.findByRole("button", { name: "Actions for No deletes" }),
+    );
+    await userEvent.click(
+      await screen.findByRole("menuitem", { name: "Edit" }),
+    );
+    const dialog = await screen.findByRole("dialog");
+    await userEvent.click(within(dialog).getByLabelText("Limit how often"));
+    expect(gate.guarded).toEqual([]);
+    await userEvent.click(
+      within(dialog).getByRole("button", { name: "Save rule" }),
+    );
+    rulesApi.update.mockResolvedValue(rule());
+    await userEvent.click(
+      within(await screen.findByRole("alertdialog")).getByRole("button", {
+        name: "Save",
+      }),
+    );
+    await waitFor(() => expect(rulesApi.update).toHaveBeenCalledTimes(1));
+    expect(rulesApi.update.mock.calls[0]?.[1]).toMatchObject({
+      rateLimit: null,
+      rateLimitWindow: null,
+    });
+  });
+
   it("asks for the name and host in place, and sends nothing", async () => {
     show([]);
     await userEvent.click(
@@ -409,7 +502,7 @@ describe("Organization rules", () => {
     expect(rulesApi.create).not.toHaveBeenCalled();
   });
 
-  it("says under Allow that it never opens more than the item allows", async () => {
+  it("says under Allow that it never opens more than the service allows", async () => {
     show([]);
     await userEvent.click(
       await screen.findByRole("button", { name: "New rule" }),
@@ -418,7 +511,7 @@ describe("Organization rules", () => {
     await userEvent.click(within(dialog).getByRole("radio", { name: "Allow" }));
     expect(
       within(dialog).getByText(
-        "Allow only carries a rate limit. It never opens what an item's permission blocks.",
+        "Allow only carries a rate limit. It never opens what a service's permission blocks.",
       ),
     ).toBeTruthy();
   });
@@ -442,7 +535,7 @@ describe("Organization rules", () => {
     const confirm = await screen.findByRole("alertdialog");
     expect(within(confirm).getByText("Save No deletes?")).toBeTruthy();
     expect(
-      within(confirm).getByText(/every vault, for 1 named person or agent/),
+      within(confirm).getByText(/every vault, for 1 named person or group/),
     ).toBeTruthy();
     rulesApi.update.mockResolvedValue(rule({ name: "No writes" }));
     await userEvent.click(

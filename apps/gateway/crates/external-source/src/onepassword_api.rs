@@ -1,10 +1,9 @@
 //! Internal HTTP client for the Node "1Password SDK service".
 //!
-//! The gateway holds the (decrypted) 1Password Service-Account token and
-//! delegates the actual SDK work — validating a token and resolving an
-//! `op://` reference — to the Node API over an authenticated, internal
-//! channel. This replaces the old `op` CLI wrapper: no subprocess, no
-//! third-party binary in the image, no macOS TCC prompts.
+//! The gateway holds the decrypted service account token and hands the SDK
+//! work (checking a token, resolving an `op://` reference, listing vaults,
+//! items and fields by name) to the API over an authenticated internal
+//! channel. No subprocess and no third-party binary in the image.
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -13,24 +12,17 @@ use serde::Deserialize;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// A failed internal-API call, classified so the provider can tell a stale
-/// reference (skip the secret) from a transient outage (back off + retry).
-#[derive(Debug)]
+/// A failed internal-API call, by what the caller should do about it. The
+/// API's own words are never read: they may carry the provider's text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpError {
-    /// The reference resolved to nothing — the item was deleted or renamed.
-    NotFound(String),
-    /// The request was rejected as invalid (bad reference or bad token).
-    BadRequest(String),
-    /// Network failure, timeout, or server error — retry after a cooldown.
-    Transient(String),
-}
-
-impl std::fmt::Display for OpError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotFound(m) | Self::BadRequest(m) | Self::Transient(m) => write!(f, "{m}"),
-        }
-    }
+    /// The API refused the call (400, 401, 403, 404): a token it does not
+    /// accept, or a reference, vault or item it cannot read.
+    Refused,
+    /// The API is limiting the rate (429).
+    RateLimited,
+    /// The API is unreachable, timed out or failed.
+    Unavailable,
 }
 
 /// Where the api-server answers when nothing overrides it — the bare-metal /
@@ -70,122 +62,213 @@ fn http() -> &'static reqwest::Client {
     CLIENT.get_or_init(reqwest::Client::new)
 }
 
+/// The API's routes. Fixed paths: a reference, vault or item id travels in
+/// the JSON body only, so nothing from a key or a person can reach a URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Op {
+    Validate,
+    Resolve,
+    ListVaults,
+    ListItems,
+    ListFields,
+}
+
+impl Op {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Validate => "validate",
+            Self::Resolve => "resolve",
+            Self::ListVaults => "list-vaults",
+            Self::ListItems => "list-items",
+            Self::ListFields => "list-fields",
+        }
+    }
+
+    fn url(self, base: &str) -> String {
+        format!("{base}/v1/internal/onepassword/{}", self.name())
+    }
+}
+
 #[derive(Deserialize)]
 struct ResolveResponse {
     value: String,
 }
 
-/// The Node API formats errors as `{ "error": { "message": ..., "type": ... } }`.
+/// A 1Password vault, by name.
 #[derive(Deserialize)]
-struct ErrorBody {
-    error: Option<ErrorDetail>,
+pub struct OpVault {
+    pub id: String,
+    pub title: String,
+}
+
+/// An item of a vault, by name.
+#[derive(Deserialize)]
+pub struct OpItem {
+    pub id: String,
+    pub title: String,
+    pub category: String,
+}
+
+/// A field of an item, by name. Never its value.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpField {
+    pub id: String,
+    pub title: String,
+    pub field_type: String,
+    pub section_id: Option<String>,
 }
 
 #[derive(Deserialize)]
-struct ErrorDetail {
-    message: Option<String>,
+pub struct OpSection {
+    pub id: String,
+    pub title: String,
 }
 
-/// Validate a Service-Account token (used at pair time and for `status`).
+/// An item's fields and the sections they sit in.
+#[derive(Deserialize)]
+pub struct OpItemFields {
+    pub fields: Vec<OpField>,
+    pub sections: Vec<OpSection>,
+}
+
+#[derive(Deserialize)]
+struct Vaults {
+    vaults: Vec<OpVault>,
+}
+
+#[derive(Deserialize)]
+struct Items {
+    items: Vec<OpItem>,
+}
+
+/// Check a service account token (at connect time and for `status`).
 pub async fn validate(token: &str) -> Result<(), OpError> {
-    let resp = send("validate", &serde_json::json!({ "token": token })).await?;
-    if resp.status().is_success() {
-        return Ok(());
-    }
-    Err(classify(resp).await)
+    send(Op::Validate, &serde_json::json!({ "token": token }))
+        .await
+        .map(drop)
 }
 
-/// Resolve an `op://` reference to its plaintext secret value.
-pub async fn resolve(token: &str, op_ref: &str) -> Result<String, OpError> {
+/// The plain value an `op://` reference names.
+pub async fn resolve(token: &str, op_ref: &str) -> Result<crypto::Secret, OpError> {
     let resp = send(
-        "resolve",
+        Op::Resolve,
         &serde_json::json!({ "token": token, "op_ref": op_ref }),
     )
     .await?;
-    if !resp.status().is_success() {
-        return Err(classify(resp).await);
-    }
-    let body: ResolveResponse = resp
-        .json()
-        .await
-        .map_err(|e| OpError::Transient(format!("invalid resolve response: {e}")))?;
-    Ok(body.value)
+    let body: ResolveResponse = read(resp).await?;
+    Ok(crypto::Secret::new(body.value))
 }
 
-/// List the vaults the Service Account can read (picker step 1).
-pub async fn list_vaults(token: &str) -> Result<serde_json::Value, OpError> {
-    list("list-vaults", &serde_json::json!({ "token": token })).await
+/// The vaults the service account can read.
+pub async fn list_vaults(token: &str) -> Result<Vec<OpVault>, OpError> {
+    let resp = send(Op::ListVaults, &serde_json::json!({ "token": token })).await?;
+    read::<Vaults>(resp).await.map(|v| v.vaults)
 }
 
-/// List the items in a vault (picker step 2).
-pub async fn list_items(token: &str, vault_id: &str) -> Result<serde_json::Value, OpError> {
-    list(
-        "list-items",
+/// The live items of a vault.
+pub async fn list_items(token: &str, vault_id: &str) -> Result<Vec<OpItem>, OpError> {
+    let resp = send(
+        Op::ListItems,
         &serde_json::json!({ "token": token, "vaultId": vault_id }),
     )
-    .await
+    .await?;
+    read::<Items>(resp).await.map(|i| i.items)
 }
 
-/// List an item's field labels — never values (picker step 3).
+/// An item's fields, names and types only.
 pub async fn list_fields(
     token: &str,
     vault_id: &str,
     item_id: &str,
-) -> Result<serde_json::Value, OpError> {
-    list(
-        "list-fields",
+) -> Result<OpItemFields, OpError> {
+    let resp = send(
+        Op::ListFields,
         &serde_json::json!({ "token": token, "vaultId": vault_id, "itemId": item_id }),
     )
-    .await
+    .await?;
+    read(resp).await
 }
 
-/// Shared body for the picker passthroughs: POST and return the raw JSON the
-/// Node service produced (labels/types only), or a classified error.
-async fn list(op: &str, body: &serde_json::Value) -> Result<serde_json::Value, OpError> {
-    let resp = send(op, body).await?;
-    if !resp.status().is_success() {
-        return Err(classify(resp).await);
-    }
-    resp.json()
-        .await
-        .map_err(|e| OpError::Transient(format!("invalid {op} response: {e}")))
+async fn read<T: serde::de::DeserializeOwned>(resp: reqwest::Response) -> Result<T, OpError> {
+    resp.json().await.map_err(|e| {
+        tracing::warn!(error = %e, "internal 1Password API: unreadable answer");
+        OpError::Unavailable
+    })
 }
 
-async fn send(op: &str, body: &serde_json::Value) -> Result<reqwest::Response, OpError> {
-    http()
-        .post(format!(
-            "{}/v1/internal/onepassword/{op}",
-            internal_api_url()
-        ))
+/// POST one call; a non-success status becomes its [`OpError`].
+async fn send(op: Op, body: &serde_json::Value) -> Result<reqwest::Response, OpError> {
+    let resp = http()
+        .post(op.url(internal_api_url()))
         .header("X-Gateway-Secret", internal_secret())
         .timeout(REQUEST_TIMEOUT)
         .json(body)
         .send()
         .await
-        .map_err(|e| OpError::Transient(format!("internal 1Password API unreachable: {e}")))
-}
-
-async fn classify(resp: reqwest::Response) -> OpError {
-    let status = resp.status();
-    let msg = match resp.json::<ErrorBody>().await {
-        Ok(ErrorBody {
-            error: Some(ErrorDetail { message: Some(m) }),
-        }) => m,
-        _ => format!("internal 1Password API returned {status}"),
-    };
-    match status.as_u16() {
-        404 => OpError::NotFound(msg),
-        400 => OpError::BadRequest(msg),
-        _ => OpError::Transient(msg),
+        .map_err(|e| {
+            tracing::warn!(op = op.name(), error = %e, "internal 1Password API unreachable");
+            OpError::Unavailable
+        })?;
+    match classify(resp.status()) {
+        None => Ok(resp),
+        Some(error) => {
+            tracing::warn!(op = op.name(), status = %resp.status(), "internal 1Password API refused");
+            Err(error)
+        }
     }
 }
 
-// `op://` reference shape is validated Node-side (`opRefSchema`) at secret
-// write time; the gateway trusts the refs it reads back from validated rows.
+fn classify(status: reqwest::StatusCode) -> Option<OpError> {
+    match status.as_u16() {
+        200..=299 => None,
+        400 | 401 | 403 | 404 => Some(OpError::Refused),
+        429 => Some(OpError::RateLimited),
+        _ => Some(OpError::Unavailable),
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_route_is_a_fixed_path() {
+        for (op, path) in [
+            (Op::Validate, "validate"),
+            (Op::Resolve, "resolve"),
+            (Op::ListVaults, "list-vaults"),
+            (Op::ListItems, "list-items"),
+            (Op::ListFields, "list-fields"),
+        ] {
+            assert_eq!(
+                op.url("http://api:10256"),
+                format!("http://api:10256/v1/internal/onepassword/{path}")
+            );
+        }
+    }
+
+    #[test]
+    fn statuses_classify_by_what_the_caller_does_next() {
+        use reqwest::StatusCode;
+        assert_eq!(classify(StatusCode::OK), None);
+        for refused in [400, 401, 403, 404] {
+            assert_eq!(
+                classify(StatusCode::from_u16(refused).unwrap()),
+                Some(OpError::Refused)
+            );
+        }
+        assert_eq!(
+            classify(StatusCode::TOO_MANY_REQUESTS),
+            Some(OpError::RateLimited)
+        );
+        for down in [500, 502, 503] {
+            assert_eq!(
+                classify(StatusCode::from_u16(down).unwrap()),
+                Some(OpError::Unavailable)
+            );
+        }
+    }
 
     #[test]
     fn explicit_internal_url_wins_and_is_trimmed() {

@@ -42,8 +42,9 @@ import {
  * access with it. Only a real database can demonstrate that — and only
  * a real database can tell us the locking SELECT is valid SQL.
  *
- * So this suite builds a deployment the way a pre-2.0 install actually looks —
- * organization, workspace, agent, API key, the operator's workspace binding —
+ * So this suite builds a deployment the way a pre-2.0 install actually looks
+ * (organization, workspace, an agent session the operator started, API key,
+ * the operator's workspace binding),
  * runs the adoption over it, and checks every one of those is still there
  * afterwards, under the operator's new identity, with the same user id.
  *
@@ -61,7 +62,7 @@ interface Seeded {
   freshUserId: string;
   organizationId: string;
   workspaceId: string;
-  agentId: string;
+  sessionId: string;
   apiKeyId: string;
   workspaceAccessId: string;
   sessionToken: string;
@@ -110,11 +111,17 @@ const seed = async (): Promise<Seeded> => {
     },
   });
 
-  const agent = await db.agent.create({
+  // A session the operator started. Its link to them is set to null when
+  // their user row is deleted, and a session with no starter finds nothing.
+  const session = await db.agentSession.create({
     data: {
-      workspaceId: workspace.id,
-      name: "Default Agent",
-      identifier: "default",
+      organizationId: organization.id,
+      vaultId: workspace.id,
+      name: "Default session",
+      tokenId: randomBytes(6).toString("hex"),
+      secretHash: randomBytes(32).toString("hex"),
+      startedByUserId: legacy.id,
+      startedVia: "dashboard",
     },
   });
 
@@ -164,7 +171,7 @@ const seed = async (): Promise<Seeded> => {
     freshUserId: fresh.id,
     organizationId: organization.id,
     workspaceId: workspace.id,
-    agentId: agent.id,
+    sessionId: session.id,
     apiKeyId,
     workspaceAccessId: workspaceAccess.id,
     sessionToken,
@@ -208,7 +215,7 @@ const purge = async () => {
       select: { id: true },
     });
     const workspaceIds = workspaces.map((p) => p.id);
-    await db.agent.deleteMany({ where: { workspaceId: { in: workspaceIds } } });
+    // Deleting a workspace deletes its agent sessions with it.
     await db.workspace.deleteMany({ where: { id: { in: workspaceIds } } });
     await db.organizationMember.deleteMany({
       where: { organizationId: { in: orgIds } },
@@ -275,9 +282,14 @@ describe.skipIf(!PROOF_URL)(
       expect(
         await db.workspace.findUnique({ where: { id: s.workspaceId } }),
       ).not.toBeNull();
+      // The session is still there and still the operator's: had the legacy
+      // user been deleted, its starter would be null.
       expect(
-        await db.agent.findUnique({ where: { id: s.agentId } }),
-      ).not.toBeNull();
+        await db.agentSession.findUnique({ where: { id: s.sessionId } }),
+      ).toMatchObject({
+        vaultId: s.workspaceId,
+        startedByUserId: s.legacyUserId,
+      });
       // The old key is still the same person's, for the same workspace.
       expect(
         await db.managingKey.findUnique({ where: { id: s.apiKeyId } }),

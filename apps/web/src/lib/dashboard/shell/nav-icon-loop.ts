@@ -43,29 +43,10 @@ export interface LoopTrack {
   frames: readonly LoopFrame[];
 }
 
-/** An extra node the loop draws into, appended after the Lucide icon's own
- *  (typing dots, a cord, a bubble). Hidden at rest. */
-export type LoopExtra = readonly [
-  tag: "path" | "circle",
-  attrs: Readonly<Record<string, string>>,
-];
-
 export interface IconLoop {
   /** One loop, start to end, in milliseconds. */
   duration: number;
   tracks: readonly LoopTrack[];
-  extras?: readonly LoopExtra[];
-  /**
-   * Plays while hovered and runs back on leave, instead of always finishing
-   * once started (the gear, as in Resend's sidebar).
-   */
-  reversible?: true;
-  /**
-   * The icon's rotational symmetry, in degrees: a turn by a multiple of it
-   * lands on the same drawing (the gear's six teeth: 60), so a loop may end
-   * turned that far and still end at rest.
-   */
-  symmetry?: number;
 }
 
 /** The icon's drawing space (Lucide draws on a 24x24 grid). */

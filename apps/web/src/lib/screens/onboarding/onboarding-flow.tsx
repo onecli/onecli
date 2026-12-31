@@ -1,25 +1,21 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useId } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import {
-  ARRIVAL_GIVE_UP_MS,
-  useVaultAgentPresence,
-} from "@/hooks/use-connected-agents";
-import { useCliLoginArrival } from "@/hooks/use-keys";
-import { useFirstTestCall } from "@/hooks/use-v2-activity";
+import { Button } from "@onecli/ui/components/button";
+import { useDeviceArrival } from "@/hooks/use-devices";
 import { useVault } from "@/hooks/use-vaults";
-import { screenPath } from "@/lib/navigation";
+import { useWatchWindow } from "@/hooks/use-watch-window";
+import { vaultPath } from "@/lib/navigation";
 import { useAuth } from "@/providers/auth-provider";
 import { isNotYours, requestIdOf } from "@/lib/screens/refusals";
 import { ScreenNotFound } from "@/lib/screens/screen-not-found";
 import { ScreenError } from "@/lib/screens/screen-error";
-import { AddItemDialog } from "@/lib/screens/add-item/add-item-dialog";
-import { ClosedTerminalPrompt } from "./closed-terminal-prompt";
+import { CliSetupStep } from "./cli-setup-step";
 import { ConnectStep } from "./connect-step";
-import { OnboardingChecklist } from "./onboarding-checklist";
 import { OnboardingFrame } from "./onboarding-frame";
+import { SignInStatus } from "./sign-in-status";
 
 export interface OnboardingFlowProps {
   orgId: string;
@@ -32,12 +28,12 @@ export interface OnboardingFlowProps {
 }
 
 /**
- * The first-run page: a prompt with no secret to paste into an agent, then
- * a checklist that follows the agent's sign-in, its connection and its
- * first call through the gateway, until all three are done. A page left
- * alone stops asking after 10 minutes, and asks again when the person
- * comes back to it. Once the terminal has signed in, the page sends the
- * person back to it, with the prompt only behind a link.
+ * The first-run page: the two lines that install and sign in the CLI, the
+ * same with a prompt for a coding agent to do it, and a line that follows
+ * the sign-in. Once it is there, the page opens the vault, whose Get
+ * started card takes over (a service, an agent session). A page left alone
+ * stops asking after 10 minutes, and asks again when the person comes
+ * back to it.
  */
 export const OnboardingFlow = ({
   orgId,
@@ -45,43 +41,23 @@ export const OnboardingFlow = ({
   fromTerminal = false,
 }: OnboardingFlowProps) => {
   const router = useRouter();
-  const { isAuthenticated, isLoading, user } = useAuth();
+  const agentWay = useId();
+  const { isAuthenticated, isLoading } = useAuth();
   const signedIn = !isLoading && isAuthenticated;
   useEffect(() => {
     if (!isLoading && !isAuthenticated) router.replace("/auth/login");
   }, [isLoading, isAuthenticated, router]);
 
   const vault = useVault(vaultId, { enabled: signedIn && vaultId !== "" });
-  const [timedOut, setTimedOut] = useState(false);
-  // Each round of watching starts a new 10-minute deadline.
-  const [round, setRound] = useState(0);
-  const [addOpen, setAddOpen] = useState(false);
-  // Only a deadline timer, never a data fetch. React Query owns all polling.
+  const watchWindow = useWatchWindow();
+  const login = useDeviceArrival(signedIn && vault.isSuccess && watchWindow);
+  const home = vaultPath(orgId, vaultId);
+  // The sign-in is there: nothing is left to do here. Only the check's
+  // own answer opens the vault, never the approval page's word.
+  const arrived = login.data !== undefined && login.data !== null;
   useEffect(() => {
-    const timer = setTimeout(() => setTimedOut(true), ARRIVAL_GIVE_UP_MS);
-    return () => clearTimeout(timer);
-  }, [round]);
-  // Past the deadline, the person coming back (from their terminal, or
-  // another tab) starts a new round, so the checklist never stays behind
-  // what the agent did meanwhile.
-  useEffect(() => {
-    if (!timedOut) return;
-    const resume = () => {
-      if (document.visibilityState !== "visible") return;
-      setTimedOut(false);
-      setRound((n) => n + 1);
-    };
-    window.addEventListener("focus", resume);
-    document.addEventListener("visibilitychange", resume);
-    return () => {
-      window.removeEventListener("focus", resume);
-      document.removeEventListener("visibilitychange", resume);
-    };
-  }, [timedOut]);
-  const watching = signedIn && vault.isSuccess && !timedOut;
-  const login = useCliLoginArrival(watching);
-  const arrival = useVaultAgentPresence(vaultId, watching);
-  const firstCall = useFirstTestCall(vaultId, watching);
+    if (arrived) router.replace(home);
+  }, [arrived, router, home]);
 
   if (vaultId === "" || (vault.isError && isNotYours(vault.error))) {
     return (
@@ -90,39 +66,33 @@ export const OnboardingFlow = ({
       </main>
     );
   }
-  // Once a terminal signed in (`onecli.sh/start`, or an agent that ran
-  // `onecli login`), the next step happens there: the setup offers to start
-  // an agent with the prompt, or the agent carries on. The page sends the
-  // person back to it and follows along, with the prompt behind a link for
-  // a terminal that is gone. Until the first check answers, only the
-  // approval page's word counts: null (not known yet) for everyone else.
+  // Until the first check answers, only the approval page's word counts:
+  // null (not known yet) for everyone else.
   const signedInAlready =
     login.data !== undefined ? login.data !== null : fromTerminal || null;
   return (
     <OnboardingFrame
-      title={
-        signedInAlready
-          ? "Go back to your terminal"
-          : "Connect your manager agent"
-      }
+      title={signedInAlready ? "You are signed in" : "Set up the CLI"}
       subtitle={
         signedInAlready
-          ? "Your agent finishes the setup there. This page follows along."
-          : "Paste this into your agent, then approve its sign-in."
+          ? "Opening your vault."
+          : "Run these in your terminal, then approve the sign-in."
       }
       brand="bar"
       wide
-      barAction={
-        <Link
-          href={screenPath(orgId)}
-          className="text-foreground hover:bg-muted-strong focus-visible:ring-ring rounded-md px-2.5 py-1.5 font-semibold outline-none focus-visible:ring-2"
-        >
-          Skip for now
-        </Link>
-      }
     >
       <div className="flex flex-col gap-5">
-        {signedInAlready ? null : <ConnectStep />}
+        {signedInAlready ? null : (
+          <>
+            <CliSetupStep />
+            <section aria-labelledby={agentWay} className="flex flex-col gap-2">
+              <h2 id={agentWay} className="font-medium">
+                Or let your coding agent do it
+              </h2>
+              <ConnectStep />
+            </section>
+          </>
+        )}
         {vault.isError ? (
           <ScreenError
             title="Could not load your vault"
@@ -130,33 +100,19 @@ export const OnboardingFlow = ({
             onRetry={() => void vault.refetch()}
           />
         ) : (
-          <OnboardingChecklist
-            orgId={orgId}
-            vaultId={vaultId}
+          <SignInStatus
             signedIn={signedInAlready}
-            agentName={arrival.data?.name ?? null}
-            call={firstCall.data ?? null}
-            timedOut={timedOut}
-            isError={login.isError || arrival.isError || firstCall.isError}
-            onAddApp={() => setAddOpen(true)}
+            timedOut={!watchWindow}
+            isError={login.isError}
           />
         )}
-        {signedInAlready ? (
-          <ClosedTerminalPrompt signedInAs={user?.email ?? null} />
-        ) : null}
+        {/* Signed in, the vault is opening: there is nothing to skip. */}
+        {signedInAlready ? null : (
+          <Button asChild variant="ghost" className="self-center">
+            <Link href={home}>Skip for now</Link>
+          </Button>
+        )}
       </div>
-      {vault.data ? (
-        <AddItemDialog
-          vault={{
-            id: vaultId,
-            name: vault.data.name,
-            personal: vault.data.personal,
-            logoUrl: vault.data.logoUrl,
-          }}
-          open={addOpen}
-          onOpenChange={setAddOpen}
-        />
-      ) : null}
     </OnboardingFrame>
   );
 };

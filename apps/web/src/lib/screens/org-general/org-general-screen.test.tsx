@@ -11,11 +11,16 @@ const state = vi.hoisted(() => ({
   remove: vi.fn(),
   getMe: vi.fn(),
   push: vi.fn(),
+  toast: vi.fn(),
 }));
 
 vi.mock("@/hooks/use-me", () => ({ useMe: () => state.me }));
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push: state.push }) }));
-vi.mock("sonner", () => ({ toast: { success: vi.fn() } }));
+vi.mock("sonner", () => ({ toast: { success: state.toast } }));
+// Leaving is the build's (`@private/org-leave`, tested with it): here, only
+// what General hands it.
+const leaveCard = vi.hoisted(() => vi.fn(() => null));
+vi.mock("@private/org-leave", () => ({ LeaveOrgCard: leaveCard }));
 // The /v2 client is the boundary: the hooks' own logic (where to go after a
 // delete, the default-org cookie) runs for real.
 vi.mock("@/lib/api/v2-org", () => ({
@@ -58,6 +63,8 @@ afterEach(() => {
   state.remove.mockReset();
   state.getMe.mockReset();
   state.push.mockReset();
+  state.toast.mockReset();
+  leaveCard.mockClear();
   document.cookie = "onecli-default-org=;path=/;max-age=0";
 });
 
@@ -73,7 +80,7 @@ const drawMe = (me: unknown) => {
 describe("Settings > General: reading /v2/me", () => {
   it("shows a skeleton while /v2/me loads", () => {
     drawMe({ isPending: true, isError: false });
-    expect(screen.getByText("Loading")).toBeInTheDocument();
+    expect(screen.getByText("Loading settings")).toBeInTheDocument();
     expect(screen.queryByLabelText("Organization name")).toBeNull();
   });
 
@@ -109,21 +116,51 @@ describe("Settings > General: reading /v2/me", () => {
 });
 
 describe("Settings > General", () => {
-  it("is not found for a member, as for a stranger", () => {
+  it("shows a member the name, read only, and leaving, not deleting", () => {
     draw("member");
-    expect(screen.getByRole("heading", { name: "Not found" })).toBeVisible();
-    expect(screen.queryByLabelText("Organization name")).toBeNull();
-  });
-
-  it("shows an admin the name, read only, and no danger card", () => {
-    draw("admin");
     expect(screen.getByLabelText("Organization name")).toHaveAttribute(
       "readonly",
     );
     expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
     expect(
+      screen.getByText(/The organization's name, .*and leaving it\./),
+    ).toBeVisible();
+    expect(leaveCard).toHaveBeenLastCalledWith(
+      { orgId: "o1", orgName: "Acme", isOwner: false },
+      undefined,
+    );
+    expect(
       screen.queryByRole("button", { name: "Delete organization" }),
     ).toBeNull();
+  });
+
+  it("shows an admin the name, read only, and leaving, not deleting", () => {
+    draw("admin");
+    expect(screen.getByLabelText("Organization name")).toHaveAttribute(
+      "readonly",
+    );
+    expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+    expect(leaveCard).toHaveBeenLastCalledWith(
+      { orgId: "o1", orgName: "Acme", isOwner: false },
+      undefined,
+    );
+    expect(
+      screen.queryByRole("button", { name: "Delete organization" }),
+    ).toBeNull();
+  });
+
+  it("shows the owner leaving as an owner, and deleting", () => {
+    draw("owner");
+    expect(
+      screen.getByText(/The organization's name, .*and deleting it\./),
+    ).toBeVisible();
+    expect(leaveCard).toHaveBeenLastCalledWith(
+      { orgId: "o1", orgName: "Acme", isOwner: true },
+      undefined,
+    );
+    expect(
+      screen.getByRole("region", { name: "Delete organization" }),
+    ).toBeVisible();
   });
 
   it("lets the owner rename, trimmed", async () => {
@@ -226,6 +263,17 @@ describe("Settings > General", () => {
     expect(state.remove).toHaveBeenCalledWith("o1");
     await vi.waitFor(() => expect(state.push).toHaveBeenCalledWith("/o/o2"));
     expect(document.cookie).toContain("onecli-default-org=o2");
+    expect(state.toast).toHaveBeenCalledWith("Acme deleted");
+    // The dialog stays, locked, until the next page replaces this one.
+    expect(
+      Array.from(dialog.querySelectorAll("button")).map((b) => [
+        b.textContent,
+        b.disabled,
+      ]),
+    ).toEqual([
+      ["Cancel", true],
+      ["Deleting…", true],
+    ]);
   });
 
   it("after deleting the last org, goes to make one and clears the cookie", async () => {

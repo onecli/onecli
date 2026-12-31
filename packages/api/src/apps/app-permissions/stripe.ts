@@ -163,7 +163,7 @@ export const stripePermissions: AppPermissionDefinition = {
         id: "write_all",
         name: "All write operations",
         description:
-          "Any Stripe write — including refunds, payouts, and cancellations",
+          "Any Stripe write, including refunds, payouts, and cancellations",
         hostPattern: "api.stripe.com",
         pathPattern: "/v1/*",
         // Covers the v2 namespace too (`/v2/money_management/...` moves real
@@ -223,7 +223,7 @@ export const stripePermissions: AppPermissionDefinition = {
         {
           id: "create_refund",
           name: "Create refund",
-          description: "Refund a charge — moves real money back to a customer",
+          description: "Refund a charge. Moves real money back to a customer",
           hostPattern: "api.stripe.com",
           pathPattern: "/v1/refunds",
           method: "POST",
@@ -231,7 +231,7 @@ export const stripePermissions: AppPermissionDefinition = {
         {
           id: "create_payout",
           name: "Create payout",
-          description: "Pay out funds to your bank account — moves real money",
+          description: "Pay out funds to your bank account. Moves real money",
           hostPattern: "api.stripe.com",
           pathPattern: "/v1/payouts",
           method: "POST",

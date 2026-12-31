@@ -11,13 +11,16 @@
 //!   policy request each is judged as;
 //! - [`target`]: the stored connection settings, decoded and validated;
 //! - [`upstream`]: the guarded dial and TLS configuration to the server;
-//! - [`login`]: the agent token and connection id turned into a session;
+//! - [`login`]: the session token and connection id turned into a session;
 //! - [`gate`]: one unit of work judged, held for approval, and audited;
 //! - [`limits`]: the bounds every session runs under;
 //! - [`parse_pool`]: parsing untrusted SQL off the async runtime, in bounded
 //!   memory.
 
 pub mod gate;
+/// The count of refused credentials by address, shared with the proxy's
+/// door: a database door counts its refused logins in the same one.
+pub use proxy::throttle;
 pub mod limits;
 pub mod login;
 pub mod parse_pool;

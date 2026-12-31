@@ -11,18 +11,18 @@ import { PendingLanding } from "./pending-landing";
  * shaped by the URL being opened, so a first load reads as one page filling
  * in, never a spinner, a blank shell and then a different skeleton.
  *
- * - The home page and an old address that only forwards (every `/w/` one
- *   included): `PendingLanding`, as their new page is not known until
- *   the server answers.
- * - A 3.0 screen (`/o/<orgId>/...`) or the profile (`/account`): the new
- *   shell's own skeleton.
- * - Anything else: the same, as every page that renders draws the new
- *   shell.
+ * - The home page and an address that only forwards (the short link
+ *   `/v/<vaultId>` included): `PendingLanding`, as their page is not known
+ *   until the answer is in.
+ * - Anything else (`/o/<orgId>/...`, `/account`): the shell's own
+ *   skeleton, as every page that renders draws the shell, with `page` in
+ *   its panel: the page's own skeleton, so the page lands where it stood.
+ *   Left out: a generic page of blocks.
  */
-export const PendingDashboard = () => {
+export const PendingDashboard = ({ page }: { page?: React.ReactNode }) => {
   const pathname = usePathname();
   if (pathname === "/" || isRedirectOnlyPath(pathname)) {
     return <PendingLanding />;
   }
-  return <ScreensShellSkeleton />;
+  return <ScreensShellSkeleton body={page} />;
 };

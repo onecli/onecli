@@ -89,8 +89,8 @@ spec:
                 secretKeyRef:
                   name: {{ include "onecli.secretsName" . }}
                   key: GATEWAY_INTERNAL_SECRET
-            # The same value as the api: the gateway checks an agent's
-            # credential, and an old key moved to hashed storage, against
+            # The same value as the api: the gateway checks a session's
+            # token, and an old key moved to hashed storage, against
             # the hashes the api stored. While rotating it, set earlier
             # values, comma-separated, as CREDENTIAL_PEPPER_SECRET_OLD
             # through gateway.extraEnv (and api.extraEnv). Optional so an

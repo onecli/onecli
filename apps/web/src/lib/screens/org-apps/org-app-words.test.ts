@@ -322,12 +322,12 @@ describe("the accounts a change disconnects", () => {
   it("counts the organization's and the vaults' together", () => {
     expect(
       dependentCount({
-        dependents: { orgConnections: 1, workspaceConnections: 2 },
+        dependents: { orgConnections: 1, vaultConnections: 2 },
       }),
     ).toBe(3);
     expect(
       dependentCount({
-        dependents: { orgConnections: 0, workspaceConnections: 0 },
+        dependents: { orgConnections: 0, vaultConnections: 0 },
       }),
     ).toBe(0);
   });

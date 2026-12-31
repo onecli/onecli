@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { Prisma, db } from "@onecli/db";
 import { createMiddleware } from "hono/factory";
 import type { MiddlewareHandler } from "hono";
@@ -6,6 +6,7 @@ import { apiKeyBearer } from "../../middleware/auth/api-key";
 import type { ApiEnv } from "../../types";
 import { logger } from "../logger";
 import { sortKeys } from "../sort-keys";
+import { derivedKey } from "./derived-key";
 import { errorResponse } from "./errors";
 
 /**
@@ -37,17 +38,63 @@ export const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
  */
 export const IN_FLIGHT_CUTOFF_MS = 5 * 60 * 1000;
 
-/** How a route treats the header. `refuse`: the answer must not be stored. */
-export type IdempotencyMode = "accept" | "refuse";
+/**
+ * How a route treats the header. `accept` takes it. The two others refuse
+ * it, each for a reason of its own:
+ * - `refuse`: the answer shows a secret once and must not be stored.
+ * - `refuse-not-stored`: no secret is shown, and still no answer of this
+ *   call is stored: it has no caller to keep one for (a person with no
+ *   organization, or nobody), or its body holds what must not be kept.
+ * - `refuse-own-call`: a session's own call. No answer of a session is
+ *   stored, and none needs to be: such a call is safe to send again.
+ */
+export type IdempotencyMode =
+  | "accept"
+  | "refuse"
+  | "refuse-not-stored"
+  | "refuse-own-call";
+
+/** A mode that refuses the header. */
+export type IdempotencyRefusal = Exclude<IdempotencyMode, "accept">;
+
+/**
+ * Why each refusing mode refuses, in one place: the 400's message and the
+ * header's description in the OpenAPI file are both made from it.
+ */
+const REFUSAL_REASON: Record<IdempotencyRefusal, string> = {
+  refuse: "its answer shows a secret once and is never stored",
+  "refuse-not-stored": "its answer is never stored",
+  "refuse-own-call": "a session's own calls are safe to send again",
+};
+
+/** What the 400 says when the header is sent to a call that refuses it. */
+export const refusalMessage = (mode: IdempotencyRefusal): string =>
+  `This call does not take ${IDEMPOTENCY_HEADER}: ${REFUSAL_REASON[mode]}. Send it without the header.`;
+
+/** What the OpenAPI file says of the header on a call that refuses it. */
+export const refusalDescription = (mode: IdempotencyRefusal): string =>
+  `Not accepted on this call: ${REFUSAL_REASON[mode]}. Sending it is 400 bad_request.`;
 
 const VALID_KEY = /^[\x21-\x7e]{1,255}$/;
 
+/** The HKDF label: this key is for request hashes only. */
+const REQUEST_HASH_KEY_LABEL = "onecli/v2/idempotency-request-hash";
+
+const requestHashKey = (): Buffer =>
+  derivedKey(REQUEST_HASH_KEY_LABEL, "An Idempotency-Key");
+
 /**
- * SHA-256 of what the call asks for: the target (the path with its values
- * and the sorted query) and the canonical JSON body, or the raw text when
- * the body is not JSON. The target matters because `route` is the declared
- * path: `/vaults/{id}/items` names every vault, so without it a retry sent
- * to another vault with the same key and body would replay the first one.
+ * A keyed hash (HMAC-SHA256) of what the call asks for: the target (the
+ * path with its values and the sorted query) and the canonical JSON body,
+ * or the raw text when the body is not JSON. The target matters because
+ * `route` is the declared path: `/vaults/{id}/services` names every vault,
+ * so without it a retry sent to another vault with the same key and body
+ * would replay the first one.
+ *
+ * Keyed, never a plain SHA-256: a body may hold a secret's value (a new
+ * service, a sign-in, an invite), and the hash is stored for 24 hours in a
+ * plain column. With a key the database does not hold (`derivedKey`), a
+ * reader of the table cannot test a guessed value against it.
  */
 export const requestHash = (text: string, target = ""): string => {
   let material = text;
@@ -58,7 +105,7 @@ export const requestHash = (text: string, target = ""): string => {
       material = text;
     }
   }
-  return createHash("sha256")
+  return createHmac("sha256", requestHashKey())
     .update(JSON.stringify({ target, body: material }))
     .digest("hex");
 };
@@ -94,7 +141,7 @@ export const isStoredStatus = (status: number): boolean =>
 
 /**
  * The middleware `v2Route()` puts on every create. `route` is the declared
- * path (`/vaults/{id}/items`), never the raw URL.
+ * path (`/vaults/{id}/services`), never the raw URL.
  */
 export const idempotency = (
   method: string,
@@ -105,12 +152,8 @@ export const idempotency = (
     const key = c.req.header(IDEMPOTENCY_HEADER);
     if (key === undefined) return next();
 
-    if (mode === "refuse") {
-      return errorResponse(
-        c,
-        "bad_request",
-        `This call does not take ${IDEMPOTENCY_HEADER}: its answer shows a secret once and is never stored. Send it without the header.`,
-      );
+    if (mode !== "accept") {
+      return errorResponse(c, "bad_request", refusalMessage(mode));
     }
     if (!VALID_KEY.test(key)) {
       return errorResponse(

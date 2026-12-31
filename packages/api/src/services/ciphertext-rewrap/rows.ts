@@ -39,9 +39,11 @@ export const SHARED_CELLS = {
   },
   // A key's earlier values. Sealed for their own rows, so a rotation of
   // the key rewrites them as it does the key.
-  itemVersion: {
-    owner: CIPHERTEXT_COLUMNS.itemVersion,
-    liveTable: "item_versions",
+  serviceVersion: {
+    owner: CIPHERTEXT_COLUMNS.serviceVersion,
+    // The table's own name. The sealed owner name above stays as it was
+    // sealed.
+    liveTable: "service_versions",
     liveColumn: "encrypted_value",
     ownedThrough: "organization",
   },

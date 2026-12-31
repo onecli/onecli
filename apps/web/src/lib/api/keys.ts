@@ -1,132 +1,38 @@
 import type { ApiScope } from "./api-scope";
-import type { PageScope } from "./scope";
+import type { ServiceListFilter } from "./v2-services";
 
 /**
- * The query keys of one scope: the organization (and old workspace) the
- * page being drawn names. Hooks take them from `useQueryKeys()`, which reads
+ * The query keys of one scope: the organization the page being drawn
+ * names. Hooks take them from `useQueryKeys()`, which reads
  * the router's pathname, never `window.location`: an address read while a
  * navigation renders is still the previous page's, and its organization's
  * cached answers would be shown in the next one. Every key that depends on
  * the organization carries it, so two organizations never share an entry.
  */
 export const queryKeysFor = (apiScope: ApiScope) => {
-  /** The organization and workspace of the page, for the `/v1` keys. */
-  const scope = () =>
-    [
-      apiScope.organizationId ?? "default",
-      apiScope.workspaceId ?? "default",
-    ] as const;
+  /** The organization of the page, for the `/v1` keys. */
+  const scope = () => [apiScope.organizationId ?? "default"] as const;
 
   /**
    * The `/v2` keys' scope. `/v2` screens live under `/o/<id>` URLs, so this
-   * is the URL's organization. Off an org URL (a `/w/<id>` page) the
-   * server resolves the organization from `X-Workspace-Id`, which the client
-   * cannot see. There the workspace stands in, so two workspaces in two
-   * organizations never share a key (and serve each other's answer).
+   * is the URL's organization.
    */
-  const orgScope = () => {
-    if (apiScope.organizationId) return apiScope.organizationId;
-    return apiScope.workspaceId
-      ? `workspace:${apiScope.workspaceId}`
-      : "default";
-  };
+  const orgScope = () => apiScope.organizationId ?? "default";
 
   const queryKeys = {
-    /** The `/v1` scope pair (organization, workspace) on its own, for keys
-     *  kept beside the code that reads them. */
+    /** The `/v1` scope (the organization) on its own, for keys kept
+     *  beside the code that reads them. */
     scope,
-    agents: {
-      // The namespace root — the ONE key that sweeps both the URL-scoped keys
-      // below AND the deliberately unscoped for-workspace keys (the sidebar's
-      // rows). Mutations that change agent facts chrome renders (rows, names,
-      // avatars) invalidate this; all() misses for-workspace.
-      root: () => ["agents"] as const,
-      all: () => [...queryKeys.agents.root(), ...scope()] as const,
-      list: () => [...queryKeys.agents.all(), "list"] as const,
-      detail: (agentId: string) =>
-        [...queryKeys.agents.all(), "detail", agentId] as const,
-      // Explicitly-targeted workspace (the org-level picker, the sidebar) —
-      // keyed by that workspace, deliberately outside the URL-derived scope()
-      // prefix. Under root(), so the namespace sweep still reaches it.
-      forWorkspace: (workspaceId: string) =>
-        [...queryKeys.agents.root(), "for-workspace", workspaceId] as const,
-    },
-    secrets: {
-      all: () => ["secrets", ...scope()] as const,
-      list: () => [...queryKeys.secrets.all(), "list"] as const,
-    },
-    policy: {
-      all: () => ["policy", ...scope()] as const,
-      rules: (pageScope: PageScope = "workspace") =>
-        [...queryKeys.policy.all(), "rules", pageScope] as const,
-      default: (pageScope: PageScope = "workspace") =>
-        [...queryKeys.policy.all(), "default", pageScope] as const,
-    },
-    domains: {
-      all: () => ["domains", ...scope()] as const,
-      list: () => [...queryKeys.domains.all(), "list"] as const,
-    },
     org: {
-      // Current-org reads, keyed per URL scope like every other namespace. On
-      // /w/ pages the org slot is "default" (the org-id regex only matches
-      // /org/ paths) and the WORKSPACE id is the real discriminator: globally
-      // unique, so entries never bleed across orgs. A consumer on a route
-      // matching NEITHER regex would key to ["org","default","default"] and
-      // must not trust that entry across org switches.
+      // Current-org reads, keyed per URL scope like every other namespace. A
+      // consumer on a route that names no organization keys to
+      // ["org","default"] and must not trust that entry across org switches.
       all: () => ["org", ...scope()] as const,
       membership: () => [...queryKeys.org.all(), "membership"] as const,
-      connectionTestOrganization: () =>
-        [...queryKeys.org.all(), "connection-test-organization"] as const,
     },
     orgMembers: {
       all: () => ["org-members", ...scope()] as const,
       list: () => [...queryKeys.orgMembers.all(), "list"] as const,
-    },
-    grants: {
-      all: () => ["grants", ...scope()] as const,
-      agent: (agentId: string) =>
-        [...queryKeys.grants.all(), "agent", agentId] as const,
-      connection: (connectionId: string) =>
-        [...queryKeys.grants.all(), "connection", connectionId] as const,
-      /** Every secret's agent view (`secret(id)` below): agent CRUD
-       * changes their rows. */
-      secrets: () => [...queryKeys.grants.all(), "secret"] as const,
-      secret: (secretId: string) =>
-        [...queryKeys.grants.secrets(), secretId] as const,
-    },
-    connections: {
-      root: () => ["connections"] as const,
-      all: () => [...queryKeys.connections.root(), ...scope()] as const,
-      list: (pageScope: PageScope = "workspace") =>
-        [...queryKeys.connections.all(), "list", pageScope] as const,
-      byProvider: (provider: string) =>
-        [...queryKeys.connections.all(), "provider", provider] as const,
-      githubInstallations: (pageScope: PageScope = "workspace") =>
-        [
-          ...queryKeys.connections.all(),
-          "github-installations",
-          pageScope,
-        ] as const,
-      githubConnectionRepos: (
-        connectionId: string,
-        pageScope: PageScope = "workspace",
-      ) =>
-        [
-          ...queryKeys.connections.all(),
-          "github-connection-repos",
-          pageScope,
-          connectionId,
-        ] as const,
-    },
-    workspaces: {
-      all: () => ["workspaces", ...scope()] as const,
-      // organizationId only when explicitly overridden (account-route picker).
-      list: (organizationId?: string) =>
-        [
-          ...queryKeys.workspaces.all(),
-          "list",
-          organizationId ?? "url",
-        ] as const,
     },
     appPermissionDefinitions: {
       // Global static catalog (identical across orgs/workspaces) — deliberately
@@ -141,35 +47,31 @@ export const queryKeysFor = (apiScope: ApiScope) => {
       // `scope()` to read (the ids are in the query string). Keying on the
       // explicit scope instead of the URL is what keeps two popups opened for
       // different tenants from sharing one cache entry.
-      all: (scope?: { workspaceId?: string; orgId?: string }) =>
+      all: (scope?: { vaultId?: string; orgId?: string }) =>
         [
           "aws-external-id",
           scope?.orgId ?? "-",
-          scope?.workspaceId ?? "-",
+          scope?.vaultId ?? "-",
         ] as const,
     },
-    appConfig: {
-      all: () => ["appConfig", ...scope()] as const,
-      status: (provider: string, pageScope: PageScope) =>
-        [...queryKeys.appConfig.all(), provider, pageScope] as const,
-      configured: (pageScope: PageScope) =>
-        [...queryKeys.appConfig.all(), "configured", pageScope] as const,
-      envDefaults: () => [...queryKeys.appConfig.all(), "envDefaults"] as const,
+    connectFields: {
+      // What a connection's connect form starts from, read in the connect
+      // popup. Keyed on the scope the window was told, as `awsExternalId`
+      // is: its address names no organization for `scope()` to read.
+      one: (
+        scope: { vaultId?: string; orgId?: string },
+        connectionId: string,
+      ) =>
+        [
+          "connect-fields",
+          scope.orgId ?? "-",
+          scope.vaultId ?? "-",
+          connectionId,
+        ] as const,
     },
-    reachableApps: {
-      all: () => ["reachableApps", ...scope()] as const,
-      available: () => [...queryKeys.reachableApps.all(), "available"] as const,
-    },
-    counts: {
-      all: () => ["counts", ...scope()] as const,
-    },
-    // Instance metadata is deployment-global — no org/workspace scope key.
-    instance: {
-      all: () => ["instance"] as const,
-    },
-    // The account is PER-USER, deliberately unscoped (the instance
-    // precedent): what deleting it does to the user's organizations does not
-    // depend on which one the URL happens to name.
+    // The account is PER-USER, deliberately unscoped: what deleting it does
+    // to the user's organizations does not depend on which one the URL
+    // happens to name.
     user: {
       all: () => ["user"] as const,
       deletionImpact: () =>
@@ -182,100 +84,108 @@ export const queryKeysFor = (apiScope: ApiScope) => {
      * organizations or your role in one refreshes it.
      */
     me: () => ["me"] as const,
-    installInfo: {
-      all: () => ["install-info", ...scope()] as const,
-    },
-    vaults: {
-      all: () => ["vaults", ...scope()] as const,
-      list: () => [...queryKeys.vaults.all(), "list"] as const,
-    },
-    activity: {
-      all: () => ["activity", ...scope()] as const,
-      list: (params: object) =>
-        [...queryKeys.activity.all(), "list", params] as const,
-    },
-    approvals: {
-      all: () => ["approvals", ...scope()] as const,
-      list: () => [...queryKeys.approvals.all(), "list"] as const,
-    },
-    appBlocklist: {
-      all: () => ["appBlocklist", ...scope()] as const,
-      byProvider: (provider: string) =>
-        [...queryKeys.appBlocklist.all(), provider] as const,
-    },
-    dropbox: {
-      all: () => ["dropbox", ...scope()] as const,
-      folders: (connectionId: string, path: string) =>
-        [...queryKeys.dropbox.all(), "folders", connectionId, path] as const,
-    },
-    googleDrive: {
-      all: () => ["googleDrive", ...scope()] as const,
-      folders: (connectionId: string, parentId: string) =>
-        [
-          ...queryKeys.googleDrive.all(),
-          "folders",
-          connectionId,
-          parentId,
-        ] as const,
-      folderNames: (connectionId: string, ids: string) =>
-        [...queryKeys.googleDrive.all(), "names", connectionId, ids] as const,
-    },
-    onepassword: {
-      all: () => ["onepassword", ...scope()] as const,
-      status: () => [...queryKeys.onepassword.all(), "status"] as const,
-      vaults: () => [...queryKeys.onepassword.all(), "vaults"] as const,
-      items: (vaultId: string) =>
-        [...queryKeys.onepassword.all(), "items", vaultId] as const,
-      fields: (vaultId: string, itemId: string) =>
-        [...queryKeys.onepassword.all(), "fields", vaultId, itemId] as const,
-    },
+    /**
+     * `POST /v2/signups/lookup`: the sign-up a claim link names, read before
+     * any sign-in. The link's token is never part of the key: one `/claim`
+     * page reads one link.
+     */
+    signupClaim: () => ["signup-claim"] as const,
+    /**
+     * `GET /v2/mcp-authorizations/{id}`: a chat app's request to connect,
+     * as the person who decides reads it. The call names no organization,
+     * so its key names none either.
+     */
+    mcpAuthorization: (id: string) => ["mcp-authorization", id] as const,
     /**
      * The `/v2` screens' keys. Scoped by organization only: a `/v2` read
-     * never depends on the URL's workspace. Each resource has a `root()` so
+     * never depends on the URL's vault. Each resource has a `root()` so
      * one invalidation sweeps all of its keys.
      */
     v2: {
       /** `orgId`: an organization the page does not name, read by name (the
        *  sidebar on `/account`). Its answers are that organization's. */
       root: (orgId?: string) => ["v2", orgId ?? orgScope()] as const,
-      /** Where an old `/w/` link goes (`OldWorkspaceLink`), with the agent's
-       *  connect request it carries, if any. */
-      oldLink: (pathname: string, connect: string | null = null) =>
-        [...queryKeys.v2.root(), "old-link", pathname, connect] as const,
+      /** Where a short link (`/v/<vaultId>`) goes, with the query it
+       *  carries. */
+      vaultLink: (vaultId: string, query: string) =>
+        [...queryKeys.v2.root(), "vault-link", vaultId, query] as const,
+      /** A vault named by id alone, found in the person's organizations
+       *  (the page an app's connect returns to). */
+      linkedVault: (vaultId: string) =>
+        [...queryKeys.v2.root(), "linked-vault", vaultId] as const,
       vaults: {
         root: (orgId?: string) =>
           [...queryKeys.v2.root(orgId), "vaults"] as const,
+        /** Every list of vaults, and no single one. */
+        lists: () => [...queryKeys.v2.vaults.root(), "list"] as const,
         /** `orgId`: an organization the URL does not name (the sidebar on
          *  `/account`). The list is that organization's, under its root. */
         list: (q: string, cursor: string | null, orgId?: string) =>
           [...queryKeys.v2.vaults.root(orgId), "list", q, cursor] as const,
-        /** The person's own personal vault (the sidebar, when the list's
-         *  first page does not hold it). `orgId` as for `list`. */
-        personal: (orgId?: string) =>
-          [...queryKeys.v2.vaults.root(orgId), "personal"] as const,
-        detail: (id: string) =>
-          [...queryKeys.v2.vaults.root(), "detail", id] as const,
+        /** Every single vault, and no list. */
+        details: () => [...queryKeys.v2.vaults.root(), "detail"] as const,
+        detail: (id: string) => [...queryKeys.v2.vaults.details(), id] as const,
         /** The first vaults that match, for a vault picker. */
         picker: (q: string) =>
           [...queryKeys.v2.vaults.root(), "picker", q] as const,
       },
-      items: {
-        root: () => [...queryKeys.v2.root(), "items"] as const,
-        /** Every vault's item list, and no single item. */
-        lists: () => [...queryKeys.v2.items.root(), "list"] as const,
+      services: {
+        /** `orgId`: an organization the page does not name (a connect
+         *  page, which a vault's connect link opened). */
+        root: (orgId?: string) =>
+          [...queryKeys.v2.root(orgId), "services"] as const,
+        /** Every vault's service list, and no single service. */
+        lists: () => [...queryKeys.v2.services.root(), "list"] as const,
         list: (vaultId: string) =>
-          [...queryKeys.v2.items.lists(), vaultId] as const,
-        /** A vault's deleted items. Under `lists()`, so every write that
+          [...queryKeys.v2.services.lists(), vaultId] as const,
+        /** Get started's check for a service of the vault's own. Under the
+         *  vault's list, so a service write asks it again. */
+        setup: (vaultId: string) =>
+          [...queryKeys.v2.services.list(vaultId), "setup"] as const,
+        /** One page of a vault's services: of every kind, of one kind, or
+         *  of one secret manager's keys. */
+        page: (
+          vaultId: string,
+          cursor: string | null,
+          { kind = null, source = null }: ServiceListFilter = {},
+        ) =>
+          kind === null && source === null
+            ? ([...queryKeys.v2.services.list(vaultId), cursor] as const)
+            : ([
+                ...queryKeys.v2.services.list(vaultId),
+                cursor,
+                kind,
+                source,
+              ] as const),
+        /** Every service of a vault, read page after page. */
+        every: (vaultId: string) =>
+          [...queryKeys.v2.services.list(vaultId), "every"] as const,
+        /** Every app of a vault, read page after page with no limit. */
+        everyApp: (vaultId: string) =>
+          [...queryKeys.v2.services.list(vaultId), "every", "app"] as const,
+        /** A vault's deleted services. Under `lists()`, so every write that
          *  refreshes the lists refreshes this one too. */
         deleted: (vaultId: string) =>
-          [...queryKeys.v2.items.lists(), "deleted", vaultId] as const,
+          [...queryKeys.v2.services.lists(), "deleted", vaultId] as const,
+        /** What agents asked for on a vault and it lacks. Under `lists()`:
+         *  a service that is added leaves this list too. */
+        requested: (vaultId: string) =>
+          [...queryKeys.v2.services.lists(), "requested", vaultId] as const,
+        /** The order a vault's LLM keys are tried in. Under the vault's
+         *  list, so a key added or removed asks it again. */
+        llmKeyOrder: (vaultId: string) =>
+          [...queryKeys.v2.services.list(vaultId), "llm-key-order"] as const,
+        /** Which of a vault's LLM keys rest now. Under the vault's list, so
+         *  a service write (a value replaced, a sign-in) asks it again. */
+        llmKeyRests: (vaultId: string) =>
+          [...queryKeys.v2.services.list(vaultId), "llm-key-rests"] as const,
         detail: (id: string) =>
-          [...queryKeys.v2.items.root(), "detail", id] as const,
+          [...queryKeys.v2.services.root(), "detail", id] as const,
       },
       permissions: {
         root: () => [...queryKeys.v2.root(), "permissions"] as const,
-        detail: (itemId: string) =>
-          [...queryKeys.v2.permissions.root(), "detail", itemId] as const,
+        detail: (serviceId: string) =>
+          [...queryKeys.v2.permissions.root(), "detail", serviceId] as const,
       },
       /** The apps that can be connected (`GET /v2/apps`). */
       apps: {
@@ -284,24 +194,44 @@ export const queryKeysFor = (apiScope: ApiScope) => {
         list: (vaultId: string | null = null) =>
           [...queryKeys.v2.apps.root(), "list", vaultId] as const,
       },
-      agents: {
-        root: () => [...queryKeys.v2.root(), "agents"] as const,
-        /** `vaultId` null: every vault the person can use (the Agents
-         *  page with no Vault filter). */
-        list: (vaultId: string | null, q: string, cursor: string | null) =>
-          [...queryKeys.v2.agents.root(), "list", vaultId, q, cursor] as const,
-        detail: (id: string) =>
-          [...queryKeys.v2.agents.root(), "detail", id] as const,
-      },
       /** The person's own API keys (`GET /v2/keys`). */
       apiKeys: {
         root: () => [...queryKeys.v2.root(), "api-keys"] as const,
         list: () => [...queryKeys.v2.apiKeys.root(), "list"] as const,
-        /** The first-run check for the key `onecli login` made. */
-        cliLogin: () => [...queryKeys.v2.apiKeys.root(), "cli-login"] as const,
-        /** The person's own signed-in agent: their live `onecli login` key. */
-        yourAgent: () =>
-          [...queryKeys.v2.apiKeys.root(), "your-agent"] as const,
+      },
+      /** `/v2` machine identities: each belongs to one vault. */
+      machines: {
+        root: () => [...queryKeys.v2.root(), "machines"] as const,
+        /** Every list of machines, and no single one. */
+        lists: () => [...queryKeys.v2.machines.root(), "list"] as const,
+        /** One vault's list, every page. */
+        vaultLists: (vaultId: string) =>
+          [...queryKeys.v2.machines.lists(), vaultId] as const,
+        /** One page of a vault's machines. */
+        list: (vaultId: string, cursor: string | null) =>
+          [...queryKeys.v2.machines.vaultLists(vaultId), cursor] as const,
+        /** Get started's check for a machine of the vault. */
+        setup: (vaultId: string) =>
+          [...queryKeys.v2.machines.vaultLists(vaultId), "setup"] as const,
+        detail: (id: string) =>
+          [...queryKeys.v2.machines.root(), "detail", id] as const,
+        /** One machine's auth keys, page after page. */
+        authKeys: (id: string) =>
+          [...queryKeys.v2.machines.root(), "auth-keys", id] as const,
+      },
+      /** The person's own devices (`/v2/me/devices`): on `/account`, every
+       *  organization's (scope "default"); under `/o`, that one's. */
+      devices: {
+        root: () => [...queryKeys.v2.root(), "devices"] as const,
+        /** The list, page after page. */
+        list: () => [...queryKeys.v2.devices.root(), "list"] as const,
+        /** The first-run check for the device `onecli login` made. */
+        firstDevice: () =>
+          [...queryKeys.v2.devices.root(), "first-device"] as const,
+        /** Get started's check for a device of the person's. */
+        setup: () => [...queryKeys.v2.devices.root(), "setup"] as const,
+        /** Whether a device of the person's is signed in here. */
+        signedIn: () => [...queryKeys.v2.devices.root(), "signed-in"] as const,
       },
       /** The organization's own OAuth apps (`/v2/org/apps`). */
       orgApps: {
@@ -310,22 +240,45 @@ export const queryKeysFor = (apiScope: ApiScope) => {
         detail: (provider: string) =>
           [...queryKeys.v2.orgApps.root(), "detail", provider] as const,
       },
-      /** A vault's password managers: the paired ones (`/v2`), and what the
-       *  gateway says of each. The vault is its own part, so one vault's
-       *  reads share a prefix and another vault's are never touched. */
+      /** The chat apps that may connect over MCP (`/v2/org/mcp-apps`).
+       *  `orgId`: an organization the page does not name (the page that
+       *  approves a chat app). */
+      orgMcpApps: {
+        root: (orgId?: string) =>
+          [...queryKeys.v2.root(orgId), "org-mcp-apps"] as const,
+        list: () => [...queryKeys.v2.orgMcpApps.root(), "list"] as const,
+      },
+      /** A vault's secret managers: the connected ones, one with its
+       *  live state, and what one holds. The vault is its own part, so one
+       *  vault's reads share a prefix and another vault's are never touched. */
       sources: {
         root: () => [...queryKeys.v2.root(), "sources"] as const,
         vault: (vaultId: string) =>
           [...queryKeys.v2.sources.root(), vaultId] as const,
         list: (vaultId: string) =>
           [...queryKeys.v2.sources.vault(vaultId), "list"] as const,
-        status: (vaultId: string, provider: string) =>
-          [...queryKeys.v2.sources.vault(vaultId), "status", provider] as const,
+        detail: (vaultId: string, sourceId: string) =>
+          [...queryKeys.v2.sources.vault(vaultId), "detail", sourceId] as const,
+        entries: (
+          vaultId: string,
+          sourceId: string,
+          parent: string | null,
+          search: string,
+        ) =>
+          [
+            ...queryKeys.v2.sources.vault(vaultId),
+            "entries",
+            sourceId,
+            parent,
+            search,
+          ] as const,
       },
-      /** The request log and its counts. Read-only, 30 s stale, never
-       *  invalidated by a write. */
+      /** The request log and its counts. Read-only, 30 s stale, and read
+       *  again when a change notice names their vault (`lib/live`). */
       activity: {
-        root: () => [...queryKeys.v2.root(), "activity"] as const,
+        /** `orgId`: another organization's, as `v2.root` reads it. */
+        root: (orgId?: string) =>
+          [...queryKeys.v2.root(orgId), "activity"] as const,
         /** The vault is its own part, so one vault's pages share a prefix. */
         vaultLists: (vault: string | null) =>
           [...queryKeys.v2.activity.root(), "list", vault] as const,
@@ -338,58 +291,145 @@ export const queryKeysFor = (apiScope: ApiScope) => {
             filters,
             cursor,
           ] as const,
-        /** The first-run check for a call the Test key answered. */
-        firstTestCall: (vaultId: string) =>
-          [...queryKeys.v2.activity.root(), "first-call", vaultId] as const,
+        /** New agent session's wait for a session's first call. */
+        firstCall: (sessionId: string | null) =>
+          [...queryKeys.v2.activity.root(), "first-call", sessionId] as const,
       },
-      /** The Overview's totals (`GET /v2/counts`). Any vault, item or agent
-       *  write can move them, so they are read again when stale. */
-      counts: () => [...queryKeys.v2.root(), "counts"] as const,
       usage: {
         root: () => [...queryKeys.v2.root(), "usage"] as const,
+        /** Every count of requests, whatever its span and vault. */
+        summaries: () => [...queryKeys.v2.usage.root(), "summary"] as const,
+        vaultSummaries: (vault: string | null) =>
+          [...queryKeys.v2.usage.summaries(), vault] as const,
         summary: (
           days: import("./v2-usage").UsageDays,
           filters: import("./v2-usage").UsageFilters,
-        ) => [...queryKeys.v2.usage.root(), "summary", days, filters] as const,
+        ) =>
+          [
+            ...queryKeys.v2.usage.vaultSummaries(filters.vault ?? null),
+            days,
+            filters,
+          ] as const,
         vaultNames: () =>
           [...queryKeys.v2.usage.root(), "vault-names"] as const,
-        agentNames: () =>
-          [...queryKeys.v2.usage.root(), "agent-names"] as const,
       },
       /** `GET /v2/approvals`: the requests waiting on the person, per vault
        *  (null: every vault). Activity's waiting box reads it. */
       approvals: {
-        root: () => [...queryKeys.v2.root(), "approvals"] as const,
+        /** `orgId`: another organization's, as `v2.root` reads it. */
+        root: (orgId?: string) =>
+          [...queryKeys.v2.root(orgId), "approvals"] as const,
         list: (vault: string | null) =>
           [...queryKeys.v2.approvals.root(), "list", vault] as const,
       },
-      // The agent screens: the Agents tab, connect and the agent page.
-      /** Every vault's agent list (`agents.list`), and no single agent. */
-      agentLists: () => [...queryKeys.v2.agents.root(), "list"] as const,
-      /** One vault's agent lists, every search and page. */
-      vaultAgentLists: (vaultId: string) =>
-        [...queryKeys.v2.agentLists(), vaultId] as const,
-      /** The connect dialog's check for a new agent on a vault. */
-      agentArrival: (vaultId: string, since: string) =>
-        [...queryKeys.v2.agents.root(), "arrival", vaultId, since] as const,
-      /** The "agent connected" banner's reads, whatever it was closed for. */
-      newAgentLists: () => [...queryKeys.v2.agents.root(), "new"] as const,
-      /** The banner's read: the person's new agents after the ones they
-       *  closed it for (`null`: never closed). */
-      newAgents: (closedAt: string | null) =>
-        [...queryKeys.v2.newAgentLists(), closedAt] as const,
-      /** The first-run check for any agent on a vault. */
-      agentPresence: (vaultId: string) =>
-        [...queryKeys.v2.agents.root(), "presence", vaultId] as const,
+      /** `/v2/agent-sessions`. The vault and the state are their own
+       *  parts, so one vault's lists share a prefix. */
+      agentSessions: {
+        root: () => [...queryKeys.v2.root(), "agent-sessions"] as const,
+        /** Every list, and no single session. */
+        lists: () => [...queryKeys.v2.agentSessions.root(), "list"] as const,
+        /** One vault's lists (null: every vault's), every state, search
+         *  and page. */
+        vaultLists: (vaultId: string | null) =>
+          [...queryKeys.v2.agentSessions.lists(), vaultId] as const,
+        list: (
+          vaultId: string | null,
+          status: import("./v2-agent-sessions").SessionListState | null,
+          q: string,
+          cursor: string | null,
+          /** Only what this identity started. null: whoever started it. */
+          identityId: string | null = null,
+        ) =>
+          [
+            ...queryKeys.v2.agentSessions.vaultLists(vaultId),
+            status,
+            q,
+            cursor,
+            identityId,
+          ] as const,
+        details: () =>
+          [...queryKeys.v2.agentSessions.root(), "detail"] as const,
+        detail: (id: string) =>
+          [...queryKeys.v2.agentSessions.details(), id] as const,
+        /** The live sessions that list one service. Under the vault's
+         *  lists, so a session write refreshes it with them. */
+        ofService: (vaultId: string, serviceId: string) =>
+          [
+            ...queryKeys.v2.agentSessions.vaultLists(vaultId),
+            "service",
+            serviceId,
+          ] as const,
+        /** Get started's check for a session of the vault, live or over. */
+        setup: (vaultId: string) =>
+          [...queryKeys.v2.agentSessions.vaultLists(vaultId), "setup"] as const,
+        /** New agent session's wait for the session an agent starts
+         *  outside the dashboard. */
+        arrival: (
+          vaultId: string,
+          match: {
+            starter: string;
+            provider: string | null;
+            machineName: string | null;
+          },
+        ) =>
+          [
+            ...queryKeys.v2.agentSessions.vaultLists(vaultId),
+            "arrival",
+            match.starter,
+            match.provider,
+            match.machineName,
+          ] as const,
+      },
       /**
-       * The `/connect-agent` screen. Its URL names no organization, so the
+       * The approve page (`/approve/<vaultId>/<sessionId>`). Its URL names
+       * no organization: the lookup is keyed by the ids of the link, and
+       * every read after it by the organization the lookup found.
+       */
+      approve: {
+        link: (vaultId: string, sessionId: string) =>
+          [
+            ...queryKeys.v2.root(),
+            "approve",
+            "link",
+            vaultId,
+            sessionId,
+          ] as const,
+        session: (organizationId: string, sessionId: string) =>
+          [
+            ...queryKeys.v2.root(organizationId),
+            "approve",
+            "session",
+            sessionId,
+          ] as const,
+        waiting: (organizationId: string, vaultId: string) =>
+          [
+            ...queryKeys.v2.root(organizationId),
+            "approve",
+            "waiting",
+            vaultId,
+          ] as const,
+      },
+      /**
+       * A pick of a vault (the claim page, a connect link's pick, the page
+       * that approves a chat app). Its URL names no organization, so the
        * one the person picked is in the key itself.
        */
-      connectAgent: {
+      vaultPick: {
         vaults: (organizationId: string) =>
-          ["v2", organizationId, "connect-agent", "vaults"] as const,
-        personalVault: (organizationId: string) =>
-          ["v2", organizationId, "connect-agent", "personal-vault"] as const,
+          [
+            ...queryKeys.v2.root(organizationId),
+            "vault-pick",
+            "vaults",
+          ] as const,
+        services: (organizationId: string, vaultId: string) =>
+          [
+            ...queryKeys.v2.root(organizationId),
+            "vault-pick",
+            "services",
+            vaultId,
+          ] as const,
+        apps: (organizationId: string) =>
+          [...queryKeys.v2.root(organizationId), "vault-pick", "apps"] as const,
       },
     },
   };

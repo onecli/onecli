@@ -122,13 +122,13 @@ describe("vendor OAuth client groups", () => {
 
   it("spells out where a save lands, vendor-wide for a grouped app", () => {
     expect(credentialsScopeNote("gmail", "organization")).toMatch(
-      /^One Google client for all Google apps \(.+\) in every workspace in your organization\.$/,
+      /^One Google client for all Google apps \(.+\) in every vault in your organization\.$/,
     );
     expect(credentialsScopeNote("jira", "workspace")).toBe(
-      "One Atlassian client for all Atlassian apps (Jira, Confluence) in this workspace (overrides your organization's client).",
+      "One Atlassian client for all Atlassian apps (Jira, Confluence) in this vault (overrides your organization's client).",
     );
     expect(credentialsScopeNote("github", "workspace")).toBe(
-      "Applies to this workspace (overrides your organization's client).",
+      "Applies to this vault (overrides your organization's client).",
     );
   });
 

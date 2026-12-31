@@ -1,29 +1,24 @@
-import { Prisma, db } from "@onecli/db";
-import type { KeyPermission } from "../providers/types";
+import { db } from "@onecli/db";
+import type { Prisma } from "@onecli/db";
+import { isKeyPermission, type KeyPermission } from "../providers/types";
 import {
   canHashCredentials,
   credentialHashCandidates,
-  hashCredential,
   makeCredential,
   matchCredential,
   parseCredential,
 } from "../lib/credentials";
-import { logger } from "../lib/logger";
+import { rehashUnderCurrentPepper, touchLastUsed } from "../lib/credential-use";
+import { isNameTaken } from "../lib/key-rules";
+import { turnOffKeysInTx } from "./agent-session-end";
+import { revokeAuthKeysMadeByKeyInTx } from "./auth-key-service";
 import { ServiceError } from "./errors";
 import { roleOf } from "../providers/access-check";
 import { visibleWorkspacesWhere } from "./authorization-service";
 
-export const DEFAULT_KEY_EXPIRY_DAYS = 90;
-export const MAX_KEY_EXPIRY_DAYS = 365;
+export type KeyCreatedVia = "dashboard" | "api" | "migrated";
 
-/** `lastUsedAt` is written at most once a minute per key. */
-const LAST_USED_EVERY_MS = 60 * 1000;
-
-const DAY_MS = 24 * 60 * 60 * 1000;
-
-export type KeyCreatedVia = "dashboard" | "api" | "cli_login" | "migrated";
-
-/** How the data move marks the row of an old key it hashed. */
+/** How the row of an old plain key, kept hashed, is marked. */
 export const MOVED_KEY_CREATED_VIA = "migrated" satisfies KeyCreatedVia;
 
 /** What every read returns. Never the token or its hash. */
@@ -32,11 +27,10 @@ export const managingKeySelect = {
   name: true,
   permissions: true,
   createdVia: true,
-  agentKind: true,
   createdAt: true,
   expiresAt: true,
   lastUsedAt: true,
-} as const;
+} as const satisfies Prisma.ManagingKeySelect;
 
 export type ManagingKeyView = Prisma.ManagingKeyGetPayload<{
   select: typeof managingKeySelect;
@@ -77,24 +71,7 @@ export interface CreateManagingKeyInput {
   /** null: no expiry. */
   expiresAt: Date | null;
   createdVia: KeyCreatedVia;
-  /** For a `cli_login` key: which agent signed in. Unset: unknown. */
-  agentKind?: string | null;
 }
-
-/** `expiresInDays` (1 to 365, null for none, unset for the default) as a time. */
-export const keyExpiry = (
-  expiresInDays: number | null | undefined,
-  now: Date = new Date(),
-): Date | null => {
-  if (expiresInDays === null) return null;
-  const days = expiresInDays ?? DEFAULT_KEY_EXPIRY_DAYS;
-  return new Date(now.getTime() + days * DAY_MS);
-};
-
-const isNameTaken = (err: unknown) =>
-  err instanceof Prisma.PrismaClientKnownRequestError &&
-  err.code === "P2002" &&
-  JSON.stringify(err.meta ?? {}).includes("name");
 
 /**
  * Makes a key and returns it with its token. The token is in this answer
@@ -119,7 +96,6 @@ export const createManagingKey = async (
         name: input.name,
         permissions: [...new Set(input.permissions)],
         createdVia: input.createdVia,
-        agentKind: input.agentKind ?? null,
         expiresAt: input.expiresAt,
       },
       select: managingKeySelect,
@@ -174,20 +150,48 @@ export const listManagingKeys = async (
     select: managingKeySelect,
   });
 
-/** Turns one of the caller's keys off for good. 404 when it is not theirs. */
+/** A key that was turned off, and the vaults whose sessions ended with it. */
+export type RevokedManagingKey = ManagingKeyView & {
+  /** For the caller to tell the gateway after its commit. */
+  endedSessionVaultIds: string[];
+  /** How many sessions ended with it. Each has its own audit row. */
+  endedSessionCount: number;
+  /** How many auth keys it made were revoked with it. */
+  revokedAuthKeyCount: number;
+};
+
+/**
+ * Turns one of the caller's keys off for good. 404 when it is not theirs.
+ *
+ * `revokeAuthKeys`: the auth keys this key made are revoked in the same
+ * transaction. Their sessions keep running, as after any auth key's revoke.
+ */
 export const revokeManagingKey = async (
   organizationId: string,
   userId: string,
   id: string,
   client: Prisma.TransactionClient = db,
-): Promise<ManagingKeyView> => {
+  options: { revokeAuthKeys: boolean } = { revokeAuthKeys: false },
+): Promise<RevokedManagingKey> => {
   const key = await getManagingKey(organizationId, userId, id, client);
-  const { count } = await client.managingKey.updateMany({
-    where: { id, ...liveWhere(organizationId, userId) },
-    data: { revokedAt: new Date() },
-  });
+  const now = new Date();
+  // The agent sessions the key started end with it, in this transaction.
+  const { count, endedSessionVaultIds, endedSessionCount } =
+    await turnOffKeysInTx(
+      client,
+      { id, ...liveWhere(organizationId, userId) },
+      now,
+    );
   if (count === 0) throw new ServiceError("NOT_FOUND", "Key not found.");
-  return key;
+  const revokedAuthKeyCount = options.revokeAuthKeys
+    ? await revokeAuthKeysMadeByKeyInTx(client, organizationId, id, now)
+    : 0;
+  return {
+    ...key,
+    endedSessionVaultIds,
+    endedSessionCount,
+    revokedAuthKeyCount,
+  };
 };
 
 /** A key that checked out: who it acts for and what it may do. */
@@ -203,47 +207,6 @@ export interface ManagingKeyPrincipal {
   /** How the key was made. */
   createdVia: string;
 }
-
-const PERMISSION_SET: ReadonlySet<string> = new Set(["manage", "approve"]);
-const isPermission = (p: string): p is KeyPermission => PERMISSION_SET.has(p);
-
-const touchLastUsed = (id: string, now: Date) => {
-  void db.managingKey
-    .updateMany({
-      where: {
-        id,
-        OR: [
-          { lastUsedAt: null },
-          { lastUsedAt: { lt: new Date(now.getTime() - LAST_USED_EVERY_MS) } },
-        ],
-      },
-      data: { lastUsedAt: now },
-    })
-    .catch((err: unknown) => {
-      logger.warn({ err, keyId: id }, "could not record key use");
-    });
-};
-
-/**
- * A key that verified under an old pepper gets its hash rewritten under the
- * current one, in the background like `touchLastUsed`. The update is pinned
- * to the old hash, so a key revoked or rehashed meanwhile is left alone.
- * Once every key in use is rehashed, the old pepper value can be dropped.
- */
-const rehashUnderCurrentPepper = (
-  id: string,
-  oldHash: string,
-  token: string,
-) => {
-  void db.managingKey
-    .updateMany({
-      where: { id, secretHash: oldHash },
-      data: { secretHash: hashCredential(token) },
-    })
-    .catch((err: unknown) => {
-      logger.warn({ err, keyId: id }, "could not rehash key");
-    });
-};
 
 /**
  * Checks a bearer token as a managing key. `null` for every failure
@@ -270,7 +233,7 @@ export const authenticateManagingKey = async (
     createdVia: true,
     expiresAt: true,
     revokedAt: true,
-  } as const;
+  } as const satisfies Prisma.ManagingKeySelect;
   const row =
     parsed.kind === "key"
       ? await db.managingKey.findUnique({
@@ -294,13 +257,15 @@ export const authenticateManagingKey = async (
     return null;
   }
 
-  touchLastUsed(row.id, now);
-  if (match === "old") rehashUnderCurrentPepper(row.id, row.secretHash, token);
+  touchLastUsed(db.managingKey, row.id, now);
+  if (match === "old") {
+    rehashUnderCurrentPepper(db.managingKey, row.id, row.secretHash, token);
+  }
   return {
     id: row.id,
     organizationId: row.organizationId,
     userId: row.userId,
-    permissions: row.permissions.filter(isPermission),
+    permissions: row.permissions.filter(isKeyPermission),
     legacyWorkspaceId: row.legacyWorkspaceId,
     legacyScope: parsed.kind === "legacy" ? parsed.scope : null,
     createdVia: row.createdVia,

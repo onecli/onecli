@@ -27,3 +27,6 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 rcgen = { workspace = true }
+# `test-util` pauses the clock, so the goodbye's time limit is observed
+# without waiting for it.
+tokio = { workspace = true, features = ["test-util"] }

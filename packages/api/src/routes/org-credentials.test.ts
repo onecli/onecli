@@ -201,7 +201,7 @@ vi.mock("@onecli/db", async () => {
         },
         update: async () => ({}),
       },
-      itemVersion: {
+      serviceVersion: {
         create: async () => {
           store.versions += 1;
           return {};
@@ -246,7 +246,7 @@ initCrypto({
   decrypt: async (encrypted: string) => encrypted.slice(4),
 });
 initResourceHooks({
-  beforeCreateAgent: async () => {},
+  beforeStartAgentSession: async () => {},
   beforeCreateSecret,
   beforeCreateWorkspace: async () => {},
   workspaceLimit: async () => ({ current: 0, limit: Infinity, plan: "free" }),

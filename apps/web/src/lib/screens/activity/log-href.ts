@@ -1,14 +1,14 @@
-import { screenPath, vaultPath } from "@/lib/navigation";
+import { usageActivityPath } from "@/lib/navigation";
 import { daysBounds, fromOf, type TimeSpan } from "./activity-words";
 
 /**
- * The log's place in the URL: its filters and its page. The same keys on
- * the Activity page and on a vault's Activity tab, whose other params
- * (`?tab=`) are kept as they are.
+ * The log's place in the URL: its filters and its page. Usage's Activity
+ * tab holds them as they are, beside its own `?vault=`. A session's panel
+ * holds them under a prefix (`logParam`), apart from the list under it.
  */
 export const LOG_PARAMS = [
-  "vault",
-  "agent",
+  "q",
+  "session",
   "result",
   "time",
   "from",
@@ -20,22 +20,35 @@ export type LogParam = (typeof LOG_PARAMS)[number];
 
 export type LogChanges = Partial<Record<LogParam, string | null>>;
 
+/** Usage's own filters move the same way: the vault (its pages are no one
+ *  vault's) and the span of days its Summary counts. */
+export type UsageChanges = Partial<Record<"vault" | "days", string | null>>;
+
+/** A log key as the URL holds it: itself, or under `prefix` ("log" and
+ *  "cursor": `logCursor`). */
+export const logParam = (key: string, prefix = ""): string =>
+  prefix ? `${prefix}${key.charAt(0).toUpperCase()}${key.slice(1)}` : key;
+
 /**
  * `pathname` with `current`'s params and `changes` applied. A null or empty
  * change removes its key. A change to a filter starts the list over, so it
  * drops the cursor too: a cursor only continues the list it came from.
+ * With a `prefix`, the log's keys are read and written under it (`cursor`
+ * as `logCursor` for "log"): a log drawn over another list keeps its page
+ * apart from that list's.
  */
 export const logHref = (
   pathname: string,
   current: URLSearchParams,
-  changes: LogChanges,
+  changes: LogChanges & UsageChanges,
+  prefix = "",
 ): string => {
   const query = new URLSearchParams(current);
   const filterChanged = Object.keys(changes).some((key) => key !== "cursor");
-  if (filterChanged) query.delete("cursor");
+  if (filterChanged) query.delete(logParam("cursor", prefix));
   for (const [key, value] of Object.entries(changes)) {
-    if (value) query.set(key, value);
-    else query.delete(key);
+    if (value) query.set(logParam(key, prefix), value);
+    else query.delete(logParam(key, prefix));
   }
   const qs = query.toString();
   return qs ? `${pathname}?${qs}` : pathname;
@@ -45,7 +58,7 @@ export const logHref = (
  *  `now`; `days` (UTC, first and last) is a range of whole days. */
 export interface ActivityLinkFilters {
   vault?: string | null;
-  agent?: string | null;
+  session?: string | null;
   result?: string | null;
   time?: Exclude<TimeSpan, "any" | "range">;
   days?: { first: string; last?: string };
@@ -54,10 +67,12 @@ export interface ActivityLinkFilters {
 /** The URL changes that narrow a log to `filters`. A time filter always
  *  carries its `from` (and a range its `to`): the log reads its span from
  *  them, so `?time=` alone would name a span while showing all time. */
-const linkChanges = (filters: ActivityLinkFilters, now: number): LogChanges => {
+const linkChanges = (
+  filters: Omit<ActivityLinkFilters, "vault">,
+  now: number,
+): LogChanges => {
   const changes: LogChanges = {
-    vault: filters.vault,
-    agent: filters.agent,
+    session: filters.session,
     result: filters.result,
   };
   if (filters.days) {
@@ -70,29 +85,30 @@ const linkChanges = (filters: ActivityLinkFilters, now: number): LogChanges => {
   return changes;
 };
 
-/** `/o/<orgId>/activity` narrowed to `filters`: the one way to link into
- *  the Activity page. `now` is given so a test can fix it. */
+/**
+ * The log over `filters`: Usage's Activity tab, narrowed to them. With no
+ * vault in `filters` it is the log of every vault. `now` is given so a
+ * test can fix it.
+ */
 export const activityHref = (
   orgId: string,
   filters: ActivityLinkFilters = {},
   now: number = Date.now(),
-): string =>
-  logHref(
-    screenPath(orgId, "activity"),
-    new URLSearchParams(),
-    linkChanges(filters, now),
-  );
+): string => {
+  const { vault, ...rest } = filters;
+  return logHref(usageActivityPath(orgId), new URLSearchParams(), {
+    vault,
+    ...linkChanges(rest, now),
+  });
+};
 
-/** A vault's Activity tab narrowed the same way (the vault is the page's). */
+/** One vault's requests in that log, narrowed the same way. */
 export const vaultActivityHref = (
   orgId: string,
   vaultId: string,
   filters: Omit<ActivityLinkFilters, "vault"> = {},
   now: number = Date.now(),
-): string => {
-  const [path = "", query] = vaultPath(orgId, vaultId, "activity").split("?");
-  return logHref(path, new URLSearchParams(query), linkChanges(filters, now));
-};
+): string => activityHref(orgId, { ...filters, vault: vaultId }, now);
 
 /** The whole window a usage series covers, its first day to its last, as
  *  log filters. Empty when the series has no days. */

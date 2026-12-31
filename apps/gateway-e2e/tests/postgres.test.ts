@@ -1,6 +1,5 @@
 import { afterAll, beforeAll, describe, expect } from "vitest";
 
-import { credentialFor } from "../src/agent-credential.js";
 import { e2eConfig } from "../src/env.js";
 import { errorOf, message, openWireSession } from "../src/pg-wire.js";
 import {
@@ -12,11 +11,17 @@ import {
   type PostgresTarget,
 } from "../src/postgres.js";
 import { scenario } from "../src/scenario.js";
+import { listOn, unlistFrom } from "../src/session.js";
+import {
+  decideApproval,
+  flushVaultCache,
+  waitForApproval,
+} from "../src/control.js";
 
 /**
  * The PostgreSQL front door, end to end: a real `psql` speaks to the
  * gateway, which logs in to a real TLS PostgreSQL server with the stored
- * connection and judges every statement by the agent's rules. Both run in
+ * connection and judges every statement by the vault's rules. Both run in
  * containers (`src/postgres.ts`), so the suite needs only Docker beyond the
  * suite's usual database and Redis.
  */
@@ -43,8 +48,8 @@ const connection = (role: keyof typeof TARGET_ROLES = "scram") => ({
 });
 
 /** Reads allowed, writes and schema changes blocked, on the one connection.
- *  The grant attaches the connection to the agent (it is what lists it at
- *  login); the spec rules sit ahead of the grant's own allow. */
+ *  The permission and the session's list make the connection usable at
+ *  login; the spec rules sit ahead of the permission's own allow. */
 const readsOnly = () => ({
   appConnections: [connection()],
   rules: [
@@ -63,7 +68,7 @@ const readsOnly = () => ({
       ],
     },
   ],
-  grantAll: true,
+  permitAll: true,
 });
 
 const allowAll = (role: keyof typeof TARGET_ROLES = "scram") => ({
@@ -75,7 +80,31 @@ const allowAll = (role: keyof typeof TARGET_ROLES = "scram") => ({
       targets: [{ kind: "connection" as const, connectionIndex: 0 }],
     },
   ],
-  grantAll: true,
+  permitAll: true,
+});
+
+/** Reads run, and anything else waits for a person. */
+const writesAsk = () => ({
+  appConnections: [connection()],
+  rules: [
+    {
+      name: "allow-reads",
+      action: "allow" as const,
+      targets: [
+        { kind: "connection" as const, connectionIndex: 0, method: "GET" },
+      ],
+    },
+    {
+      name: "ask-for-changes",
+      action: "allow" as const,
+      requireApproval: true,
+      targets: [
+        { kind: "connection" as const, connectionIndex: 0, method: "!GET" },
+      ],
+    },
+  ],
+  permitAll: true,
+  withApiKey: true,
 });
 
 const GATEWAY = { env: { GATEWAY_ALLOW_PRIVATE_DESTINATIONS: "127.0.0.1" } };
@@ -86,15 +115,15 @@ describe("postgres front door", () => {
     async (cx) => {
       await cx.seed(readsOnly());
       const gw = await cx.startGateway(GATEWAY);
-      const user = `${cx.ids.workspace}-conn-0`;
+      const user = `${cx.ids.vault}-conn-0`;
 
-      const read = await psql(gw.port, user, cx.ids.agentToken, [
+      const read = await psql(gw.port, user, cx.ids.sessionToken, [
         "SELECT 40 + 2",
       ]);
       expect(read.stderr).toBe("");
       expect(read.stdout.trim()).toBe("42");
 
-      const changes = await psql(gw.port, user, cx.ids.agentToken, [
+      const changes = await psql(gw.port, user, cx.ids.sessionToken, [
         `INSERT INTO ${TARGET_TABLE} VALUES (1)`,
         "CREATE TEMP TABLE t (a int)",
         "SELECT 'still here'",
@@ -114,8 +143,8 @@ describe("postgres front door", () => {
     async (cx) => {
       await cx.seed(allowAll());
       const gw = await cx.startGateway(GATEWAY);
-      const user = `${cx.ids.workspace}-conn-0`;
-      const result = await psql(gw.port, user, cx.ids.agentToken, [
+      const user = `${cx.ids.vault}-conn-0`;
+      const result = await psql(gw.port, user, cx.ids.sessionToken, [
         "COPY (SELECT 1) TO PROGRAM 'id'",
         "SELECT pg_read_file('/etc/passwd')",
         "SET ROLE NONE",
@@ -140,10 +169,10 @@ describe("postgres front door", () => {
     async (cx) => {
       await cx.seed(allowAll());
       const gw = await cx.startGateway(GATEWAY);
-      const user = `${cx.ids.workspace}-conn-0`;
+      const user = `${cx.ids.vault}-conn-0`;
       // Nothing of the refused statement reached the server, so the
       // transaction is still open (not aborted) and assigned no id.
-      const result = await psql(gw.port, user, cx.ids.agentToken, [
+      const result = await psql(gw.port, user, cx.ids.sessionToken, [
         "BEGIN",
         "SELECT pg_read_file('/x')",
         "SELECT txid_current_if_assigned() IS NULL, 8",
@@ -157,8 +186,8 @@ describe("postgres front door", () => {
   scenario("prepared statements are judged by what they run", async (cx) => {
     await cx.seed(readsOnly());
     const gw = await cx.startGateway(GATEWAY);
-    const user = `${cx.ids.workspace}-conn-0`;
-    const sql = await psql(gw.port, user, cx.ids.agentToken, [
+    const user = `${cx.ids.vault}-conn-0`;
+    const sql = await psql(gw.port, user, cx.ids.sessionToken, [
       `PREPARE w AS INSERT INTO ${TARGET_TABLE} VALUES (2); EXECUTE w`,
       "PREPARE r AS SELECT 5; EXECUTE r",
     ]);
@@ -170,7 +199,7 @@ describe("postgres front door", () => {
     const extended = await psql(
       gw.port,
       user,
-      cx.ids.agentToken,
+      cx.ids.sessionToken,
       [
         "SELECT $1::int + 1 \\bind 41 \\g",
         `INSERT INTO ${TARGET_TABLE} VALUES ($1) \\bind 3 \\g`,
@@ -186,8 +215,8 @@ describe("postgres front door", () => {
     const gw = await cx.startGateway(GATEWAY);
     const result = await psql(
       gw.port,
-      `${cx.ids.workspace}-conn-0`,
-      cx.ids.agentToken,
+      `${cx.ids.vault}-conn-0`,
+      cx.ids.sessionToken,
       ["SELECT current_user"],
     );
     expect(result.stderr).toBe("");
@@ -202,8 +231,8 @@ describe("postgres front door", () => {
     // container interrupts psql after a second, while the query sleeps.
     const result = await psqlShell(
       gw.port,
-      `${cx.ids.workspace}-conn-0`,
-      cx.ids.agentToken,
+      `${cx.ids.vault}-conn-0`,
+      cx.ids.sessionToken,
       'psql "$CONNINFO" -X -At -c "SELECT pg_sleep(30)" & sleep 1; kill -INT $!; wait $!',
     );
     expect(result.stderr).toContain("canceling statement due to user request");
@@ -212,25 +241,33 @@ describe("postgres front door", () => {
   scenario("logins fail with a reason the client shows", async (cx) => {
     await cx.seed(readsOnly());
     const gw = await cx.startGateway(GATEWAY);
-    const user = `${cx.ids.workspace}-conn-0`;
+    const user = `${cx.ids.vault}-conn-0`;
 
-    const badToken = await psql(gw.port, user, "aoc_not-a-token", ["SELECT 1"]);
+    const badToken = await psql(gw.port, user, "tok_not-a-token", ["SELECT 1"]);
     expect(badToken.stderr).toContain("token was not accepted");
 
-    const unknown = await psql(gw.port, "conn_nope", cx.ids.agentToken, [
+    const unknown = await psql(gw.port, "conn_nope", cx.ids.sessionToken, [
       "SELECT 1",
     ]);
-    expect(unknown.stderr).toContain("no access to a database connection");
+    expect(unknown.stderr).toContain(
+      'does not include a database service with id "conn_nope"',
+    );
 
-    const wrongDb = await psql(gw.port, user, cx.ids.agentToken, ["SELECT 1"], {
-      database: "other",
-    });
+    const wrongDb = await psql(
+      gw.port,
+      user,
+      cx.ids.sessionToken,
+      ["SELECT 1"],
+      {
+        database: "other",
+      },
+    );
     expect(wrongDb.stderr).toContain('reaches the database "postgres"');
 
     const plaintext = await psql(
       gw.port,
       user,
-      cx.ids.agentToken,
+      cx.ids.sessionToken,
       ["SELECT 1"],
       { sslmode: "disable" },
     );
@@ -239,7 +276,7 @@ describe("postgres front door", () => {
     const direct = await psql(
       gw.port,
       user,
-      cx.ids.agentToken,
+      cx.ids.sessionToken,
       ["SELECT 'direct'"],
       { sslmode: "require sslnegotiation=direct" },
     );
@@ -257,8 +294,8 @@ describe("postgres front door", () => {
     const gw = await cx.startGateway(GATEWAY);
     const session = await openWireSession({
       port: gw.port,
-      user: `${cx.ids.workspace}-conn-0`,
-      token: cx.ids.agentToken,
+      user: `${cx.ids.vault}-conn-0`,
+      token: cx.ids.sessionToken,
     });
     try {
       expect((await session.batch(message.query("BEGIN"))).status).toBe("T");
@@ -291,8 +328,8 @@ describe("postgres front door", () => {
       const gw = await cx.startGateway(GATEWAY);
       const session = await openWireSession({
         port: gw.port,
-        user: `${cx.ids.workspace}-conn-0`,
-        token: cx.ids.agentToken,
+        user: `${cx.ids.vault}-conn-0`,
+        token: cx.ids.sessionToken,
       });
       try {
         // Prepared (preparing runs nothing), then a refused re-prepare.
@@ -341,8 +378,8 @@ describe("postgres front door", () => {
     const login = (searchPath: string) =>
       openWireSession({
         port: gw.port,
-        user: `${cx.ids.workspace}-conn-0`,
-        token: cx.ids.agentToken,
+        user: `${cx.ids.vault}-conn-0`,
+        token: cx.ids.sessionToken,
         parameters: { search_path: searchPath },
       });
     await expect(login("evil, pg_catalog")).rejects.toThrow(
@@ -367,8 +404,8 @@ describe("postgres front door", () => {
     const gw = await cx.startGateway(GATEWAY);
     const session = await openWireSession({
       port: gw.port,
-      user: `${cx.ids.workspace}-conn-0`,
-      token: cx.ids.agentToken,
+      user: `${cx.ids.vault}-conn-0`,
+      token: cx.ids.sessionToken,
     });
     try {
       session.send(
@@ -391,23 +428,85 @@ describe("postgres front door", () => {
   });
 
   /**
-   * The planted negative controls. A connection is reached only by an agent
-   * whose grants select it: another agent in the same workspace, holding a
-   * valid token but no grant, is refused; and a connection id from another
-   * workspace reads exactly like one that does not exist.
+   * A held statement at release. An approval says "this statement may run",
+   * not "this session may still run it": the gateway asks again, as the HTTP
+   * door does, whether the session still lists the connection and the rules
+   * still let the statement out.
+   */
+  scenario("an approved statement runs", async (cx) => {
+    // The control for the scene below: the same world, nothing taken away.
+    await cx.seed(writesAsk());
+    const gw = await cx.startGateway(GATEWAY);
+    const user = `${cx.ids.vault}-conn-0`;
+
+    const held = psql(gw.port, user, cx.ids.sessionToken, [
+      `INSERT INTO ${TARGET_TABLE} VALUES (7301)`,
+    ]);
+    const approval = await waitForApproval(gw, cx.ids.apiKey, 60_000);
+    await decideApproval(gw, cx.ids.apiKey, approval.id, "approve");
+    expect((await held).stderr).toBe("");
+
+    const read = await psql(gw.port, user, cx.ids.sessionToken, [
+      `SELECT count(*) FROM ${TARGET_TABLE} WHERE id = 7301`,
+    ]);
+    expect(read.stdout.trim()).toBe("1");
+  });
+
+  scenario(
+    "a statement approved after its connection left the session does not run",
+    async (cx) => {
+      await cx.seed(writesAsk());
+      const gw = await cx.startGateway(GATEWAY);
+      const user = `${cx.ids.vault}-conn-0`;
+
+      const held = psql(gw.port, user, cx.ids.sessionToken, [
+        `INSERT INTO ${TARGET_TABLE} VALUES (7302)`,
+      ]);
+      const approval = await waitForApproval(gw, cx.ids.apiKey, 60_000);
+      // The vault still permits it. Only this session's list changed, and
+      // nothing is flushed: the question at release goes to the database.
+      await unlistFrom(cx.db.prisma, cx.ids.org, cx.ids.session, [
+        { connection: user },
+      ]);
+      await decideApproval(gw, cx.ids.apiKey, approval.id, "approve");
+
+      const refused = await held;
+      expect(refused.stderr).toContain(
+        "This statement was approved, but while it waited the agent session lost the service it uses",
+      );
+      expect(refused.stderr).toContain("Nothing was run.");
+
+      // Back on the list, to look: the row is not there.
+      await listOn(cx.db.prisma, cx.ids.org, cx.ids.session, [
+        { connection: user },
+      ]);
+      await flushVaultCache(gw.origin, cx.ids.apiKey);
+      const read = await psql(gw.port, user, cx.ids.sessionToken, [
+        `SELECT count(*) FROM ${TARGET_TABLE} WHERE id = 7302`,
+      ]);
+      expect(read.stderr).toBe("");
+      expect(read.stdout.trim()).toBe("0");
+    },
+  );
+
+  /**
+   * The planted negative controls. A connection is reached only by a session
+   * of its vault that lists it: a session of another vault of the same
+   * organization, holding a valid token, is refused. And a connection id
+   * from another organization reads exactly like one that does not exist.
    */
   scenario(
-    "a connection is reached only by the agents granted it",
+    "a connection is reached only by a session that lists it",
     async (cx) => {
       await cx.seed({
         ...allowAll(),
         rules: [
           ...allowAll().rules,
-          // Seeds the second agent; its rule names no connection.
+          // Seeds the second session; its rule names no connection.
           {
-            name: "other-agent-exists",
+            name: "other-session-exists",
             action: "allow" as const,
-            identities: ["other-agent" as const],
+            identities: ["other-vault" as const],
             targets: [{ hostPattern: "example.com" }],
           },
         ],
@@ -439,29 +538,26 @@ describe("postgres front door", () => {
         },
       });
       const gw = await cx.startGateway(GATEWAY);
-      const user = `${cx.ids.workspace}-conn-0`;
+      const user = `${cx.ids.vault}-conn-0`;
 
-      const otherAgent = await psql(
-        gw.port,
-        user,
-        await credentialFor(cx, cx.ids.otherAgent),
-        ["SELECT 1"],
-      );
-      expect(otherAgent.stderr).toContain(
-        `no access to a database connection with id "${user}"`,
+      const otherSession = await psql(gw.port, user, cx.ids.otherSessionToken, [
+        "SELECT 1",
+      ]);
+      expect(otherSession.stderr).toContain(
+        `does not include a database service with id "${user}"`,
       );
 
       // Another tenant's connection reads exactly like one that never was.
       const refusal = async (connectionId: string) =>
         (
-          await psql(gw.port, connectionId, cx.ids.agentToken, ["SELECT 1"])
+          await psql(gw.port, connectionId, cx.ids.sessionToken, ["SELECT 1"])
         ).stderr.replace(connectionId, "<id>");
       const elsewhere = await refusal(foreign.connection);
-      expect(elsewhere).toContain("no access to a database connection");
+      expect(elsewhere).toContain("does not include a database service");
       expect(elsewhere).toBe(await refusal(`${cx.ids.nonce}-never-existed`));
 
-      // The granted agent still gets in.
-      const granted = await psql(gw.port, user, cx.ids.agentToken, [
+      // The session that lists it still gets in.
+      const granted = await psql(gw.port, user, cx.ids.sessionToken, [
         "SELECT 'granted'",
       ]);
       expect(granted.stdout.trim()).toBe("granted");
@@ -480,8 +576,8 @@ describe("postgres front door", () => {
       const gw = await cx.startGateway(GATEWAY);
       const session = await openWireSession({
         port: gw.port,
-        user: `${cx.ids.workspace}-conn-0`,
-        token: cx.ids.agentToken,
+        user: `${cx.ids.vault}-conn-0`,
+        token: cx.ids.sessionToken,
       });
       try {
         const goodbye = session.next();
@@ -500,45 +596,79 @@ describe("postgres front door", () => {
   );
 
   /**
-   * Grants are re-read for every unit, so switching a connection off for an
-   * agent ends the sessions it already holds, as it ends its HTTP access.
+   * What the session may use is read again for every unit, so a permission
+   * taken away ends the database sessions already open, as it ends HTTP
+   * access.
    */
-  scenario("a revoked grant ends an open session", async (cx) => {
-    await cx.seed({ ...allowAll(), withApiKey: true });
-    const gw = await cx.startGateway(GATEWAY);
-    const session = await openWireSession({
-      port: gw.port,
-      user: `${cx.ids.workspace}-conn-0`,
-      token: cx.ids.agentToken,
-    });
-    try {
-      const before = await session.batch(message.query("SELECT 1"));
-      expect(before.rows).toEqual([["1"]]);
+  scenario(
+    "a permission taken away ends an open database session",
+    async (cx) => {
+      await cx.seed({ ...allowAll(), withApiKey: true });
+      const gw = await cx.startGateway(GATEWAY);
+      const session = await openWireSession({
+        port: gw.port,
+        user: `${cx.ids.vault}-conn-0`,
+        token: cx.ids.sessionToken,
+      });
+      try {
+        const before = await session.batch(message.query("SELECT 1"));
+        expect(before.rows).toEqual([["1"]]);
 
-      await cx.db.prisma.policyRuleV2.deleteMany({
-        where: { workspaceId: cx.ids.workspace, source: "grant" },
-      });
-      const invalidated = await fetch(`${gw.origin}/v1/cache/invalidate`, {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${cx.ids.apiKey}`,
-          "content-type": "application/json",
-        },
-      });
-      expect(invalidated.status).toBe(200);
+        await cx.db.prisma.policyRuleV2.deleteMany({
+          where: { workspaceId: cx.ids.vault, source: "permission" },
+        });
+        await flushVaultCache(gw.origin, cx.ids.apiKey);
 
-      session.send(message.query("SELECT 2"));
-      const goodbye = await session.next();
-      expect(goodbye.tag).toBe("E");
-      expect(errorOf(goodbye.body)).toMatchObject({
-        severity: "FATAL",
-        code: "28000",
+        session.send(message.query("SELECT 2"));
+        const goodbye = await session.next();
+        expect(goodbye.tag).toBe("E");
+        expect(errorOf(goodbye.body)).toMatchObject({
+          severity: "FATAL",
+          code: "28000",
+        });
+        expect(errorOf(goodbye.body).message).toContain(
+          "does not include a database service",
+        );
+      } finally {
+        session.close();
+      }
+    },
+  );
+
+  scenario(
+    "a connection taken off the session's list ends its open database session",
+    async (cx) => {
+      await cx.seed({ ...allowAll(), withApiKey: true });
+      const gw = await cx.startGateway(GATEWAY);
+      const connection = `${cx.ids.vault}-conn-0`;
+      const session = await openWireSession({
+        port: gw.port,
+        user: connection,
+        token: cx.ids.sessionToken,
       });
-      expect(errorOf(goodbye.body).message).toContain(
-        "no access to a database connection",
-      );
-    } finally {
-      session.close();
-    }
-  });
+      try {
+        const before = await session.batch(message.query("SELECT 1"));
+        expect(before.rows).toEqual([["1"]]);
+
+        // The vault still permits it. Only this session's list changed.
+        await unlistFrom(cx.db.prisma, cx.ids.org, cx.ids.session, [
+          { connection },
+        ]);
+        await flushVaultCache(gw.origin, cx.ids.apiKey);
+
+        session.send(message.query("SELECT 2"));
+        const goodbye = await session.next();
+        expect(goodbye.tag).toBe("E");
+        expect(errorOf(goodbye.body)).toMatchObject({
+          severity: "FATAL",
+          code: "28000",
+        });
+        expect(errorOf(goodbye.body).message).toContain(
+          `does not include a database service with id "${connection}"`,
+        );
+      } finally {
+        session.close();
+      }
+    },
+  );
 });

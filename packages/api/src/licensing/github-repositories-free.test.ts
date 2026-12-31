@@ -32,18 +32,12 @@ vi.mock("../services/github-app-share-service", () => ({
     repositories: ["example/api"],
   }),
   listSharedInstallations: async () => [],
-  shareInstallationWithOrganization: async () => ({ id: "connection-1" }),
-}));
-
-vi.mock("../services/agent-connect-grant-service", () => ({
-  resolveConnectingAgent: async () => undefined,
-  grantConnectingAgent: async () => undefined,
 }));
 
 vi.mock("../services/audit-service", () => ({
   withAudit: async <T>(action: () => Promise<T>) => action(),
   AUDIT_ACTIONS: { UPDATE: "update" },
-  AUDIT_SERVICES: { APP_CONNECTION: "app_connection" },
+  AUDIT_RESOURCES: { APP_CONNECTION: "app_connection" },
   AUDIT_SOURCE: { API: "api" },
 }));
 

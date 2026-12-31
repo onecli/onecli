@@ -7,22 +7,34 @@ import { describe, expect, it } from "vitest";
  * of any `/v2` call has a field named like a value. Walks every response
  * schema of the checked-in OpenAPI file, following `$ref`s, and fails on a
  * field called `value`, `token`, `secret`, `password`, `ciphertext`,
- * `credential(s)`, `pollToken` or anything starting with `encrypted`. Three
- * answers show a secret once, on purpose, and none is a vault item: a new
- * key (field `key`), a newly connected agent (field `credential`, from the
- * connect call or from the poll of a sign-up the agent started), and a new
- * sign-up's `pollToken`. Each is allowed by its exact place, and nowhere
- * else.
+ * `credential(s)`, `deviceKey`, `claimUrl`, `claimToken` or
+ * anything starting with `encrypted`. A few answers show a secret once, on
+ * purpose, and none is a vault service: a new key (field `key`: a
+ * machine's auth key, a sign-up's own key and the one that replaces it), a
+ * new agent session's `token`, and the `claimUrl` of an agent's sign-up,
+ * which holds its claim token. Each is allowed by its exact place, and
+ * nowhere else.
  */
 
 const VALUE_NAMED =
-  /^(value|values|token|tokens|secret|secrets|password|passwords|ciphertext|credential|credentials|pollToken|encrypted.*)$/i;
+  /^(value|values|token|tokens|secret|secrets|password|passwords|ciphertext|credential|credentials|deviceKey|claimUrl|claimToken|encrypted.*)$/i;
+
+/** The answers that show a new key once, in its field `key`: a machine's
+ *  auth key, an API key, a sign-up's own and the one that replaces it. */
+const KEY_ANSWERS = [
+  "CreatedAuthKey",
+  "CreatedKey",
+  "SignupKey",
+  "StartedSignup",
+];
+
+/** Where `key` names something else: a rule condition's header or field. */
+const NOT_A_KEY = ["OrgRule.conditions"];
 
 /** The value-named fields a `/v2` answer may have, and where. */
 const SHOWN_ONCE = [
-  { name: "credential", at: "CreatedAgent" },
-  { name: "credential", at: "CollectedAgentSignup" },
-  { name: "pollToken", at: "StartedAgentSignup" },
+  { name: "token", at: "StartedAgentSession" },
+  { name: "claimUrl", at: "StartedSignup" },
 ];
 
 const isShownOnce = (field: { name: string; at: string }) =>
@@ -103,12 +115,10 @@ describe("/v2 answers carry no value", () => {
     expect(hits).toEqual([]);
   });
 
-  it("the agent's credential is in the connect answer and the sign-up's collect answer only", () => {
-    const shown = responseFields().filter((f) => f.name === "credential");
-    expect(shown).toEqual([
-      { name: "credential", at: "CollectedAgentSignup" },
-      { name: "credential", at: "CreatedAgent" },
-    ]);
+  it("a session's token is in the answer that starts it only", () => {
+    const shown = responseFields().filter((f) => f.name === "token");
+    expect(shown).toEqual([{ name: "token", at: "StartedAgentSession" }]);
+    expect(responseFields().filter((f) => f.name === "credential")).toEqual([]);
     // Each schema is reached from one call only.
     const usersOf = (schema: string) =>
       Object.entries(doc.paths).flatMap(([path, ops]) =>
@@ -116,31 +126,54 @@ describe("/v2 answers carry no value", () => {
           .filter(([, op]) => JSON.stringify(op).includes(`/${schema}"`))
           .map(([method]) => `${method.toUpperCase()} ${path}`),
       );
-    expect(usersOf("CreatedAgent")).toEqual(["POST /v2/agents"]);
-    expect(usersOf("CollectedAgentSignup")).toEqual([
-      "POST /v2/agent-signups/{id}/token",
-    ]);
+    expect(usersOf("StartedAgentSession")).toEqual(["POST /v2/agent-sessions"]);
   });
 
-  it("a sign-up's poll token is in the answer that starts it only", () => {
-    const shown = responseFields().filter((f) => f.name === "pollToken");
-    expect(shown).toEqual([{ name: "pollToken", at: "StartedAgentSignup" }]);
+  // The agent's own later reads, the change, the claim page's reads and
+  // the claim answer never repeat them: the key and the link exist in the
+  // 201 alone.
+  it("a sign-up's key and claim link are in the answer that starts it only", () => {
+    const shown = responseFields().filter((f) =>
+      ["deviceKey", "claimUrl", "claimToken"].includes(f.name),
+    );
+    expect(shown).toEqual([{ name: "claimUrl", at: "StartedSignup" }]);
     const users = Object.entries(doc.paths).flatMap(([path, ops]) =>
       Object.entries(ops)
         .filter(([, op]) =>
-          JSON.stringify(op.responses).includes('/StartedAgentSignup"'),
+          JSON.stringify(op.responses).includes('/StartedSignup"'),
         )
         .map(([method]) => `${method.toUpperCase()} ${path}`),
     );
-    expect(users).toEqual(["POST /v2/agent-signups"]);
+    expect(users).toEqual(["POST /v2/signups"]);
   });
 
-  it("no answer of a sign-up carries the code a person types, but the one that starts it", () => {
-    const shown = responseFields().filter((f) => f.name === "userCode");
-    expect(shown).toEqual([{ name: "userCode", at: "StartedAgentSignup" }]);
+  // A key is shown by the call that makes it, once. No read repeats one. A
+  // `key` with fields of its own (the identity's answer names the key it
+  // was called with) is an object about a key, never the key.
+  it("a key is in the answers that make one only", () => {
+    const fields = responseFields();
+    const shown = fields.filter(
+      (f) =>
+        f.name === "key" &&
+        !NOT_A_KEY.includes(f.at) &&
+        !fields.some((g) => g.at === `${f.at}.key`),
+    );
+    expect(shown.map((f) => f.at).sort()).toEqual(KEY_ANSWERS);
+    const users = Object.entries(doc.paths).flatMap(([path, ops]) =>
+      Object.entries(ops)
+        .filter(([, op]) =>
+          KEY_ANSWERS.some((at) =>
+            JSON.stringify(op.responses).includes(`/${at}"`),
+          ),
+        )
+        .map(([method]) => `${method.toUpperCase()} ${path}`),
+    );
+    expect(users.every((call) => call.startsWith("POST "))).toBe(true);
+    expect(users).toContain("POST /v2/signups");
+    expect(users).toContain("POST /v2/signups/me/key");
   });
 
-  it("the walk reaches the item answers", () => {
+  it("the walk reaches the service answers", () => {
     const names = new Set(responseFields().map((f) => f.name));
     for (const name of ["kind", "hosts", "permissionSummary", "tools"]) {
       expect(names.has(name)).toBe(true);
@@ -149,7 +182,7 @@ describe("/v2 answers carry no value", () => {
 
   it("the walk reaches the audit answer", () => {
     const names = new Set(responseFields().map((f) => f.name));
-    for (const name of ["serviceActor", "actorKind", "metadata"]) {
+    for (const name of ["systemActor", "actorKind", "metadata"]) {
       expect(names.has(name)).toBe(true);
     }
   });
@@ -163,11 +196,11 @@ describe("/v2 answers carry no value", () => {
       "encryptedValue",
       "credentials",
       "ciphertext",
-      "pollToken",
+      "deviceKey",
     ]) {
       expect(VALUE_NAMED.test(name)).toBe(true);
     }
-    for (const name of ["name", "hosts", "service", "kind"]) {
+    for (const name of ["name", "hosts", "app", "kind"]) {
       expect(VALUE_NAMED.test(name)).toBe(false);
     }
   });

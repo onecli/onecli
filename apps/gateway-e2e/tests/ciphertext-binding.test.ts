@@ -33,7 +33,7 @@ const HEADER = "x-binding-key";
 const OTHER_HEADER = "x-binding-key-two";
 
 const secretId = (ids: TestIds, index: number): string =>
-  `${ids.workspace}-sec-${String(index)}`;
+  `${ids.vault}-sec-${String(index)}`;
 
 const storedValue = async (cx: Cx, id: string): Promise<string> => {
   const row = await cx.db.prisma.secret.findUniqueOrThrow({ where: { id } });
@@ -79,7 +79,7 @@ const send = async (
   throughMitm(gw.origin, {
     authority: upstream.authority,
     path,
-    token: ids.agentToken,
+    token: ids.sessionToken,
     caPath: gw.caPath,
   });
 
@@ -90,15 +90,15 @@ describe("a stored value is bound to its row and organization", () => {
       const upstream = await cx.upstreamTls();
       const other = newTestIds();
       await cx.seed({
-        grantAll: true,
+        permitAll: true,
         secrets: [
           { hostPattern: "127.0.0.1", headerName: HEADER, value: FIRST },
         ],
       });
-      // A second organization in the same database, with its own agent and
+      // A second organization in the same database, with its own session and
       // its own secret on the same host.
       await seedWorld(cx.db.prisma, other, {
-        grantAll: true,
+        permitAll: true,
         secrets: [
           { hostPattern: "127.0.0.1", headerName: HEADER, value: SECOND },
         ],
@@ -114,7 +114,7 @@ describe("a stored value is bound to its row and organization", () => {
       // The first organization still gets its own value.
       const own = await send(gw, upstream, "/own", cx.ids);
       expect(own.status).toBe(200);
-      // The second organization's agent reaches the upstream, but without
+      // The second organization's session reaches the upstream, but without
       // a value: neither the copied one nor its old one.
       const moved = await send(gw, upstream, "/moved", other);
       expect(moved.status).toBe(200);
@@ -140,7 +140,7 @@ describe("a stored value is bound to its row and organization", () => {
     async (cx) => {
       const upstream = await cx.upstreamTls();
       await cx.seed({
-        grantAll: true,
+        permitAll: true,
         secrets: [
           { hostPattern: "127.0.0.1", headerName: HEADER, value: FIRST },
           { hostPattern: "127.0.0.1", headerName: OTHER_HEADER, value: SECOND },
@@ -166,7 +166,7 @@ describe("a stored value is bound to its row and organization", () => {
     async (cx) => {
       const upstream = await cx.upstreamTls();
       await cx.seed({
-        grantAll: true,
+        permitAll: true,
         secrets: [
           { hostPattern: "127.0.0.1", headerName: HEADER, value: SECOND },
         ],
@@ -193,18 +193,18 @@ describe("a stored value is bound to its row and organization", () => {
       // The control for the first case. The old format names no owner, so
       // the same copy between the same two organizations goes through. That
       // shows the first case is refused by the binding and not by a broken
-      // grant, host or agent in this file. It is also the gap that stays
+      // permission, host or session in this file. It is also the gap that stays
       // open for a row until the re-encrypt pass has rewritten it.
       const upstream = await cx.upstreamTls();
       const other = newTestIds();
       await cx.seed({
-        grantAll: true,
+        permitAll: true,
         secrets: [
           { hostPattern: "127.0.0.1", headerName: HEADER, value: FIRST },
         ],
       });
       await seedWorld(cx.db.prisma, other, {
-        grantAll: true,
+        permitAll: true,
         secrets: [
           { hostPattern: "127.0.0.1", headerName: HEADER, value: SECOND },
         ],

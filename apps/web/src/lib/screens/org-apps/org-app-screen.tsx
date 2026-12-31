@@ -1,6 +1,5 @@
 "use client";
 
-import { Skeleton } from "@onecli/ui/components/skeleton";
 import { PageHeader } from "@dashboard/page-header";
 import { useOrgApp, useOrgApps } from "@/hooks/use-org-apps";
 import { screenPath } from "@/lib/navigation";
@@ -8,6 +7,7 @@ import { isNotYours, requestIdOf } from "@/lib/screens/refusals";
 import { ScreenError } from "@/lib/screens/screen-error";
 import { ScreenNotFound } from "@/lib/screens/screen-not-found";
 import { ScreenTrail } from "@/lib/screens/screen-trail";
+import { OrgAppBodySkeleton } from "./org-app-body-skeleton";
 import { OrgAppCard } from "./org-app-card";
 import { clientLine } from "./org-app-words";
 
@@ -62,10 +62,9 @@ export const OrgAppScreen = ({
           retrying={apps.isFetching || saved.isFetching}
         />
       ) : app === undefined || saved.data === undefined ? (
-        <div className="flex flex-col gap-6" aria-busy="true">
-          <Skeleton className="h-7 w-48" />
-          <Skeleton className="h-72 w-full rounded-lg" />
+        <div aria-busy="true">
           <span className="sr-only">Loading this app</span>
+          <OrgAppBodySkeleton />
         </div>
       ) : (
         <>

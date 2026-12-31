@@ -12,8 +12,8 @@ allowColdImport();
  * What `ensureEditionDefaults()` wires into each provider slot, on the REAL
  * seams (not the slot factory, which has its own unit tests): the choke
  * points the build fills (rule-action gate, session check, access check) and the secret-crypto backend. The build's hooks are stand-ins
- * here; which real pieces a build passes is pinned beside them
- * (`private/index.test.ts`).
+ * here; which real pieces a build passes is pinned beside them, in the
+ * build's own test.
  *
  * Each case names an env tuple. `edition-defaults` pulls in a very large
  * module graph, so one module generation is loaded per distinct tuple and
@@ -280,41 +280,43 @@ describe("edition resolution at the real seams", () => {
     expect(await entitledOf(generation)).toBe(true);
   });
 
-  // Which organization items a vault may use, and the "vault was made"
+  // Which organization services a vault may use, and the "vault was made"
   // step: the same on every edition. A build's answer is installed, a
   // build may answer one and leave the other, and no answer is "none".
   for (const edition of ["cloud", "onprem"] as const) {
-    it(`${edition}: the item link hooks are the build's, and nothing without them`, async () => {
+    it(`${edition}: the service link hooks are the build's, and nothing without them`, async () => {
       const client = {} as never;
       const ask = {
         organizationId: "org-1",
         vaultId: "vault-1",
         table: "secret" as const,
-        ids: ["item-1"],
+        ids: ["service-1"],
       };
       const made = { organizationId: "org-1", vaultId: "vault-1" };
 
       const bare = await importGeneration({ edition });
-      const bareLinks = await import("./hooks/item-link-hooks");
+      const bareLinks = await import("./hooks/service-link-hooks");
       bare.defaults.ensureEditionDefaults({});
       expect(
-        await bareLinks.getItemLinkHooks().linkedItemIds(client, ask),
+        await bareLinks.getServiceLinkHooks().linkedServiceIds(client, ask),
       ).toEqual([]);
       await expect(
-        bareLinks.getItemLinkHooks().vaultMade(client, made),
+        bareLinks.getServiceLinkHooks().vaultMade(client, made),
       ).resolves.toBeUndefined();
 
       const built = await importGeneration({ edition });
-      const builtLinks = await import("./hooks/item-link-hooks");
-      const linkedItemIds = vi.fn(async () => ["item-1"]);
-      built.defaults.ensureEditionDefaults({ itemLinks: { linkedItemIds } });
+      const builtLinks = await import("./hooks/service-link-hooks");
+      const linkedServiceIds = vi.fn(async () => ["service-1"]);
+      built.defaults.ensureEditionDefaults({
+        serviceLinks: { linkedServiceIds },
+      });
       expect(
-        await builtLinks.getItemLinkHooks().linkedItemIds(client, ask),
-      ).toEqual(["item-1"]);
-      expect(linkedItemIds).toHaveBeenCalledWith(client, ask);
+        await builtLinks.getServiceLinkHooks().linkedServiceIds(client, ask),
+      ).toEqual(["service-1"]);
+      expect(linkedServiceIds).toHaveBeenCalledWith(client, ask);
       // The half the build left out keeps its default.
       await expect(
-        builtLinks.getItemLinkHooks().vaultMade(client, made),
+        builtLinks.getServiceLinkHooks().vaultMade(client, made),
       ).resolves.toBeUndefined();
     });
   }

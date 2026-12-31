@@ -3,7 +3,6 @@ import type { SimRuleRow } from "../policy-simulate/load-rules";
 import type { PrincipalSet } from "../policy-simulate/principal-set";
 import { grantedSecretSelection, injectionIdentityMatches } from "./injection";
 
-const AGENT = "agent-1";
 const PROFILE = "profile-1";
 const PRINCIPALS: PrincipalSet = {
   userIds: ["user-1"],
@@ -15,7 +14,6 @@ type Target = Partial<SimRuleRow["targets"][number]> & { kind: string };
 type Identity = Partial<SimRuleRow["identities"][number]>;
 
 const identity = (i: Identity): SimRuleRow["identities"][number] => ({
-  agentId: null,
   userId: null,
   groupId: null,
   profileId: null,
@@ -45,7 +43,7 @@ const rule = (over: {
   }) as unknown as SimRuleRow;
 
 describe("injectionIdentityMatches", () => {
-  it("matches the agent's profile, user and group", () => {
+  it("matches the vault's profile, user and group", () => {
     for (const i of [
       { profileId: PROFILE },
       { userId: "user-1" },
@@ -53,12 +51,6 @@ describe("injectionIdentityMatches", () => {
     ]) {
       expect(injectionIdentityMatches([identity(i)], PRINCIPALS)).toBe(true);
     }
-  });
-
-  it("never matches a row naming one agent, even that agent", () => {
-    expect(
-      injectionIdentityMatches([identity({ agentId: AGENT })], PRINCIPALS),
-    ).toBe(false);
   });
 
   it("never matches an empty identity list, another profile, or no principal", () => {
@@ -72,7 +64,7 @@ describe("injectionIdentityMatches", () => {
     expect(injectionIdentityMatches([identity({})], PRINCIPALS)).toBe(false);
   });
 
-  it("never matches a profile row for an agent with no profile", () => {
+  it("never matches a profile row for a view with no profile", () => {
     expect(
       injectionIdentityMatches([identity({ profileId: PROFILE })], {
         userIds: [],
@@ -98,7 +90,7 @@ describe("grantedSecretSelection", () => {
     expect([...levels]).toEqual(["organization"]);
   });
 
-  it("ignores default rules, non-allow rules, rows naming one agent, and empty identities", () => {
+  it("ignores default rules, non-allow rules, and empty identities", () => {
     const { ids, levels } = grantedSecretSelection(
       [
         rule({
@@ -108,10 +100,6 @@ describe("grantedSecretSelection", () => {
         rule({
           action: "block",
           targets: [{ kind: "secret", secretId: "blocked" }],
-        }),
-        rule({
-          identities: [{ agentId: AGENT }],
-          targets: [{ kind: "secret", secretId: "one-agent" }],
         }),
         rule({
           identities: [],
@@ -134,15 +122,13 @@ describe("grantedSecretSelection matches a plain walk", () => {
     for (const row of rows) {
       if (row.isDefault || row.action !== "allow") continue;
       const named = row.identities.some((i) =>
-        i.agentId != null
-          ? false
-          : i.userId != null
-            ? PRINCIPALS.userIds.includes(i.userId)
-            : i.groupId != null
-              ? PRINCIPALS.groupIds.includes(i.groupId)
-              : i.profileId != null
-                ? i.profileId === PRINCIPALS.profileId
-                : false,
+        i.userId != null
+          ? PRINCIPALS.userIds.includes(i.userId)
+          : i.groupId != null
+            ? PRINCIPALS.groupIds.includes(i.groupId)
+            : i.profileId != null
+              ? i.profileId === PRINCIPALS.profileId
+              : false,
       );
       if (!named) continue;
       for (const t of row.targets) {
@@ -175,8 +161,6 @@ describe("grantedSecretSelection matches a plain walk", () => {
   });
   const randomIdentity = (): Identity =>
     pick([
-      { agentId: AGENT },
-      { agentId: "other" },
       { userId: "user-1" },
       { userId: "user-2" },
       { groupId: "group-1" },

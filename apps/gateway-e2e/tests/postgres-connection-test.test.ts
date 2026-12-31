@@ -62,7 +62,7 @@ describe("stored PostgreSQL connection checks", () => {
           appConnections: [connection(superuser)],
         });
         const gw = await cx.startGateway(gateway);
-        const id = `${cx.ids.workspace}-conn-0`;
+        const id = `${cx.ids.vault}-conn-0`;
         const response = await post(gw.origin, id, cx.ids.apiKey);
         expect(response.status).toBe(200);
         expect(await response.json()).toEqual({ ok: true, superuser });
@@ -74,14 +74,14 @@ describe("stored PostgreSQL connection checks", () => {
           ).metadata,
         ).toMatchObject({ superuser });
         const audit = await cx.db.prisma.auditLog.findMany({
-          where: { service: "app-connection", userId: cx.ids.user },
+          where: { resource: "app-connection", userId: cx.ids.user },
         });
         expect(audit).toHaveLength(1);
-        expect(audit[0]?.metadata).toEqual({ connectionId: id, superuser });
+        expect(audit[0]?.metadata).toEqual({ serviceId: id, superuser });
         expect((await post(gw.origin, id, cx.ids.apiKey)).status).toBe(200);
         expect(
           await cx.db.prisma.auditLog.count({
-            where: { service: "app-connection" },
+            where: { resource: "app-connection" },
           }),
         ).toBe(1);
       },
@@ -93,11 +93,11 @@ describe("stored PostgreSQL connection checks", () => {
     async (cx) => {
       await cx.seed({ withApiKey: true, appConnections: [connection()] });
       const gw = await cx.startGateway(gateway);
-      const id = `${cx.ids.workspace}-conn-0`;
+      const id = `${cx.ids.vault}-conn-0`;
       for (const token of [
         "",
         "oc_invalid",
-        cx.ids.agentToken,
+        cx.ids.sessionToken,
         "rnr_invalid",
       ]) {
         const response = await post(gw.origin, id, token);
@@ -122,8 +122,8 @@ describe("stored PostgreSQL connection checks", () => {
         appConnections: [connection()],
       });
       const gw = await cx.startGateway(gateway);
-      const id = `${cx.ids.workspace}-conn-0`;
-      const other = `${cx.ids.workspace}-other`;
+      const id = `${cx.ids.vault}-conn-0`;
+      const other = `${cx.ids.vault}-other`;
       await cx.db.prisma.workspace.create({
         data: { id: other, name: other, organizationId: cx.ids.org },
       });
@@ -155,7 +155,7 @@ describe("stored PostgreSQL connection checks", () => {
       ).toBe(404);
       expect(
         await cx.db.prisma.auditLog.count({
-          where: { service: "app-connection" },
+          where: { resource: "app-connection" },
         }),
       ).toBe(0);
     },
@@ -172,7 +172,7 @@ describe("stored PostgreSQL connection checks", () => {
       const gw = await cx.startGateway({
         env: { ...gateway.env, SHARED_STORE_URL: "" },
       });
-      const id = `${cx.ids.workspace}-conn-0`;
+      const id = `${cx.ids.vault}-conn-0`;
       const success = await post(gw.origin, id, cx.ids.apiKey);
       expect(success.status).toBe(200);
       expect(await success.json()).toEqual({ ok: true, superuser: false });
@@ -193,7 +193,7 @@ describe("stored PostgreSQL connection checks", () => {
       });
       const response = await post(
         gw.origin,
-        `${cx.ids.workspace}-conn-0`,
+        `${cx.ids.vault}-conn-0`,
         cx.ids.apiKey,
       );
       expect(response.status).toBe(422);
@@ -204,7 +204,7 @@ describe("stored PostgreSQL connection checks", () => {
       });
       expect(
         await cx.db.prisma.auditLog.count({
-          where: { service: "app-connection" },
+          where: { resource: "app-connection" },
         }),
       ).toBe(0);
     },
@@ -217,7 +217,7 @@ describe("stored PostgreSQL connection checks", () => {
       stored.credentials.password = "never-return-this-password";
       await cx.seed({ withApiKey: true, appConnections: [stored] });
       const gw = await cx.startGateway(gateway);
-      const id = `${cx.ids.workspace}-conn-0`;
+      const id = `${cx.ids.vault}-conn-0`;
       for (let n = 0; n < 5; n += 1) {
         const response = await post(gw.origin, id, cx.ids.apiKey);
         expect(response.status).toBe(422);
@@ -233,7 +233,7 @@ describe("stored PostgreSQL connection checks", () => {
       });
       expect(
         await cx.db.prisma.auditLog.count({
-          where: { service: "app-connection" },
+          where: { resource: "app-connection" },
         }),
       ).toBe(0);
       expect(gw.logs()).not.toContain(stored.credentials.password);
@@ -259,7 +259,7 @@ describe("stored PostgreSQL connection checks", () => {
         stored.credentials.port = String(address.port);
         await cx.seed({ withApiKey: true, appConnections: [stored] });
         const gw = await cx.startGateway(gateway);
-        const id = `${cx.ids.workspace}-conn-0`;
+        const id = `${cx.ids.vault}-conn-0`;
         const started = Date.now();
         const response = await post(gw.origin, id, cx.ids.apiKey);
         expect(response.status).toBe(504);
@@ -288,10 +288,10 @@ describe("stored PostgreSQL connection checks", () => {
       appConnections: [{ ...connection(), scope: "organization" }],
     });
     const gw = await cx.startGateway(gateway);
-    const id = `${cx.ids.workspace}-conn-0`;
+    const id = `${cx.ids.vault}-conn-0`;
     expect((await post(gw.origin, id, cx.ids.orgApiKey)).status).toBe(401);
     expect(
-      (await post(gw.origin, id, cx.ids.orgApiKey, cx.ids.workspace)).status,
+      (await post(gw.origin, id, cx.ids.orgApiKey, cx.ids.vault)).status,
     ).toBe(404);
     expect(
       (await post(gw.origin, id, cx.ids.apiKey, undefined, cx.ids.org)).status,
@@ -300,7 +300,7 @@ describe("stored PostgreSQL connection checks", () => {
       gw.origin,
       id,
       cx.ids.orgApiKey,
-      cx.ids.workspace,
+      cx.ids.vault,
       cx.ids.org,
     );
     expect(ambiguous.status).toBe(400);
@@ -333,16 +333,16 @@ describe("stored PostgreSQL connection checks", () => {
     };
     for (const [kind, key] of Object.entries(moved)) {
       await seedOldKey(cx.db.prisma, {
-        id: `${cx.ids.workspace}-moved-${kind}`,
+        id: `${cx.ids.vault}-moved-${kind}`,
         key,
         userId: cx.ids.user,
         organizationId: cx.ids.org,
-        workspaceId: kind === "workspace" ? cx.ids.workspace : null,
+        workspaceId: kind === "workspace" ? cx.ids.vault : null,
         name: kind,
       });
     }
     const gw = await cx.startGateway(gateway);
-    const id = `${cx.ids.workspace}-conn-0`;
+    const id = `${cx.ids.vault}-conn-0`;
     const asOrganization = (key: string) =>
       post(gw.origin, id, key, undefined, cx.ids.org);
 
@@ -363,7 +363,7 @@ describe("stored PostgreSQL connection checks", () => {
     // Exactly one check ran and was audited: the allowed one.
     expect(
       await cx.db.prisma.auditLog.count({
-        where: { service: "app-connection" },
+        where: { resource: "app-connection" },
       }),
     ).toBe(1);
   });
@@ -376,7 +376,7 @@ describe("stored PostgreSQL connection checks", () => {
         appConnections: [{ ...connection(), scope: "organization" }],
       });
       const gw = await cx.startGateway(gateway);
-      const id = `${cx.ids.workspace}-conn-0`;
+      const id = `${cx.ids.vault}-conn-0`;
       const response = await post(
         gw.origin,
         id,
@@ -387,7 +387,7 @@ describe("stored PostgreSQL connection checks", () => {
       expect(response.status).toBe(200);
       expect(await response.json()).toEqual({ ok: true, superuser: false });
       const audit = await cx.db.prisma.auditLog.findFirstOrThrow({
-        where: { service: "app-connection" },
+        where: { resource: "app-connection" },
       });
       expect(audit.workspaceId).toBeNull();
       expect(audit.organizationId).toBe(cx.ids.org);
@@ -414,7 +414,7 @@ describe("stored PostgreSQL connection checks", () => {
         stored.credentials.port = String(address.port);
         await cx.seed({ withApiKey: true, appConnections: [stored] });
         const gw = await cx.startGateway(gateway);
-        const id = `${cx.ids.workspace}-conn-0`;
+        const id = `${cx.ids.vault}-conn-0`;
         for (let n = 0; n < 8; n += 1) {
           const userId = `${cx.ids.user}-${String(n)}`;
           const email = `${userId}@e2e.invalid`;
@@ -431,11 +431,11 @@ describe("stored PostgreSQL connection checks", () => {
             },
           });
           await seedOldKey(cx.db.prisma, {
-            id: `${cx.ids.workspace}-key-${String(n)}`,
+            id: `${cx.ids.vault}-key-${String(n)}`,
             key,
             userId,
             organizationId: cx.ids.org,
-            workspaceId: cx.ids.workspace,
+            workspaceId: cx.ids.vault,
           });
           pending.push(post(gw.origin, id, key));
         }
@@ -454,14 +454,14 @@ describe("stored PostgreSQL connection checks", () => {
   );
 
   // Only a vault row: an organization row reaches an agent only when it is
-  // shared with the agent's vault.
+  // shared with the session's vault.
   for (const scope of ["workspace"] as const) {
     scenario(
       `cached ${scope} front-door login cannot stamp rotated credentials`,
       async (cx) => {
         await cx.seed({
           appConnections: [{ ...connection(true), scope }],
-          grantAll: true,
+          permitAll: true,
           rules: [
             {
               name: "allow-db",
@@ -471,8 +471,10 @@ describe("stored PostgreSQL connection checks", () => {
           ],
         });
         const gw = await cx.startGateway(gateway);
-        const id = `${cx.ids.workspace}-conn-0`;
-        const first = await psql(gw.port, id, cx.ids.agentToken, ["SELECT 1"]);
+        const id = `${cx.ids.vault}-conn-0`;
+        const first = await psql(gw.port, id, cx.ids.sessionToken, [
+          "SELECT 1",
+        ]);
         expect(first.stdout.trim()).toBe("1");
         expect(
           (
@@ -496,7 +498,9 @@ describe("stored PostgreSQL connection checks", () => {
         });
         // No cache invalidation: the second gateway login succeeds using its
         // authorized old ciphertext, but cannot mark the replacement credential.
-        const cached = await psql(gw.port, id, cx.ids.agentToken, ["SELECT 2"]);
+        const cached = await psql(gw.port, id, cx.ids.sessionToken, [
+          "SELECT 2",
+        ]);
         expect(cached.stdout.trim()).toBe("2");
         expect(
           (
@@ -514,7 +518,7 @@ describe("stored PostgreSQL connection checks", () => {
     async (cx) => {
       await cx.seed({
         appConnections: [connection(true)],
-        grantAll: true,
+        permitAll: true,
         rules: [
           {
             name: "allow-db",
@@ -524,14 +528,14 @@ describe("stored PostgreSQL connection checks", () => {
         ],
       });
       const gw = await cx.startGateway(gateway);
-      const id = `${cx.ids.workspace}-conn-0`;
+      const id = `${cx.ids.vault}-conn-0`;
       expect(
         (
-          await psql(gw.port, id, cx.ids.agentToken, ["SELECT 1"])
+          await psql(gw.port, id, cx.ids.sessionToken, ["SELECT 1"])
         ).stdout.trim(),
       ).toBe("1");
       const foreignOrg = `${cx.ids.org}-foreign`;
-      const foreignWorkspace = `${cx.ids.workspace}-foreign`;
+      const foreignWorkspace = `${cx.ids.vault}-foreign`;
       await cx.db.prisma.organization.create({
         data: { id: foreignOrg, name: foreignOrg, slug: foreignOrg },
       });
@@ -552,7 +556,7 @@ describe("stored PostgreSQL connection checks", () => {
       });
       expect(
         (
-          await psql(gw.port, id, cx.ids.agentToken, ["SELECT 2"])
+          await psql(gw.port, id, cx.ids.sessionToken, ["SELECT 2"])
         ).stdout.trim(),
       ).toBe("2");
       expect(
@@ -569,7 +573,7 @@ describe("stored PostgreSQL connection checks", () => {
       // credentials before releasing it. The old check must not bless the new login.
       await cx.seed({ withApiKey: true, appConnections: [connection()] });
       const gw = await cx.startGateway(gateway);
-      const id = `${cx.ids.workspace}-conn-0`;
+      const id = `${cx.ids.vault}-conn-0`;
       let response: Promise<Response> | undefined;
       await cx.db.prisma.$transaction(async (tx) => {
         await tx.$queryRaw`SELECT id FROM app_connections WHERE id = ${id} FOR UPDATE`;
@@ -609,7 +613,7 @@ describe("stored PostgreSQL connection checks", () => {
       ).not.toHaveProperty("superuser");
       expect(
         await cx.db.prisma.auditLog.count({
-          where: { service: "app-connection" },
+          where: { resource: "app-connection" },
         }),
       ).toBe(0);
     },

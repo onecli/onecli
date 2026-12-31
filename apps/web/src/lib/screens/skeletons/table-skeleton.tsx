@@ -7,7 +7,7 @@ export interface TableSkeletonProps {
 
 /**
  * A list's bordered card while its rows load: a header line and rows the
- * height of the screens' tables (items, agents, requests), so the first
+ * height of the screens' tables (services, agents, requests), so the first
  * answer fills the card in place.
  */
 export const TableSkeleton = ({ rows = 5 }: TableSkeletonProps) => (

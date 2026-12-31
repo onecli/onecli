@@ -4,7 +4,7 @@ vi.mock("@onecli/db", () => ({ db: {} }));
 
 import {
   NO_ACCESS_PROFILE,
-  principalsForAgent,
+  principalsForVault,
   type PrincipalSet,
 } from "./principal-set";
 
@@ -15,24 +15,18 @@ const NO_ACCESS: PrincipalSet = {
   profileId: NO_ACCESS_PROFILE,
 };
 
-describe("principalsForAgent", () => {
-  it("drops every user and group for an agent with no profile row", () => {
-    expect(principalsForAgent(principals, new Map(), "a1")).toEqual(NO_ACCESS);
+describe("principalsForVault", () => {
+  it("adds the vault's profile for an agent session on the vault", () => {
+    expect(principalsForVault(principals, "p1")).toEqual({
+      userIds: ["u1"],
+      groupIds: ["g1"],
+      profileId: "p1",
+    });
   });
 
-  it("adds the profile for an agent on its vault's profile", () => {
-    expect(
-      principalsForAgent(principals, new Map([["a1", "p1"]]), "a1"),
-    ).toEqual({ userIds: ["u1"], groupIds: ["g1"], profileId: "p1" });
-  });
-
-  it("drops every user and group for a broken link", () => {
-    expect(
-      principalsForAgent(
-        principals,
-        new Map([["a1", NO_ACCESS_PROFILE]]),
-        "a1",
-      ),
-    ).toEqual(NO_ACCESS);
+  it("drops every user and group for a vault with no link or a broken one", () => {
+    expect(principalsForVault(principals, NO_ACCESS_PROFILE)).toEqual(
+      NO_ACCESS,
+    );
   });
 });

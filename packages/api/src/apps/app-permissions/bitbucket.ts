@@ -21,10 +21,16 @@ export const bitbucketPermissions: AppPermissionDefinition = {
         {
           id: "git_clone",
           name: "Git clone / pull",
-          description: "Clone or pull repository contents via git over HTTPS",
+          description:
+            "Clone or pull repository contents via git over HTTPS, download Git LFS files and check their locks",
           hostPattern: "bitbucket.org",
           pathPattern: "/*/*/git-upload-pack",
+          aliasPatterns: [
+            "/*/*/info/lfs/objects/batch",
+            "/*/*/info/lfs/locks/verify",
+          ],
           method: "POST",
+          lfsOps: "download",
         },
         {
           id: "get_user",
@@ -103,10 +109,17 @@ export const bitbucketPermissions: AppPermissionDefinition = {
         {
           id: "git_push",
           name: "Git push",
-          description: "Push commits to a repository via git over HTTPS",
+          description:
+            "Push commits to a repository via git over HTTPS, upload Git LFS files, and lock or unlock them",
           hostPattern: "bitbucket.org",
           pathPattern: "/*/*/git-receive-pack",
+          aliasPatterns: [
+            "/*/*/info/lfs/objects/batch",
+            "/*/*/info/lfs/locks",
+            "/*/*/info/lfs/locks/*/unlock",
+          ],
           method: "POST",
+          lfsOps: "upload",
         },
         {
           id: "create_pull_request",

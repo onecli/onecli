@@ -13,7 +13,6 @@ form_urlencoded = { workspace = true }
 common = { path = "../common" }
 crypto = { path = "../crypto" }
 db = { path = "../db" }
-external-source = { path = "../external-source" }
 hyper = { workspace = true }
 regex = { workspace = true }
 reqwest = { workspace = true }

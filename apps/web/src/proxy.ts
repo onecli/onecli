@@ -6,7 +6,7 @@ import { isApiSurfacePath } from "@onecli/api/lib/api-surface";
 import { SECRET_ENCRYPTION_KEY } from "@/lib/env";
 import { localSignInPages, perRequestCsp } from "@private/request-policy";
 import { buildCsp, createCspNonce } from "@/lib/csp";
-import { WORKSPACE_PATH_RE, ORG_PATH_RE } from "@/lib/navigation";
+import { CLAIM_PATH, ORG_PATH_RE } from "@/lib/navigation";
 import { isGalleryEnabled } from "@/app/(dashboard)/design/_components/gallery-enabled";
 
 type SetupErrorCode = "missing-auth-secret" | "missing-encryption-key";
@@ -40,7 +40,7 @@ const getSetupError = (): SetupErrorCode | null => {
  * The dashboard's own pages under `/auth/*`, which must KEEP the setup-error
  * redirect below: they render HTML, and the setup screen is exactly the right
  * answer on a misconfigured install. Everything else under `/auth/` (and all
- * of `/v1/`, `/v2/`, `/gw/`) is API surface the dev server proxies to the api-server
+ * of `/v1/`, `/v2/`, `/mcp`, `/gw/`) is API surface the dev server proxies to the api-server
  * and gateway (`next.config.js` rewrites) — this middleware runs BEFORE those
  * rewrites, and their callers expect JSON or better-auth's own responses, not
  * a 307 to an HTML page; the API reports its own configuration errors.
@@ -109,11 +109,69 @@ const apiFormSubmitOnPagePath = (request: NextRequest): URL | null => {
   return target;
 };
 
-/** API surface the dev server proxies on (the api's version prefixes, `/gw`, and
- *  `/auth/*` outside the dashboard's own pages). It skips the setup gate. */
+/** What a program that fetches the claim link reads, in place of the page. */
+const CLAIM_LINK_FOR_AGENTS =
+  "This link is for your person. Give it to them, then run `onecli status`.\n";
+
+/**
+ * The programs that fetch a link pasted into a chat or a post, to draw its
+ * card: WhatsApp (and Signal, under its name), Facebook, Messenger,
+ * Instagram and iMessage (`facebookexternalhit`, `Facebot`, `Twitterbot`),
+ * X, LinkedIn, Slack, Discord, Telegram, Teams and Skype, Google Chat,
+ * Reddit, and the embed services behind Notion and others (Iframely,
+ * Embedly). Most ask for no HTML.
+ */
+const LINK_PREVIEW_FETCHER =
+  /WhatsApp\/|facebookexternalhit|Facebot|Twitterbot|LinkedInBot|Slackbot|Discordbot|TelegramBot|SkypeUriPreview|MicrosoftPreview|Google-PageRenderer|redditbot|Iframely|Embedly/i;
+
+/**
+ * The claim link, fetched by a program: a page load of `/claim` that does
+ * not ask for HTML (a browser always does). An agent that fetches the link
+ * it was given gets one line of markdown saying whose it is, not a page it
+ * cannot use. Next's own fetches of the page (a navigation, a prefetch)
+ * ask for no HTML either and carry `rsc`: they are the browser's.
+ *
+ * A chat app's link preview gets the page, for its card: the link is the
+ * one an agent sends its person, and the page holds nothing a program that
+ * only claims that name could use.
+ *
+ * The link's token is its fragment, which no client sends, so nothing here
+ * could read it or answer with it.
+ */
+const isClaimLinkFetch = (request: NextRequest): boolean =>
+  request.nextUrl.pathname === CLAIM_PATH &&
+  isPageLoad(request.method) &&
+  !request.headers.has("rsc") &&
+  !(request.headers.get("accept") ?? "").includes("text/html") &&
+  !LINK_PREVIEW_FETCHER.test(request.headers.get("user-agent") ?? "");
+
+/** API surface the dev server proxies on (the api's prefixes, `/gw`, and
+ *  `/auth/*` outside the dashboard's own pages). It skips the setup gate.
+ *  The dashboard's `/authorize` pages are not under `/auth/` and keep it. */
 export const isProxiedApiPath = (pathname: string): boolean => {
   if (isApiSurfacePath(pathname) || pathname.startsWith("/gw/")) return true;
   return pathname.startsWith("/auth/") && !isWebAuthPage(pathname);
+};
+
+/**
+ * `response`, with what tells a browser never to draw it inside another
+ * page's frame: the directive, and the older header for a browser that
+ * does not know it. For a build that sends no policy of its own: the
+ * hosted policy (`buildCsp`) carries the same directive. The dashboard
+ * frames none of its own pages, and no other site has a reason to.
+ *
+ * Every page here has buttons that matter: Approve on a held call, a
+ * permission, a key. Inside a frame, the page around it can draw its own
+ * picture over them and take the click. Such a page can be served from
+ * this computer, by an agent: the sign-in cookie is the site's whatever
+ * the port, so the framed page is signed in. The directive names no
+ * origin, so it needs none of the design a full policy does. Only the
+ * browser is told: nothing goes on the request the page renders from.
+ */
+const neverFramed = (response: NextResponse): NextResponse => {
+  response.headers.set("content-security-policy", "frame-ancestors 'none'");
+  response.headers.set("x-frame-options", "DENY");
+  return response;
 };
 
 export const proxy = (request: NextRequest) => {
@@ -142,6 +200,18 @@ export const proxy = (request: NextRequest) => {
     return new NextResponse("Not Found", { status: 404 });
   }
 
+  // The same address answers a browser with the page, so nothing between
+  // may keep this answer for the next caller.
+  if (isClaimLinkFetch(request)) {
+    return new NextResponse(CLAIM_LINK_FOR_AGENTS, {
+      headers: {
+        "content-type": "text/markdown; charset=utf-8",
+        "cache-control": "no-store",
+        vary: "Accept, User-Agent",
+      },
+    });
+  }
+
   // First: a form submit on one of the dashboard's own page paths is api
   // surface, like `/v1` and the rest of `/auth`. It bypasses the setup gate
   // (the api reports its own configuration errors to a form client; a 307 to
@@ -158,7 +228,8 @@ export const proxy = (request: NextRequest) => {
     if (!error) {
       return NextResponse.redirect(new URL("/auth/login", request.url));
     }
-    return NextResponse.next();
+    // Only a build with the local sign-in has a setup error: no policy.
+    return neverFramed(NextResponse.next());
   }
 
   if (error && !isProxiedApiPath(pathname)) {
@@ -169,21 +240,20 @@ export const proxy = (request: NextRequest) => {
 
   const requestHeaders = new Headers(request.headers);
 
-  // Scope normally comes from the URL path (/w/<id>, /org/<id>). The app-connect
+  // Scope normally comes from the URL path (/o/<id>, /org/<id>). The app-connect
   // popup is a top-level window with no scoped path, so it carries scope in the
-  // query string instead — bridge that to the same headers; the popup's
-  // ?workspaceId must reach the downstream resolveWorkspaceContext (which validates
-  // membership before trusting either source), otherwise the connect page checks
-  // the viewer's default workspace and wrongly reports "Configuration required"
-  // for credentials stored on the popup's workspace.
+  // query string instead. Bridge that to the same headers: the popup's
+  // ?vaultId must reach the downstream resolveWorkspaceContext (which validates
+  // membership before trusting either source). Otherwise the connect page checks
+  // the viewer's default vault and wrongly reports "Configuration required"
+  // for credentials stored on the popup's vault. The header keeps its wire
+  // name, x-workspace-id.
   const { searchParams } = request.nextUrl;
   const fromQuery = pathname.startsWith("/app-connect");
 
-  const workspaceId =
-    pathname.match(WORKSPACE_PATH_RE)?.[1] ||
-    (fromQuery ? searchParams.get("workspaceId") : null);
-  if (workspaceId) {
-    requestHeaders.set("x-workspace-id", workspaceId);
+  const vaultId = fromQuery ? searchParams.get("vaultId") : null;
+  if (vaultId) {
+    requestHeaders.set("x-workspace-id", vaultId);
   }
 
   const orgId =
@@ -202,9 +272,10 @@ export const proxy = (request: NextRequest) => {
   // FORWARDED REQUEST — Next.js parses it during SSR and stamps the nonce
   // onto every script it emits — and mirrored onto the response so the
   // browser enforces the same policy. `x-nonce` hands the value to server
-  // components (the layout) for scripts Next does not own. Onprem keeps its
-  // current no-CSP behavior; adding one there is a follow-up with its own
-  // design (self-host origins are runtime-configured).
+  // components (the layout) for scripts Next does not own. Onprem sends no
+  // nonce policy: one there is a follow-up with its own design (self-host
+  // origins are runtime-configured). It sends the frame directive alone,
+  // below.
   if (perRequestCsp()) {
     const nonce = createCspNonce();
     const csp = buildCsp(nonce);
@@ -218,9 +289,11 @@ export const proxy = (request: NextRequest) => {
     return response;
   }
 
-  return NextResponse.next({
-    request: { headers: requestHeaders },
-  });
+  return neverFramed(
+    NextResponse.next({
+      request: { headers: requestHeaders },
+    }),
+  );
 };
 
 export const config = {

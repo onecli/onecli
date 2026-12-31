@@ -233,7 +233,6 @@ const identityRow = (
   ({
     id: "i1",
     ruleId: "r1",
-    agentId: null,
     userId: null,
     groupId: null,
     ...over,
@@ -266,11 +265,10 @@ const emptyHosts = {
 const emptyProviders = new Map<string, string>();
 
 describe("toSimRule (decode_row mirror, full fidelity)", () => {
-  it("decodes every identity kind; a row naming one agent never matches", () => {
+  it("decodes every identity kind", () => {
     const { rule } = toSimRule(
       simRow({
         identities: [
-          identityRow({ agentId: "a1" }),
           identityRow({ userId: "u1" }),
           identityRow({ groupId: "g1" }),
           identityRow({ profileId: "p1" }),
@@ -280,7 +278,6 @@ describe("toSimRule (decode_row mirror, full fidelity)", () => {
       emptyProviders,
     );
     expect(rule.identities).toEqual([
-      { type: "unresolved" },
       { type: "user", id: "u1" },
       { type: "group", id: "g1" },
       { type: "profile", id: "p1" },
@@ -304,7 +301,7 @@ describe("toSimRule (decode_row mirror, full fidelity)", () => {
       hosts,
       emptyProviders,
     );
-    // A specific target keeps its id: an item permission matches it only
+    // A specific target keeps its id: a service permission matches it only
     // when the request carries that secret.
     expect(rule.targets).toEqual([
       { kind: "secret", hostPatterns: ["api.a.com"], secretId: "s1" },

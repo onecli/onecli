@@ -59,7 +59,7 @@ export const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID ?? "";
 // The server-only cloud vars (Stripe, Resend, Discord, KMS, Redis, gateway
 // TLS) are deliberately NOT re-exported here: nothing in the dashboard reads
 // them — the live reads are in `@onecli/api`, which the web server process
-// executes through the edition defaults and server actions.
+// executes through the edition defaults.
 
 // ── Logging & Runtime ───────────────────────────────────────────────────
 

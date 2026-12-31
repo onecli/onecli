@@ -2,8 +2,7 @@ import { execFileSync } from "node:child_process";
 import { describe, expect, it } from "vitest";
 
 /**
- * The workspace URL scheme is `/w/<workspaceId>`; the old `/p/<projectId>`
- * prefix is retired and no route serves it. Nothing else can enforce that:
+ * The old `/p/<projectId>` prefix is retired and no route serves it. Nothing else can enforce that:
  * every internal link is a template literal, so a stale prefix typechecks,
  * lints, renders, and only fails when a user clicks it.
  *

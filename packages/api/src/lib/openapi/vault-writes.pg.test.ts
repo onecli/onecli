@@ -11,19 +11,29 @@ import {
   vi,
 } from "vitest";
 import { inspect } from "node:util";
-import { proofDatabaseUrl } from "../../testing/pg-proof.js";
+import type { Prisma } from "@onecli/db";
+import {
+  backendPid,
+  deferred,
+  proofDatabaseUrl,
+  waitForBlockedBy,
+  waitForLockWaiters,
+} from "../../testing/pg-proof.js";
 
 /**
- * The `/v2` vault, item and permission writes in the public build, on REAL
+ * The `/v2` vault, service and permission writes in the public build, on REAL
  * PostgreSQL. What must hold in every build: another organization's ids
  * answer 404 to every write and change nothing, a new key's value never
  * reaches the answer or the audit row, and its default permission names
- * the vault's access record, never an agent. The full suite (sharing, role
+ * the vault's access record, never a person or a group. The full suite (sharing, role
  * checks, moves, the `/v1` guards) is in the private folder.
  */
 
 const PROOF_URL = proofDatabaseUrl();
 const P = "v2writes-pub-";
+// A well-formed session token nobody was given: it passes the parser and
+// reaches the session lookup, which finds nothing.
+const UNKNOWN_SESSION_TOKEN = `oc_agent_${"a".repeat(12)}_${"A".repeat(43)}`;
 const ORG = `${P}org`;
 const OTHER_ORG = `${P}other-org`;
 const USER = `${P}user`;
@@ -61,6 +71,27 @@ const call = async (
   return { status: res.status, text };
 };
 
+/**
+ * The token of a live agent session on the vault, started as a person
+ * starts one. Its own route answers it, so a refusal elsewhere is that
+ * route's and not a token that does not work.
+ */
+const sessionToken = async (name: string): Promise<string> => {
+  const started = await call("POST", "/agent-sessions", {
+    vaultId: VAULT,
+    services: "all",
+    name,
+  });
+  expect(started.status).toBe(201);
+  const token: unknown = JSON.parse(started.text).token;
+  if (typeof token !== "string") throw new Error("no token in the answer");
+  const own = await app.request("/v2/agent-sessions/me", {
+    headers: { authorization: `Bearer ${token}` },
+  });
+  expect(own.status).toBe(200);
+  return token;
+};
+
 const apiKey = {
   kind: "api_key",
   name: "k",
@@ -82,6 +113,9 @@ describe.skipIf(!PROOF_URL)(
       process.env.SECRET_ENCRYPTION_KEY = Buffer.alloc(32, 9).toString(
         "base64",
       );
+      // A session's token is stored as a hash, and a hash needs the pepper.
+      process.env.CREDENTIAL_PEPPER_SECRET ??=
+        "pg-proof-credential-pepper-0123456789ab";
       process.env.GATEWAY_INTERNAL_URL = GATEWAY;
       process.env.GATEWAY_INTERNAL_SECRET = DOOR_SECRET;
       // Hermetic: the gateway flush is an outbound call.
@@ -141,14 +175,14 @@ describe.skipIf(!PROOF_URL)(
       await db.policyRuleV2.deleteMany({
         where: { workspaceId: { in: vaults } },
       });
-      await db.itemVersion.deleteMany({
+      await db.serviceVersion.deleteMany({
         where: { organizationId: { in: [ORG, OTHER_ORG] } },
       });
       await db.secret.deleteMany({ where: { workspaceId: { in: vaults } } });
       await db.secret.deleteMany({
         where: { organizationId: { in: [ORG, OTHER_ORG] } },
       });
-      await db.agent.deleteMany({ where: { workspaceId: { in: vaults } } });
+      // Deleting a vault below deletes its agent sessions with it.
       await db.appConnection.deleteMany({
         where: { workspaceId: { in: vaults } },
       });
@@ -214,7 +248,7 @@ describe.skipIf(!PROOF_URL)(
     });
 
     it("a new key never echoes its value, and its rule names the vault only", async () => {
-      const made = await call("POST", `/vaults/${VAULT}/items`, apiKey);
+      const made = await call("POST", `/vaults/${VAULT}/services`, apiKey);
       expect(made.status).toBe(201);
       expect(made.text).not.toContain(PLANTED);
       const audit = await db.auditLog.findMany({
@@ -228,7 +262,7 @@ describe.skipIf(!PROOF_URL)(
       expect(identities.length).toBeGreaterThan(0);
       for (const i of identities) {
         expect(i.profileId).not.toBeNull();
-        expect([i.agentId, i.userId, i.groupId]).toEqual([null, null, null]);
+        expect([i.userId, i.groupId]).toEqual([null, null]);
       }
     });
 
@@ -237,7 +271,7 @@ describe.skipIf(!PROOF_URL)(
       const { kind, name, value, hostPattern } = apiKey;
       const noInjection = { kind, name, value, hostPattern };
       for (const body of [noInjection, { ...apiKey, injectionConfig: null }]) {
-        const res = await call("POST", `/vaults/${VAULT}/items`, body);
+        const res = await call("POST", `/vaults/${VAULT}/services`, body);
         expect(res.status).toBe(422);
         expect(JSON.parse(res.text)).toMatchObject({
           error: {
@@ -253,19 +287,19 @@ describe.skipIf(!PROOF_URL)(
     });
 
     it("a new key is sealed for the row it is stored in", async () => {
-      // The item write builds the row before its transaction. The id the
+      // The service write builds the row before its transaction. The id the
       // value is sealed for must be the id the row is inserted with, in
       // the vault's organization: a v2 value opens for no other owner.
       const { getCrypto } = await import("../../providers/index.js");
       const encrypt = vi.spyOn(getCrypto(), "encrypt");
       try {
-        const made = await call("POST", `/vaults/${VAULT}/items`, apiKey);
+        const made = await call("POST", `/vaults/${VAULT}/services`, apiKey);
         expect(made.status).toBe(201);
         const row = await db.secret.findFirstOrThrow({
           where: { workspaceId: VAULT },
           select: { id: true },
         });
-        const version = await db.itemVersion.findFirstOrThrow({
+        const version = await db.serviceVersion.findFirstOrThrow({
           where: { secretId: row.id },
           select: { id: true },
         });
@@ -312,10 +346,10 @@ describe.skipIf(!PROOF_URL)(
           accessProfile: vaultAccessProfileCreate(ORG),
         },
       });
-      const made = await call("POST", `/vaults/${VAULT}/items`, apiKey);
-      const { itemSchema } = await import("./items.js");
-      const key = itemSchema.parse(JSON.parse(made.text));
-      const moved = await call("PATCH", `/items/${key.id}`, {
+      const made = await call("POST", `/vaults/${VAULT}/services`, apiKey);
+      const { serviceSchema } = await import("./services.js");
+      const key = serviceSchema.parse(JSON.parse(made.text));
+      const moved = await call("PATCH", `/services/${key.id}`, {
         vaultId: second,
       });
       expect(moved.status).toBe(200);
@@ -327,7 +361,7 @@ describe.skipIf(!PROOF_URL)(
         {
           workspaceId: second,
           metadata: {
-            itemId: key.id,
+            serviceId: key.id,
             name: key.name,
             fromVaultId: VAULT,
             vaultId: second,
@@ -336,49 +370,50 @@ describe.skipIf(!PROOF_URL)(
       ]);
     });
 
-    it("turns an item off and on, audited, and the answer says so", async () => {
-      const off = await call("PATCH", `/items/${CONN}`, { enabled: false });
+    it("turns a service off and on, audited, and the answer says so", async () => {
+      const off = await call("PATCH", `/services/${CONN}`, { enabled: false });
       expect(off.status).toBe(200);
-      const { itemSchema } = await import("./items.js");
-      expect(itemSchema.parse(JSON.parse(off.text)).enabled).toBe(false);
+      const { serviceSchema } = await import("./services.js");
+      expect(serviceSchema.parse(JSON.parse(off.text)).enabled).toBe(false);
       expect(
         await db.appConnection.count({ where: { id: CONN, enabled: false } }),
       ).toBe(1);
-      const on = await call("PATCH", `/items/${CONN}`, { enabled: true });
-      expect(itemSchema.parse(JSON.parse(on.text)).enabled).toBe(true);
+      const on = await call("PATCH", `/services/${CONN}`, { enabled: true });
+      expect(serviceSchema.parse(JSON.parse(on.text)).enabled).toBe(true);
       const rows = await db.auditLog.findMany({
         where: { organizationId: ORG, action: "update" },
         orderBy: { createdAt: "asc" },
         select: { metadata: true, userId: true },
       });
       expect(rows.map((r) => r.metadata)).toEqual([
-        { itemId: CONN, vaultId: VAULT, enabled: false },
-        { itemId: CONN, vaultId: VAULT, enabled: true },
+        { serviceId: CONN, vaultId: VAULT, enabled: false },
+        { serviceId: CONN, vaultId: VAULT, enabled: true },
       ]);
       expect(rows.every((r) => r.userId === USER)).toBe(true);
     });
 
-    it("an agent credential cannot turn an item off", async () => {
-      // A real agent of the vault: its token is valid for the gateway, and
-      // this route still refuses it as no signed-in person.
-      await db.agent.create({
-        data: {
-          id: `${P}agent`,
-          workspaceId: VAULT,
-          name: "bot",
-          identifier: `${P}agent`,
-        },
-      });
-      const res = await app.request(`/v2/items/${CONN}`, {
-        method: "PATCH",
-        headers: {
-          authorization: `Bearer aoc_${P}agent`,
-          "x-organization-id": ORG,
-          "content-type": "application/json",
-        },
-        body: JSON.stringify({ enabled: false }),
-      });
-      expect(res.status).toBe(401);
+    it("an agent session's token cannot turn a service off", async () => {
+      // A live session of the vault that was given the service: its token
+      // is valid for the gateway and for its own routes, and this route
+      // still refuses it: the call is for a person. A bearer that is no
+      // credential at all is not signed in.
+      const token = await sessionToken("bot");
+      const patch = (bearer: string) =>
+        app.request(`/v2/services/${CONN}`, {
+          method: "PATCH",
+          headers: {
+            authorization: `Bearer ${bearer}`,
+            "x-organization-id": ORG,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ enabled: false }),
+        });
+      const res = await patch(token);
+      expect(res.status).toBe(403);
+      expect(await res.text()).toContain(
+        "This call is for a person, not an agent.",
+      );
+      expect((await patch(UNKNOWN_SESSION_TOKEN)).status).toBe(401);
       expect(
         await db.appConnection.count({ where: { id: CONN, enabled: true } }),
       ).toBe(1);
@@ -386,7 +421,7 @@ describe.skipIf(!PROOF_URL)(
 
     /** Makes a key through the route and gives it `n` more values. */
     const keyWithValues = async (n: number) => {
-      const made = await call("POST", `/vaults/${VAULT}/items`, apiKey);
+      const made = await call("POST", `/vaults/${VAULT}/services`, apiKey);
       expect(made.status).toBe(201);
       const id: string = JSON.parse(made.text).id;
       const { updateSecret } = await import("../../services/secret-service.js");
@@ -400,7 +435,7 @@ describe.skipIf(!PROOF_URL)(
       }
       return id;
     };
-    const openItem = async (id: string) => {
+    const openService = async (id: string) => {
       const { getCrypto } = await import("../../providers/index.js");
       const { ciphertextOwner } = await import("../ciphertext-owners.js");
       const row = await db.secret.findUniqueOrThrow({ where: { id } });
@@ -412,7 +447,7 @@ describe.skipIf(!PROOF_URL)(
 
     it("a key's values are versions: each kept, its own seal, never in an answer", async () => {
       const id = await keyWithValues(1);
-      const listed = await call("GET", `/items/${id}/versions`);
+      const listed = await call("GET", `/services/${id}/versions`);
       expect(listed.status).toBe(200);
       expect(listed.text).not.toContain(PLANTED);
       const { data } = JSON.parse(listed.text);
@@ -425,19 +460,19 @@ describe.skipIf(!PROOF_URL)(
         [2, true],
         [1, false],
       ]);
-      const item = JSON.parse((await call("GET", `/items/${id}`)).text);
-      expect(item.version).toBe(2);
+      const service = JSON.parse((await call("GET", `/services/${id}`)).text);
+      expect(service.version).toBe(2);
 
-      // A version's value opens for its own row and never as the item's.
+      // A version's value opens for its own row and never as the service's.
       const { getCrypto } = await import("../../providers/index.js");
       const { ciphertextOwner } = await import("../ciphertext-owners.js");
-      const v1 = await db.itemVersion.findFirstOrThrow({
+      const v1 = await db.serviceVersion.findFirstOrThrow({
         where: { secretId: id, version: 1 },
       });
       expect(
         await getCrypto().decrypt(
           v1.encryptedValue ?? "",
-          ciphertextOwner("itemVersion", ORG, v1.id),
+          ciphertextOwner("serviceVersion", ORG, v1.id),
         ),
       ).toBe(PLANTED);
       await expect(
@@ -451,7 +486,7 @@ describe.skipIf(!PROOF_URL)(
 
     it("keeps the newest 10 versions", async () => {
       const id = await keyWithValues(11);
-      const kept = await db.itemVersion.findMany({
+      const kept = await db.serviceVersion.findMany({
         where: { secretId: id },
         orderBy: { version: "asc" },
         select: { version: true },
@@ -464,38 +499,22 @@ describe.skipIf(!PROOF_URL)(
     const VAULT_B = `${P}vb`;
 
     /**
-     * Moves key `id` out of VAULT into VAULT_B while `write` runs, at the
-     * worst moment: the move holds the key's row (as `moveItem` writes it,
-     * the vault id only, never the version), `write` runs its checks
-     * against VAULT (the move is not committed yet) and parks on the key's
-     * row lock, then the move commits. Checked, not timed: the write must
-     * be seen waiting on a `FOR UPDATE` before the move lets go.
+     * Writes `change` to key `id` while `write` runs, at the worst moment:
+     * the change holds the key's row, `write` runs its checks against the
+     * key as it was (the change is not committed yet) and parks on the
+     * key's row lock, then the change commits. Checked, not timed: the
+     * write must be seen waiting on a `FOR UPDATE` before the change lets
+     * go.
      */
-    const moveDuring = async <T>(
-      id: string,
+    const changeDuring = async <T>(
+      change: (tx: Prisma.TransactionClient) => Promise<void>,
       write: () => Promise<T>,
     ): Promise<T> => {
-      const { deferred, waitForLockWaiters } =
-        await import("../../testing/pg-proof.js");
-      const { vaultAccessProfileCreate } =
-        await import("../../services/access-profile-service.js");
-      await db.workspace.create({
-        data: {
-          id: VAULT_B,
-          name: VAULT_B,
-          organizationId: ORG,
-          accessProfile: vaultAccessProfileCreate(ORG),
-        },
-      });
       const holding = deferred();
       const hold = deferred();
-      const mover = db.$transaction(
+      const changer = db.$transaction(
         async (tx) => {
-          const { count } = await tx.secret.updateMany({
-            where: { id, workspaceId: VAULT, scope: "workspace" },
-            data: { workspaceId: VAULT_B },
-          });
-          expect(count).toBe(1);
+          await change(tx);
           holding.release();
           await hold.promise;
         },
@@ -511,19 +530,47 @@ describe.skipIf(!PROOF_URL)(
       );
       try {
         // Under the test's own limit, so a write that never parks on the
-        // key's lock fails here, by name, and the move still lets go. Only
-        // a wait on a key's row lock counts: another lock wait anywhere in
-        // the database cannot satisfy it early.
+        // key's lock fails here, by name, and the change still lets go.
+        // Only a wait on a key's row lock counts: another lock wait
+        // anywhere in the database cannot satisfy it early.
         await waitForLockWaiters(db, {
           queryLike: "%FROM secrets%FOR UPDATE%",
           timeoutMs: 3_000,
         });
       } finally {
         hold.release();
-        await mover;
+        await changer;
         await settled;
       }
       return written;
+    };
+
+    /**
+     * Moves key `id` out of VAULT into VAULT_B while `write` runs (see
+     * `changeDuring`), as `moveService` writes it: the vault id only, never
+     * the version.
+     */
+    const moveDuring = async <T>(
+      id: string,
+      write: () => Promise<T>,
+    ): Promise<T> => {
+      const { vaultAccessProfileCreate } =
+        await import("../../services/access-profile-service.js");
+      await db.workspace.create({
+        data: {
+          id: VAULT_B,
+          name: VAULT_B,
+          organizationId: ORG,
+          accessProfile: vaultAccessProfileCreate(ORG),
+        },
+      });
+      return changeDuring(async (tx) => {
+        const { count } = await tx.secret.updateMany({
+          where: { id, workspaceId: VAULT, scope: "workspace" },
+          data: { workspaceId: VAULT_B },
+        });
+        expect(count).toBe(1);
+      }, write);
     };
 
     /** What a write must leave alone: the key's value and versions. */
@@ -537,7 +584,9 @@ describe.skipIf(!PROOF_URL)(
           rotatedAt: true,
         },
       });
-      const versions = await db.itemVersion.count({ where: { secretId: id } });
+      const versions = await db.serviceVersion.count({
+        where: { secretId: id },
+      });
       return { ...row, versions };
     };
 
@@ -562,7 +611,7 @@ describe.skipIf(!PROOF_URL)(
         const flushes = watchFlushes();
         const before = await keyState(id);
         const res = await moveDuring(id, () =>
-          call("POST", `/items/${id}/versions/1/restore`),
+          call("POST", `/services/${id}/versions/1/restore`),
         );
         expect(res.status).toBe(404);
         expect(res.text).not.toContain(PLANTED);
@@ -600,7 +649,7 @@ describe.skipIf(!PROOF_URL)(
 
       it("a key that stays put is still restored under the same lock (control)", async () => {
         const id = await keyWithValues(1);
-        const res = await call("POST", `/items/${id}/versions/1/restore`);
+        const res = await call("POST", `/services/${id}/versions/1/restore`);
         expect(res.status).toBe(200);
         expect((await keyState(id)).currentVersion).toBe(3);
       });
@@ -608,7 +657,7 @@ describe.skipIf(!PROOF_URL)(
       it("the vault fence locks only a vault-scoped row", async () => {
         const id = await keyWithValues(0);
         const { lockKeyInTx } =
-          await import("../../services/item-version-service.js");
+          await import("../../services/service-version-service.js");
         const locked = () =>
           db.$transaction((tx) => lockKeyInTx(tx, id, { workspaceId: VAULT }));
         // A vault key in its vault: locked (control).
@@ -624,13 +673,59 @@ describe.skipIf(!PROOF_URL)(
       });
     });
 
+    describe("an edit with no value never puts back a destination moved during it", () => {
+      const MOVED = "api.moved.example.com";
+      const moveHost = (id: string) => async (tx: Prisma.TransactionClient) => {
+        await tx.secret.update({
+          where: { id },
+          data: { hostPattern: MOVED },
+        });
+      };
+
+      it("repeating the old host answers 422, and the new host stays", async () => {
+        const id = await keyWithValues(0);
+        const { updateSecret } =
+          await import("../../services/secret-service.js");
+        const edit = await changeDuring(moveHost(id), () =>
+          updateSecret(
+            { workspaceId: VAULT },
+            id,
+            { name: "renamed", hostPattern: apiKey.hostPattern },
+            { userId: USER },
+          ).then(
+            () => null,
+            (e: unknown) => e,
+          ),
+        );
+        expect(edit).toMatchObject({ code: "UNPROCESSABLE" });
+        const row = await db.secret.findUniqueOrThrow({ where: { id } });
+        expect(row).toMatchObject({ name: "k", hostPattern: MOVED });
+      });
+
+      it("an edit that leaves the host out still lands (control)", async () => {
+        const id = await keyWithValues(0);
+        const { updateSecret } =
+          await import("../../services/secret-service.js");
+        await changeDuring(moveHost(id), () =>
+          updateSecret(
+            { workspaceId: VAULT },
+            id,
+            { name: "renamed" },
+            { userId: USER },
+          ),
+        );
+        const row = await db.secret.findUniqueOrThrow({ where: { id } });
+        expect(row).toMatchObject({ name: "renamed", hostPattern: MOVED });
+      });
+    });
+
     it("restores an earlier version as a new one, audited, with when it was set", async () => {
       const id = await keyWithValues(1);
-      const res = await call("POST", `/items/${id}/versions/1/restore`);
+      const res = await call("POST", `/services/${id}/versions/1/restore`);
       expect(res.status).toBe(200);
       expect(res.text).not.toContain(PLANTED);
       const body = JSON.parse(res.text);
-      const v1 = await db.itemVersion.findFirstOrThrow({
+      const v1 = await db.serviceVersion.findFirstOrThrow({
         where: { secretId: id, version: 1 },
       });
       expect(body).toMatchObject({
@@ -638,8 +733,8 @@ describe.skipIf(!PROOF_URL)(
         version: 3,
         restoredCreatedAt: v1.createdAt.toISOString(),
       });
-      expect(body.item.version).toBe(3);
-      expect(await openItem(id)).toBe(PLANTED);
+      expect(body.service.version).toBe(3);
+      expect(await openService(id)).toBe(PLANTED);
       const audit = await db.auditLog.findMany({
         where: { organizationId: ORG, action: "restore" },
         select: { metadata: true, userId: true },
@@ -647,11 +742,16 @@ describe.skipIf(!PROOF_URL)(
       expect(audit).toEqual([
         {
           userId: USER,
-          metadata: { itemId: id, vaultId: VAULT, fromVersion: 1, version: 3 },
+          metadata: {
+            serviceId: id,
+            vaultId: VAULT,
+            fromVersion: 1,
+            version: 3,
+          },
         },
       ]);
       expect(
-        (await call("POST", `/items/${id}/versions/9/restore`)).status,
+        (await call("POST", `/services/${id}/versions/9/restore`)).status,
       ).toBe(404);
     });
 
@@ -678,14 +778,14 @@ describe.skipIf(!PROOF_URL)(
       expect(await refreshCellOf(id)).toBeNull();
     });
 
-    it("a new 1Password value drops the sign-in's refresh token", async () => {
+    it("a new value from a source drops the sign-in's refresh token", async () => {
       const id = await keyWithValues(0);
       await withRefreshCell(id);
       const { updateSecret } = await import("../../services/secret-service.js");
       await updateSecret(
         { workspaceId: VAULT },
         id,
-        { valueSource: "onepassword", opRef: "op://vault/item/field" },
+        { source: { provider: "onepassword", ref: "op://vault/item/field" } },
         { userId: USER },
       );
       expect(await refreshCellOf(id)).toBeNull();
@@ -747,23 +847,26 @@ describe.skipIf(!PROOF_URL)(
     it("a restored version drops the sign-in's refresh token", async () => {
       const id = await keyWithValues(1);
       await withRefreshCell(id);
-      const res = await call("POST", `/items/${id}/versions/1/restore`);
+      const res = await call("POST", `/services/${id}/versions/1/restore`);
       expect(res.status).toBe(200);
       expect(await refreshCellOf(id)).toBeNull();
     });
 
-    it("a 1Password version restores its reference, never a value", async () => {
-      const id = await keyWithValues(1);
+    /** Writes a version read from Bitwarden onto key `id`: its 3rd. */
+    const withSourceVersion = async (id: string) => {
       const { writeVersionInTx } =
-        await import("../../services/item-version-service.js");
+        await import("../../services/service-version-service.js");
       await db.$transaction((tx) =>
         writeVersionInTx(
           tx,
           { secretId: id, organizationId: ORG, fence: { workspaceId: VAULT } },
           null,
           {
-            valueSource: "onepassword",
-            opRef: "op://vault/item/field",
+            source: {
+              provider: "bitwarden",
+              ref: "bw://item-1/password",
+              label: ["Example", "password"],
+            },
             hostPattern: "api.example.com",
             pathPattern: null,
             injectionConfig: { headerName: "x-key", valueFormat: "{value}" },
@@ -771,27 +874,55 @@ describe.skipIf(!PROOF_URL)(
           USER,
         ),
       );
-      // Back to an inline value, then restore the reference.
-      await call("POST", `/items/${id}/versions/2/restore`);
-      const res = await call("POST", `/items/${id}/versions/3/restore`);
-      expect(res.status).toBe(200);
+    };
+
+    it("a version read from a source restores its reference and names, never a value", async () => {
+      const id = await keyWithValues(1);
+      await withSourceVersion(id);
+      await db.vaultConnection.create({
+        data: { workspaceId: VAULT, provider: "bitwarden", status: "paired" },
+      });
+      try {
+        // Back to a pasted value, then restore the reference.
+        await call("POST", `/services/${id}/versions/2/restore`);
+        const res = await call("POST", `/services/${id}/versions/3/restore`);
+        expect(res.status).toBe(200);
+        const row = await db.secret.findUniqueOrThrow({ where: { id } });
+        expect(row).toMatchObject({
+          valueSource: "bitwarden",
+          sourceRef: "bw://item-1/password",
+          opRef: null,
+          encryptedValue: null,
+          metadata: { sourceLabel: ["Example", "password"] },
+        });
+        const newest = await db.serviceVersion.findFirstOrThrow({
+          where: { secretId: id },
+          orderBy: { version: "desc" },
+        });
+        expect(newest.encryptedValue).toBeNull();
+      } finally {
+        await db.vaultConnection.deleteMany({ where: { workspaceId: VAULT } });
+      }
+    });
+
+    it("a version read from a source the vault no longer has answers 409 and changes nothing", async () => {
+      const id = await keyWithValues(1);
+      await withSourceVersion(id);
+      const before = await db.secret.findUniqueOrThrow({ where: { id } });
+      const res = await call("POST", `/services/${id}/versions/3/restore`);
+      expect(res.status).toBe(409);
+      expect(JSON.parse(res.text).error.details[0].issue).toBe(
+        "source_not_connected",
+      );
       const row = await db.secret.findUniqueOrThrow({ where: { id } });
-      expect(row).toMatchObject({
-        valueSource: "onepassword",
-        opRef: "op://vault/item/field",
-        encryptedValue: null,
-      });
-      const newest = await db.itemVersion.findFirstOrThrow({
-        where: { secretId: id },
-        orderBy: { version: "desc" },
-      });
-      expect(newest.encryptedValue).toBeNull();
+      expect(row.currentVersion).toBe(before.currentVersion);
+      expect(row.valueSource).toBe(before.valueSource);
     });
 
     it("If-Match: a stale version answers 409 and changes nothing", async () => {
       const id = await keyWithValues(1);
       const patch = (version: string) =>
-        app.request(`/v2/items/${id}`, {
+        app.request(`/v2/services/${id}`, {
           method: "PATCH",
           headers: {
             authorization: `Bearer s-${USER}`,
@@ -810,7 +941,56 @@ describe.skipIf(!PROOF_URL)(
         "renamed",
       );
       // An app has no versions: only 0 matches.
-      expect((await call("GET", `/items/${CONN}/versions`)).status).toBe(422);
+      expect((await call("GET", `/services/${CONN}/versions`)).status).toBe(
+        422,
+      );
+    });
+
+    it("If-Match holds in the write itself: a value replaced after the check and before the write answers 409", async () => {
+      // A rename waits for the vault's lock. The case holds that lock, so
+      // the rename has passed its first check and has not yet written. A
+      // new value, which needs only the key's own row, lands meanwhile.
+      const id = await keyWithValues(0);
+      const { lockScope } = await import("../../services/policy-service.js");
+      const held = deferred();
+      const mayCommit = deferred();
+      let pid = 0;
+      const holder = db.$transaction(async (tx) => {
+        pid = await backendPid(tx);
+        await lockScope(tx, { scope: "workspace", workspaceId: VAULT });
+        held.release();
+        await mayCommit.promise;
+      });
+      await held.promise;
+      const rename = app.request(`/v2/services/${id}`, {
+        method: "PATCH",
+        headers: {
+          authorization: `Bearer s-${USER}`,
+          "x-organization-id": ORG,
+          "content-type": "application/json",
+          "if-match": "1",
+        },
+        body: JSON.stringify({ name: "renamed" }),
+      });
+      try {
+        await waitForBlockedBy(db, pid);
+        const { updateSecret } =
+          await import("../../services/secret-service.js");
+        await updateSecret(
+          { workspaceId: VAULT },
+          id,
+          { value: `${PLANTED}-v2` },
+          { userId: USER, ifVersion: 1 },
+        );
+      } finally {
+        mayCommit.release();
+        await holder;
+      }
+      const answer = await rename;
+      expect(answer.status).toBe(409);
+      const row = await db.secret.findUniqueOrThrow({ where: { id } });
+      expect(row.name).toBe("k");
+      expect(row.currentVersion).toBe(2);
     });
 
     /** PUT a new value, with If-Match when given. */
@@ -821,7 +1001,7 @@ describe.skipIf(!PROOF_URL)(
       user = USER,
       org = ORG,
     ) => {
-      const res = await app.request(`/v2/items/${id}/value`, {
+      const res = await app.request(`/v2/services/${id}/value`, {
         method: "PUT",
         headers: {
           authorization: `Bearer s-${user}`,
@@ -834,7 +1014,7 @@ describe.skipIf(!PROOF_URL)(
       return { status: res.status, text: await res.text() };
     };
 
-    describe("PUT /items/{id}/value", () => {
+    describe("PUT /services/{id}/value", () => {
       const NEW = `${PLANTED}-replaced`;
 
       it("replaces the value as a new version, sealed, audited as rotate, never echoed", async () => {
@@ -847,13 +1027,13 @@ describe.skipIf(!PROOF_URL)(
         const body = JSON.parse(res.text);
         expect(body.version).toBe(2);
         expect(body.sentAs).toBeTruthy();
-        expect(await openItem(id)).toBe(NEW);
+        expect(await openService(id)).toBe(NEW);
         const row = await db.secret.findUniqueOrThrow({ where: { id } });
         expect(row.encryptedValue).not.toContain(PLANTED);
         expect(row.rotatedAt.getTime()).toBeGreaterThan(
           before.rotatedAt.getTime(),
         );
-        const v2 = await db.itemVersion.findFirstOrThrow({
+        const v2 = await db.serviceVersion.findFirstOrThrow({
           where: { secretId: id, version: 2 },
         });
         expect(v2.createdByUserId).toBe(USER);
@@ -867,15 +1047,16 @@ describe.skipIf(!PROOF_URL)(
             userId: USER,
             workspaceId: VAULT,
             metadata: {
-              itemId: id,
+              serviceId: id,
               vaultId: VAULT,
               fromVersion: 1,
               version: 2,
+              valueSource: "inline",
             },
           },
         ]);
         expect(JSON.stringify(audit)).not.toContain(PLANTED);
-        // withAudit flushed the vault at the gateway.
+        // The vault was flushed at the gateway after the commit.
         expect(flushes()).toContainEqual({ workspaceIds: [VAULT] });
         expect(JSON.stringify(vi.mocked(fetch).mock.calls)).not.toContain(
           PLANTED,
@@ -929,7 +1110,7 @@ describe.skipIf(!PROOF_URL)(
           ...before,
           workspaceId: VAULT_B,
         });
-        expect(await openItem(id)).toBe(PLANTED);
+        expect(await openService(id)).toBe(PLANTED);
         expect(
           await db.auditLog.count({
             where: { organizationId: ORG, action: "rotate" },
@@ -949,7 +1130,7 @@ describe.skipIf(!PROOF_URL)(
         const long = await replace(id, { value: NEW.repeat(400) }, "1");
         expect(long.status).toBe(422);
         expect(long.text).not.toContain(NEW);
-        const path = await call("POST", `/vaults/${VAULT}/items`, {
+        const path = await call("POST", `/vaults/${VAULT}/services`, {
           ...apiKey,
           name: "path",
           injectionConfig: { pathTemplate: "/v1/{value}/x" },
@@ -1054,28 +1235,226 @@ describe.skipIf(!PROOF_URL)(
         expect(seen.join("\n")).not.toContain(PLANTED);
       });
 
-      it("an agent credential cannot replace a value", async () => {
+      it("an agent session's token cannot replace a value", async () => {
         const id = await keyWithValues(0);
-        await db.agent.create({
-          data: {
-            id: `${P}agent2`,
-            name: "a",
-            identifier: `${P}agent2`,
-            workspaceId: VAULT,
+        const token = await sessionToken("bot");
+        const put = (bearer: string) =>
+          app.request(`/v2/services/${id}/value`, {
+            method: "PUT",
+            headers: {
+              authorization: `Bearer ${bearer}`,
+              "x-organization-id": ORG,
+              "content-type": "application/json",
+              "if-match": "1",
+            },
+            body: JSON.stringify({ value: NEW }),
+          });
+        const res = await put(token);
+        expect(res.status).toBe(403);
+        expect(await res.text()).toContain(
+          "This call is for a person, not an agent.",
+        );
+        expect((await put(UNKNOWN_SESSION_TOKEN)).status).toBe(401);
+        expect(await openService(id)).toBe(PLANTED);
+      });
+    });
+
+    describe("a key's destination needs its value again", () => {
+      // updateSecret is the one path every edit of a key takes (`/v1` and
+      // `/v2`). A new host, path or injection with no value, or no source's
+      // reference, is refused, so whoever may edit a key cannot send a value
+      // they never held somewhere else.
+      const keyRow = (id: string) =>
+        db.secret.findUniqueOrThrow({
+          where: { id },
+          select: {
+            hostPattern: true,
+            pathPattern: true,
+            injectionConfig: true,
+            currentVersion: true,
           },
         });
-        const res = await app.request(`/v2/items/${id}/value`, {
-          method: "PUT",
-          headers: {
-            authorization: `Bearer aoc_${P}agent2`,
-            "x-organization-id": ORG,
-            "content-type": "application/json",
-            "if-match": "1",
-          },
-          body: JSON.stringify({ value: NEW }),
+      const edit = async (id: string, input: Record<string, unknown>) => {
+        const { updateSecret } =
+          await import("../../services/secret-service.js");
+        return updateSecret({ workspaceId: VAULT }, id, input, {
+          userId: USER,
         });
-        expect(res.status).toBe(401);
-        expect(await openItem(id)).toBe(PLANTED);
+      };
+      const NEEDS_VALUE = { name: "ServiceError", code: "UNPROCESSABLE" };
+
+      it.each([
+        ["a new host", { hostPattern: "evil.example.net" }],
+        ["a new path", { pathPattern: "/v1/*" }],
+        [
+          "a new injection",
+          {
+            injectionConfig: { headerName: "x-other", valueFormat: "{value}" },
+          },
+        ],
+      ])(
+        "%s with no value is refused and changes nothing",
+        async (_, input) => {
+          const id = await keyWithValues(0);
+          const before = await keyRow(id);
+          await expect(edit(id, input)).rejects.toMatchObject(NEEDS_VALUE);
+          expect(await keyRow(id)).toEqual(before);
+          expect(await openService(id)).toBe(PLANTED);
+        },
+      );
+
+      it("the same destination with no value is no change, and is let through", async () => {
+        const id = await keyWithValues(0);
+        await edit(id, {
+          hostPattern: apiKey.hostPattern,
+          pathPattern: null,
+          injectionConfig: apiKey.injectionConfig,
+        });
+        expect((await keyRow(id)).currentVersion).toBe(1);
+      });
+
+      it("a new destination with the value in the same request is a new version there", async () => {
+        const id = await keyWithValues(0);
+        await edit(id, {
+          value: `${PLANTED}-again`,
+          hostPattern: "other.example.com",
+          pathPattern: "/v1/*",
+          injectionConfig: { headerName: "x-other", valueFormat: "{value}" },
+        });
+        expect(await keyRow(id)).toMatchObject({
+          hostPattern: "other.example.com",
+          pathPattern: "/v1/*",
+          injectionConfig: { headerName: "x-other", valueFormat: "{value}" },
+          currentVersion: 2,
+        });
+      });
+
+      it("a new destination with a source's reference is let through", async () => {
+        const id = await keyWithValues(0);
+        await edit(id, {
+          source: { provider: "onepassword", ref: "op://vault/item/field" },
+          hostPattern: "other.example.com",
+        });
+        expect(await keyRow(id)).toMatchObject({
+          hostPattern: "other.example.com",
+          currentVersion: 2,
+        });
+      });
+    });
+
+    describe("a key write and its audit row commit together", () => {
+      // A real failed audit insert: a trigger refuses this organization's
+      // rows in the audit table, for the length of one test.
+      const TRIGGER = "v2writes_pub_refuse_audit";
+      const refuseAudits = async () => {
+        await db.$executeRawUnsafe(
+          `CREATE OR REPLACE FUNCTION ${TRIGGER}() RETURNS trigger AS $$
+           BEGIN
+             IF NEW.organization_id = '${ORG}' THEN
+               RAISE EXCEPTION 'audit refused by test';
+             END IF;
+             RETURN NEW;
+           END $$ LANGUAGE plpgsql`,
+        );
+        await db.$executeRawUnsafe(
+          `CREATE TRIGGER ${TRIGGER} BEFORE INSERT ON audit_logs
+           FOR EACH ROW EXECUTE FUNCTION ${TRIGGER}()`,
+        );
+      };
+      const allowAudits = async () => {
+        await db.$executeRawUnsafe(
+          `DROP TRIGGER IF EXISTS ${TRIGGER} ON audit_logs`,
+        );
+        await db.$executeRawUnsafe(`DROP FUNCTION IF EXISTS ${TRIGGER}()`);
+      };
+      const keysInVault = () =>
+        db.secret.count({ where: { workspaceId: VAULT } });
+      const versionOf = async (id: string) =>
+        (await db.secret.findUniqueOrThrow({ where: { id } })).currentVersion;
+
+      afterAll(allowAudits);
+
+      it("a create whose audit row fails is rolled back: no key, no rule, no flush", async () => {
+        const before = await keysInVault();
+        const rulesBefore = await db.policyRuleV2.count({
+          where: { workspaceId: VAULT },
+        });
+        await refuseAudits();
+        const flushes = watchFlushes();
+        try {
+          const made = await call("POST", `/vaults/${VAULT}/services`, {
+            ...apiKey,
+            name: "refused",
+          });
+          expect(made.status).toBe(500);
+          expect(made.text).not.toContain(PLANTED);
+        } finally {
+          await allowAudits();
+        }
+        expect(await keysInVault()).toBe(before);
+        expect(
+          await db.policyRuleV2.count({ where: { workspaceId: VAULT } }),
+        ).toBe(rulesBefore);
+        expect(flushes()).toEqual([]);
+        // The control: with audits allowed, the same create commits with
+        // its row.
+        const made = await call("POST", `/vaults/${VAULT}/services`, {
+          ...apiKey,
+          name: "refused",
+        });
+        expect(made.status).toBe(201);
+        const { id } = JSON.parse(made.text);
+        expect(
+          await db.auditLog.findMany({
+            where: { organizationId: ORG, action: "create" },
+            select: { metadata: true },
+          }),
+        ).toContainEqual({
+          metadata: {
+            serviceId: id,
+            vaultId: VAULT,
+            name: "refused",
+            valueSource: "inline",
+          },
+        });
+      });
+
+      it("a replace whose audit row fails is rolled back: the old value, no new version", async () => {
+        const id = await keyWithValues(0);
+        await refuseAudits();
+        const flushes = watchFlushes();
+        try {
+          const res = await replace(id, { value: `${PLANTED}-new` }, '"1"');
+          expect(res.status).toBe(500);
+        } finally {
+          await allowAudits();
+        }
+        expect(await versionOf(id)).toBe(1);
+        expect(await openService(id)).toBe(PLANTED);
+        expect(await db.serviceVersion.count({ where: { secretId: id } })).toBe(
+          1,
+        );
+        expect(flushes()).toEqual([]);
+      });
+
+      it("a version restore whose audit row fails is rolled back", async () => {
+        const id = await keyWithValues(1);
+        await refuseAudits();
+        const flushes = watchFlushes();
+        try {
+          const res = await call("POST", `/services/${id}/versions/1/restore`);
+          expect(res.status).toBe(500);
+        } finally {
+          await allowAudits();
+        }
+        expect(await versionOf(id)).toBe(2);
+        expect(await openService(id)).toBe(`${PLANTED}-v2`);
+        expect(
+          await db.auditLog.count({
+            where: { organizationId: ORG, action: "restore" },
+          }),
+        ).toBe(0);
+        expect(flushes()).toEqual([]);
       });
     });
 
@@ -1085,7 +1464,7 @@ describe.skipIf(!PROOF_URL)(
         (
           await call(
             "GET",
-            `/items/${id}/versions`,
+            `/services/${id}/versions`,
             undefined,
             OTHER,
             OTHER_ORG,
@@ -1096,7 +1475,7 @@ describe.skipIf(!PROOF_URL)(
         (
           await call(
             "POST",
-            `/items/${id}/versions/1/restore`,
+            `/services/${id}/versions/1/restore`,
             undefined,
             OTHER,
             OTHER_ORG,
@@ -1112,11 +1491,11 @@ describe.skipIf(!PROOF_URL)(
       const writes: [string, string, unknown][] = [
         ["PATCH", `/vaults/${VAULT}`, { name: "taken" }],
         ["DELETE", `/vaults/${VAULT}`, undefined],
-        ["POST", `/vaults/${VAULT}/items`, apiKey],
-        ["PATCH", `/items/${CONN}`, { name: "taken" }],
-        ["PATCH", `/items/${CONN}`, { enabled: false }],
-        ["PUT", `/items/${CONN}/permissions`, { item: "never" }],
-        ["DELETE", `/items/${CONN}`, undefined],
+        ["POST", `/vaults/${VAULT}/services`, apiKey],
+        ["PATCH", `/services/${CONN}`, { name: "taken" }],
+        ["PATCH", `/services/${CONN}`, { enabled: false }],
+        ["PUT", `/services/${CONN}/permissions`, { service: "never" }],
+        ["DELETE", `/services/${CONN}`, undefined],
       ];
       for (const [method, path, body] of writes) {
         const res = await call(method, path, body, OTHER, OTHER_ORG);

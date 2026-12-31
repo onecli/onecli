@@ -77,7 +77,7 @@ export const salesforce: AppDefinition = {
         scope: "api",
         name: "CRM data",
         description:
-          "Read and write records, queries, and object metadata — limited to what the connected Salesforce user may do",
+          "Read and write records, queries, and object metadata, limited to what the connected Salesforce user may do",
         access: "write",
       },
       {

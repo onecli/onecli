@@ -781,7 +781,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs a live TLS PostgreSQL server"]
     async fn logs_in_live_with_scram_plus_and_md5() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        ca::install_crypto_provider();
         let port: u16 = std::env::var("ONECLI_PG_LIVE").unwrap().parse().unwrap();
         let target = |user: &str, password: &str| {
             DbTarget::from_credentials(&format!(

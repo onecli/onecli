@@ -1,10 +1,12 @@
 //! This process's side of the flush signal (`cache::flush`): a received
-//! message drops the workspace's opened rules from the plain cache, and a
-//! reopened subscription drops them all.
+//! message drops the workspace's opened rules from the plain cache and this
+//! process's memory of stopped sessions, and a reopened subscription drops
+//! them all. Either one also has the sessions with a WebSocket or a tunnel
+//! open read again (`open_watch`).
 
 use std::sync::Arc;
 
-use cache::flush::{FlushHandler, FlushMessage, Refused};
+use cache::flush::{FlushHandler, Refused, Signal};
 use tracing::{info, warn};
 
 use super::sealed::{plain_cache, PlainCache};
@@ -23,19 +25,28 @@ impl PlainCacheFlush {
 
 impl FlushHandler for PlainCacheFlush {
     fn on_message(&self, payload: &str) {
-        match FlushMessage::decode(payload) {
+        match Signal::decode(payload) {
             // The publishing process receives its own message too. It has
             // already dropped the workspace, and dropping it again is
             // harmless, so its own messages are not filtered out.
-            Ok(message) => {
+            Ok(Signal::Workspace(message)) => {
                 self.plain.drop_workspace(&message.workspace);
+                // What the process that took the flush did for itself: a
+                // session that ran out and was given more time works at
+                // once here too.
+                super::forget_stopped_sessions_of(&message.workspace);
+                // And what its sessions keep open is read again.
+                super::vault_flushed(&message.workspace);
                 // Ids only: the message carries nothing else.
                 info!(workspace_id = %message.workspace, "flush signal: workspace dropped");
             }
+            // The sources' own handler drops it (`external_source`).
+            Ok(Signal::SourceValue(_)) => {}
             // A fixed line per reason: never the body.
             Err(Refused::Shape) => warn!("flush signal refused: not the message's shape"),
             Err(Refused::Version) => warn!("flush signal refused: unknown version"),
             Err(Refused::NoWorkspace) => warn!("flush signal refused: no workspace"),
+            Err(Refused::NoSourceValue) => warn!("flush signal refused: no source value"),
         }
     }
 
@@ -43,6 +54,8 @@ impl FlushHandler for PlainCacheFlush {
         // Messages sent while the subscription was down are lost, so nothing
         // opened before it can be trusted to be current.
         self.plain.clear();
+        super::forget_stopped_sessions();
+        super::flushes_may_be_lost();
     }
 }
 
@@ -72,7 +85,8 @@ mod tests {
                 value: value.into(),
             }],
             secret: None,
-            item: None,
+            llm: None,
+            service: None,
             allow_plain_http: false,
         }]
     }
@@ -107,6 +121,32 @@ mod tests {
             .await
             .expect("open");
         sealed
+    }
+
+    /// A flush taken by one gateway makes every other forget the sessions of
+    /// that vault it remembers as stopped, as the one that took it does, and
+    /// only those. The memory is
+    /// one per process, so this test puts in an entry of its own.
+    #[tokio::test]
+    async fn a_flush_through_one_process_makes_the_other_forget_stopped_sessions() {
+        const TOKEN_ID: &str = "flush-signal-test-token-id";
+        // A vault no other test flushes: the memory is one per process, and
+        // the tests beside this one flush `ws1` on a bus of their own.
+        const VAULT: &str = "flush-signal-memory-vault";
+        let _memory = crate::connect::STOPPED_SESSIONS_IN_A_TEST.lock().await;
+        let bus = InProcessBus::new();
+        process(&bus);
+        crate::connect::remember_stopped_in_a_test(TOKEN_ID, VAULT);
+
+        bus.publish("org", "ws2").await;
+        assert!(
+            crate::connect::STOPPED_SESSIONS.contains_key(TOKEN_ID),
+            "another vault's flush leaves it"
+        );
+
+        bus.publish("org", VAULT).await;
+
+        assert!(!crate::connect::STOPPED_SESSIONS.contains_key(TOKEN_ID));
     }
 
     #[tokio::test]
@@ -153,6 +193,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_reopened_subscription_clears_the_whole_cache() {
+        // It empties the memory of stopped sessions too, which a test
+        // beside this one is reading.
+        let _memory = crate::connect::STOPPED_SESSIONS_IN_A_TEST.lock().await;
         let crypto = crypto();
         let bus = InProcessBus::new();
         let b = process(&bus);

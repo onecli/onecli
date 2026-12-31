@@ -1,6 +1,6 @@
 import { describe, expect } from "vitest";
 
-import { PEPPER, agentCredential } from "../src/agent-credential.js";
+import { PEPPER } from "../src/session.js";
 import { freePort } from "../src/ports.js";
 import {
   plainGet,
@@ -13,9 +13,9 @@ import { scenario } from "../src/scenario.js";
 /**
  * The TLS-ended port (`GATEWAY_TLS_ENDED_PORT`): a load balancer ends TLS
  * with the public certificate and sends the connection on in plain, with a
- * PROXY v2 header, to this port. Here an agent credential is taken. With
+ * PROXY v2 header, to this port. Here a session's token is taken. With
  * the setting on, the main port is the plain path only and refuses it with
- * `use_tls`. An old `aoc_` token is refused there like any unknown token.
+ * `use_tls`. A token of an unknown prefix is refused there too.
  *
  * Which port the connection was accepted on decides, never the header:
  * a PROXY header that names the TLS-ended port as its destination, sent to
@@ -27,7 +27,7 @@ const REQUIRED = { GATEWAY_PROXY_PROTOCOL: "required" };
 const CLIENT = "198.51.100.61";
 
 const INJECT = {
-  grantAll: true,
+  permitAll: true,
   secrets: [
     { hostPattern: "127.0.0.1", headerName: "x-test-key", value: SECRET },
   ],
@@ -49,18 +49,18 @@ const addressGet = (path: string, token: string): Buffer =>
 
 describe("the TLS-ended port", () => {
   scenario(
-    "an agent credential is taken there, refused in plain on the main port, and an old token is refused there too",
+    "a session's token is taken there, refused in plain on the main port, and a token of an unknown prefix is refused there too",
     async (cx) => {
       const upstream = await cx.upstream();
       await cx.seed(INJECT);
-      const token = await agentCredential(cx);
+      const token = cx.ids.sessionToken;
       const ended = await freePort();
       const gw = await cx.startGateway({
         env: { ...PEPPER, ...REQUIRED, GATEWAY_TLS_ENDED_PORT: String(ended) },
       });
       const url = upstream.url("/v1/models");
 
-      // On the TLS-ended port: taken, and the item is injected.
+      // On the TLS-ended port: taken, and the service is injected.
       const served = await rawExchange(
         ended,
         Buffer.concat([headerTo(ended, 40_100), plainProxyGet(url, token)]),
@@ -78,12 +78,12 @@ describe("the TLS-ended port", () => {
       expect(plain.reply).toContain("use_tls");
       expect(plain.reply).not.toContain(token);
 
-      // An old `aoc_` token is refused on the main port, with no hint.
+      // A token of an unknown prefix is refused on the main port, with no hint.
       const old = await rawExchange(
         gw.port,
         Buffer.concat([
           headerTo(gw.port, 40_102),
-          plainProxyGet(url, `aoc_${cx.ids.nonce}`),
+          plainProxyGet(url, `tok_${cx.ids.nonce}`),
         ]),
       );
       expect(old.reply).toMatch(/^HTTP\/1\.1 407/);
@@ -97,7 +97,7 @@ describe("the TLS-ended port", () => {
     async (cx) => {
       const upstream = await cx.upstreamTls();
       await cx.seed(INJECT);
-      const token = await agentCredential(cx);
+      const token = cx.ids.sessionToken;
       const ended = await freePort();
       const gw = await cx.startGateway({
         env: { ...PEPPER, ...REQUIRED, GATEWAY_TLS_ENDED_PORT: String(ended) },
@@ -126,7 +126,7 @@ describe("the TLS-ended port", () => {
     async (cx) => {
       const upstream = await cx.upstream();
       await cx.seed(INJECT);
-      const token = await agentCredential(cx);
+      const token = cx.ids.sessionToken;
       const ended = await freePort();
       const gw = await cx.startGateway({
         env: { ...PEPPER, ...REQUIRED, GATEWAY_TLS_ENDED_PORT: String(ended) },
@@ -147,11 +147,11 @@ describe("the TLS-ended port", () => {
   );
 
   scenario(
-    "unset: the main port takes an agent credential in plain",
+    "unset: the main port takes a session's token in plain",
     async (cx) => {
       const upstream = await cx.upstream();
       await cx.seed(INJECT);
-      const token = await agentCredential(cx);
+      const token = cx.ids.sessionToken;
       const gw = await cx.startGateway({ env: { ...PEPPER, ...REQUIRED } });
       const res = await rawExchange(
         gw.port,

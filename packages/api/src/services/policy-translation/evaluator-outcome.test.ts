@@ -38,7 +38,6 @@ const request = (over: Partial<PolicyRequest> = {}): PolicyRequest => ({
   host: "api.example.com",
   path: "/v1/thing",
   method: "GET",
-  agentId: "agent-1",
   hasInjections: true,
   isLlmHost: false,
   ...over,
@@ -157,11 +156,11 @@ describe("evaluatePolicyOutcome attribution", () => {
   });
 });
 
-// Item permission rules govern their item: a request is decided by the
-// strictest of the items it carries, whatever order they were written in,
-// and a custom rule may tighten an item but never loosen it. The corpus
-// carries the same pairs for both ports (`item permission:` cases).
-describe("item permission rules", () => {
+// Service permission rules govern their service: a request is decided by the
+// strictest of the services it carries, whatever order they were written in,
+// and a custom rule may tighten a service but never loosen it. The corpus
+// carries the same pairs for both ports (`service permission:` cases).
+describe("service permission rules", () => {
   const HOST = "httpbin.org";
   const key = (
     secretId: string,

@@ -129,11 +129,6 @@ vi.mock("../services/connection-service", () => ({
   findInstallationConnection: async () => null,
 }));
 
-vi.mock("../services/agent-connect-grant-service", () => ({
-  resolveConnectingAgent: async () => undefined,
-  grantConnectingAgent: async () => undefined,
-}));
-
 vi.mock("../lib/gateway-invalidate", () => ({
   flushGatewayCache: async () => undefined,
 }));

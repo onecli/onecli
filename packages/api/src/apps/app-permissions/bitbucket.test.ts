@@ -3,19 +3,16 @@ import { bitbucket } from "../bitbucket";
 import { bitbucketPermissions } from "./bitbucket";
 import { allGroupTools, hostPatternsOf, methodsOf } from "./types";
 import { hostMatches, pathMatches } from "../../lib/path-match";
-import {
-  compileConnectionStack,
-  defaultConnectionGrant,
-} from "../../services/grants-compile";
+import { appDefaultWrite } from "../../services/permission-service";
 import { evaluateNew } from "../../services/policy-translation/evaluator";
-import type { NewRule } from "../../services/policy-translation/types";
+import { permissionStack } from "../../testing/permission-stack";
 
 // Pins the Bitbucket catalog to the Bitbucket Cloud REST API 2.0 reference
 // (developer.atlassian.com/cloud/bitbucket/rest, its OpenAPI document) and
-// to git's smart-HTTP transport. A tool is what an allow/deny grant binds to,
+// to git's smart-HTTP transport. A tool is what a permission level binds to,
 // so every documented endpoint the catalog claims lands on exactly the tool
 // whose name describes it, and the endpoints that hold a secret land on none
-// (they stay on Needs approval: `catalog-unlisted-reads.test.ts`).
+// (the service's own level decides them: `catalog-unlisted-reads.test.ts`).
 
 const tools = bitbucketPermissions.groups.flatMap((group) =>
   allGroupTools(group).map((tool) => ({
@@ -120,39 +117,22 @@ describe("no tool reaches what it does not name", () => {
   });
 });
 
-describe("a new connection's default grant", () => {
-  const stack: NewRule[] = compileConnectionStack(
-    "Grant: a · c",
-    "bitbucket",
-    defaultConnectionGrant("bitbucket"),
-  ).map((rule, i) => ({
-    scope: "workspace",
-    priority: i,
-    isDefault: false,
-    source: "grant",
-    name: rule.name,
-    identities: [{ type: "profile", id: "profile-1" }],
-    targets: [
-      {
-        kind: "connection",
-        connectionId: "conn-1",
-        provider: "bitbucket",
-        tools: rule.tools,
-        method: rule.method ?? null,
-      },
-    ],
-    action: rule.action,
-    requireApproval: rule.requireApproval,
-    rateLimit: null,
-    rateLimitWindow: null,
-    conditions: null,
-  }));
+// What a newly connected Bitbucket does before anyone opens its
+// permissions: the default every app gets (`appDefaultWrite`), through the
+// real evaluator. Everything runs with no approval: the reads, the writes,
+// and the endpoints no tool names, the ones that hold a secret among them.
+// A person who wants those held sets "Not listed above" to Needs approval.
+describe("a new connection: everything is allowed", () => {
+  const stack = permissionStack(appDefaultWrite("bitbucket"), {
+    profileId: "profile-1",
+    connectionId: "conn-1",
+    provider: "bitbucket",
+  });
   const decide = (host: string, method: string, path: string) =>
     evaluateNew(stack, {
       host,
       path,
       method,
-      agentId: "agent-1",
       profileId: "profile-1",
       hasInjections: true,
       isLlmHost: false,
@@ -160,24 +140,15 @@ describe("a new connection's default grant", () => {
     });
 
   it.each([
-    [GIT, "GET", "/acme/web.git/info/refs?service=git-upload-pack"],
-    [GIT, "POST", "/acme/web.git/git-upload-pack"],
-    [API, "GET", `${R}/pipelines`],
-    [API, "GET", "/2.0/user/workspaces"],
-  ])("lets a read run: %s %s %s", (host, method, path) => {
+    ["a read", API, "GET", `${R}/pullrequests/7`],
+    ["a write", API, "POST", `${R}/pullrequests/7/merge`],
+    ["a push", GIT, "POST", "/acme/web.git/git-receive-pack"],
+    ["a branch delete", API, "DELETE", `${R}/refs/branches/feat`],
+    ["a read no tool names", API, "GET", `${R}/pipelines_config/variables`],
+    ["a write no tool names", API, "DELETE", R],
+  ])("%s runs without approval", (_what, host, method, path) => {
+    // The whole decision: allowed, and no approval asked.
     expect(decide(host, method, path)).toEqual({ action: "allow" });
-  });
-
-  it.each([
-    [GIT, "GET", "/acme/web.git/info/refs?service=git-receive-pack"],
-    [GIT, "POST", "/acme/web.git/git-receive-pack"],
-    [API, "POST", `${R}/pullrequests`],
-    [API, "POST", `${R}/pullrequests/7/merge`],
-  ])("holds a write for approval: %s %s %s", (host, method, path) => {
-    expect(decide(host, method, path)).toEqual({
-      action: "allow",
-      requireApproval: true,
-    });
   });
 });
 

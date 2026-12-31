@@ -259,6 +259,30 @@ describe("cursor fencing", () => {
     expect(decodeCursor(cursor, SCOPE)).toEqual(POSITION);
   });
 
+  it("takes no scope key outside the scope's own: what narrows a list goes in filters", () => {
+    // A key beside `filters` would not be signed: a cursor made for one
+    // vault would page another. It does not compile.
+    const loose = { ...SCOPE, vaultId: "vault-1" };
+    // @ts-expect-error vaultId is not a scope key.
+    const cursor = encodeCursor(loose, POSITION);
+    // @ts-expect-error vaultId is not a scope key.
+    expect(decodeCursor(cursor, loose)).toEqual(POSITION);
+    // @ts-expect-error vaultId is not a scope key.
+    pageArgs({ limit: 1 }, loose);
+    // @ts-expect-error vaultId is not a scope key.
+    toPage([POSITION], { limit: 1 }, loose);
+    const bound = { ...SCOPE, filters: { vault: "vault-1" } };
+    expect(decodeCursor(encodeCursor(bound, POSITION), bound)).toEqual(
+      POSITION,
+    );
+    expect(() =>
+      decodeCursor(encodeCursor(bound, POSITION), {
+        ...SCOPE,
+        filters: { vault: "vault-2" },
+      }),
+    ).toThrow();
+  });
+
   it("refuses a forged cursor", async () => {
     const forged = Buffer.from(
       JSON.stringify({

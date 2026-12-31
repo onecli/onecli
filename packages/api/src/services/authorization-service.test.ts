@@ -28,9 +28,6 @@ vi.mock("@onecli/db", () => ({
         state.workspaceProbes.push(args);
         return state.workspace;
       },
-      // The personal-vault read the gates make first: no vault here is
-      // anyone's personal vault (`access-check.test.ts` covers those).
-      findUnique: async () => ({ personalUserId: null }),
     },
   },
 }));
@@ -134,14 +131,10 @@ describe("requireStanding", () => {
 });
 
 describe("visibleWorkspacesWhere", () => {
-  // Every list also leaves out the personal vaults of other people.
-  const fence = { OR: [{ personalUserId: null }, { personalUserId: "u1" }] };
-
   it("is the check's answer, inside the organization", () => {
     expect(visibleWorkspacesWhere("u1", "org-1", "member")).toEqual({
       AND: [
         { organizationId: "org-1" },
-        fence,
         { marker: "from-check", organizationId: "org-1" },
       ],
     });
@@ -150,26 +143,25 @@ describe("visibleWorkspacesWhere", () => {
   it("keeps the organization even when a check answers without it", () => {
     initAccessCheck({ ...controlled, usableVaultsWhere: () => ({}) });
     expect(visibleWorkspacesWhere("u1", "org-1", "admin")).toEqual({
-      AND: [{ organizationId: "org-1" }, fence, {}],
+      AND: [{ organizationId: "org-1" }, {}],
     });
   });
 
   it("matches no vault for no standing, without asking the check", () => {
     const where = visibleWorkspacesWhere("u1", "org-1", null);
     expect(where).toEqual({
-      AND: [{ organizationId: "org-1" }, fence, NO_VAULT],
+      AND: [{ organizationId: "org-1" }, NO_VAULT],
     });
   });
 
   it("a check that leaves the question out: admins every vault, members none", () => {
     initAccessCheck(fixedAccessCheck("member"));
     expect(visibleWorkspacesWhere("u1", "org-1", "admin")).toEqual({
-      AND: [{ organizationId: "org-1" }, fence, { organizationId: "org-1" }],
+      AND: [{ organizationId: "org-1" }, { organizationId: "org-1" }],
     });
     expect(visibleWorkspacesWhere("u1", "org-1", "member")).toEqual({
       AND: [
         { organizationId: "org-1" },
-        fence,
         { AND: [{ organizationId: "org-1" }, NO_VAULT] },
       ],
     });

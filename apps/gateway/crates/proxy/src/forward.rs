@@ -7,14 +7,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use futures_util::{StreamExt, TryStreamExt};
-use http_body_util::{BodyExt, Either, Full};
-use hyper::body::{Bytes, Frame, Incoming};
+use futures_util::StreamExt;
+use http_body_util::{BodyExt, Either};
+use hyper::body::Bytes;
 use hyper::header::HeaderName;
 use hyper::{Request, Response, StatusCode};
 use tracing::{info, warn};
 
-use crate::connect::{inactive_app_for, PolicyEngineExt as _, RestrictedCredential};
+use crate::connect::{unlisted_app_for, withheld_for, OutOfSession, PolicyEngineExt as _};
 use approval::hold::HoldOutcome;
 use approval::{ApprovalStore, PendingApproval, APPROVAL_TIMEOUT_SECS};
 use cache::CacheStore;
@@ -23,6 +23,7 @@ use policy::PolicyDecision;
 
 use super::approval_enrich;
 use super::hooks;
+use super::kept;
 use super::mitm::ResolvedRules;
 use super::response;
 use context::ProxyContext;
@@ -45,10 +46,11 @@ const HOP_BY_HOP_HEADERS: &[&str] = &[
 /// Returns true if a request header should be forwarded to the upstream server.
 ///
 /// Strips hop-by-hop headers plus `host` (set by the upstream URL) and
-/// `content-length` (recalculated by reqwest from the body).
-fn is_forwarded_request_header(name: &HeaderName) -> bool {
+/// `content-length` (recalculated by reqwest from the body). The WebSocket
+/// lane passes on what this passes plus its handshake headers.
+pub(crate) fn is_forwarded_request_header(name: &HeaderName) -> bool {
     let s = name.as_str();
-    if s == "host" || s == "content-length" || s == crate::connect::CONNECTION_ID_HEADER {
+    if s == "host" || s == "content-length" || s == crate::connect::SERVICE_ID_HEADER {
         return false;
     }
     // The agent's batch-grouping headers are for OneCLI only: never leak
@@ -56,19 +58,53 @@ fn is_forwarded_request_header(name: &HeaderName) -> bool {
     if approval::BATCH_HEADERS.contains(&s) {
         return false;
     }
+    // Names the waiting call this one replaces, or asks not to be kept:
+    // for OneCLI only.
+    if s == crate::kept::REPLACES_HEADER || s == crate::kept::KEEP_HEADER {
+        return false;
+    }
+    // What `onecli exec` says of the command a call belongs to: for OneCLI
+    // only. A command's line is never sent to a service.
+    if common::exec_run::HEADERS.contains(&s) {
+        return false;
+    }
+    // The gateway's own AWS headers carry a stored credential's fields from
+    // injection to the signing step. Only injection may set one: a role, an
+    // external id or a key the agent sent is never signed with.
+    if s.starts_with(INTERNAL_AWS_HEADER_PREFIX) {
+        return false;
+    }
     !HOP_BY_HOP_HEADERS.contains(&s)
+}
+
+/// Every header the AWS finalizers read starts with this (`apps`'
+/// `credential_headers` for `aws` and `aws-role`).
+const INTERNAL_AWS_HEADER_PREFIX: &str = "x-onecli-aws-";
+
+/// Whether `headers` hold one of the gateway's own AWS headers. Injection
+/// puts a stored AWS credential's fields there, its secret key included, and
+/// only the signing step takes them off. A request that still holds one is
+/// never sent: it would carry the credential itself, not a signature.
+pub(crate) fn holds_internal_aws_header(headers: &hyper::HeaderMap) -> bool {
+    headers
+        .keys()
+        .any(|name| name.as_str().starts_with(INTERNAL_AWS_HEADER_PREFIX))
 }
 
 /// Returns true if a response header should be forwarded back to the client.
 ///
-/// Strips hop-by-hop headers, and the gateway's own decision header: only an
-/// answer the gateway made may carry it (agents trust it, and act on the
-/// `connect_url` of a `no_credential` answer), so the API called can never
-/// pass one off as the gateway's. `content-length` is preserved: it is
-/// required for HEAD responses and correct HTTP/1.1 framing.
+/// Strips hop-by-hop headers, and the gateway's own decision, error and
+/// approval headers: only an answer the gateway made may carry them (agents
+/// trust them, act on the `url` of a `no_service` answer, and collect a
+/// kept call by its approval id), so the API called can never pass one off
+/// as the gateway's. `content-length` is preserved: it is required for HEAD
+/// responses and correct HTTP/1.1 framing.
 fn is_forwarded_response_header(name: &HeaderName) -> bool {
     let s = name.as_str();
-    s != response::DECISION_HEADER && !HOP_BY_HOP_HEADERS.contains(&s)
+    s != response::DECISION_HEADER
+        && s != response::ERROR_HEADER
+        && s != response::APPROVAL_ID_HEADER
+        && !HOP_BY_HOP_HEADERS.contains(&s)
 }
 
 /// The header names a message's own `Connection` header lists. Those are
@@ -87,7 +123,7 @@ fn connection_listed(headers: &hyper::HeaderMap) -> Vec<String> {
 
 /// The headers of `from` that go on: those `keep` passes, less any name its
 /// `Connection` header lists.
-fn forwarded_headers(
+pub(crate) fn forwarded_headers(
     from: &hyper::HeaderMap,
     keep: fn(&HeaderName) -> bool,
 ) -> impl Iterator<Item = (&HeaderName, &hyper::header::HeaderValue)> {
@@ -251,7 +287,7 @@ fn param_is_url_realm(param: &str) -> bool {
 /// registry / OAuth2 token-exchange the client resolves ITSELF (the anonymous
 /// Docker Registry v2 token dance, or its own creds). In that case the gateway
 /// must forward the real 401 so the client can complete auth, NOT hijack it
-/// with the `credential_not_found` nudge (which would strip the challenge and
+/// with the `no_service` nudge (which would strip the challenge and
 /// break every `podman pull` / `docker pull` of a public image).
 ///
 /// Deliberately narrow: `Basic`, a label-realm `Bearer` (`realm="OpenAI API"`),
@@ -266,6 +302,69 @@ fn upstream_offers_anonymous_token_challenge(headers: &hyper::HeaderMap) -> bool
         .any(value_has_bearer_url_realm)
 }
 
+/// True when an upstream refusal is a web page for a person to read, not an
+/// API's answer about a missing key: a Cloudflare challenge (`cf-mitigated:
+/// challenge`, which Cloudflare sets on every challenge page whatever was
+/// requested), or an HTML document (a bot wall, a sign-in page). No key in
+/// the vault gets an agent past either, so the `no_service` nudge would send
+/// a person to add one for nothing. An answer in JSON or plain text fails
+/// this and keeps the nudge.
+fn upstream_answered_a_web_page(headers: &hyper::HeaderMap) -> bool {
+    let challenged = headers
+        .get_all("cf-mitigated")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| v.trim().eq_ignore_ascii_case("challenge"));
+    // The media type alone: `text/html; charset=utf-8` is HTML, and
+    // `text/html-sandboxed` is not.
+    let html = headers
+        .get(hyper::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|ct| ct.split(';').next())
+        .map(str::trim)
+        .is_some_and(|media_type| {
+            media_type.eq_ignore_ascii_case("text/html")
+                || media_type.eq_ignore_ascii_case("application/xhtml+xml")
+        });
+    challenged || html
+}
+
+/// Why an uncredentialed refusal from a host no app is known for reaches the
+/// client as the upstream sent it, instead of the `no_service` nudge. Read by
+/// the 401/403 path and the auth-shaped 400 path alike, so the two keep the
+/// same answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeptAnswer {
+    /// A registry / OAuth2 token challenge the client completes itself
+    /// ([`upstream_offers_anonymous_token_challenge`]).
+    TokenChallenge,
+    /// A page for a person, which no key gets past
+    /// ([`upstream_answered_a_web_page`]).
+    WebPage,
+}
+
+impl KeptAnswer {
+    /// The reason the refusal's `headers` give, or `None` when the nudge is
+    /// the right answer.
+    fn of(headers: &hyper::HeaderMap) -> Option<Self> {
+        if upstream_offers_anonymous_token_challenge(headers) {
+            Some(Self::TokenChallenge)
+        } else if upstream_answered_a_web_page(headers) {
+            Some(Self::WebPage)
+        } else {
+            None
+        }
+    }
+
+    /// The `reason` of the log line that records the pass-through.
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::TokenChallenge => "registry/token-exchange challenge",
+            Self::WebPage => "web page",
+        }
+    }
+}
+
 /// Returns true if the request declares a `Content-Length` no larger than `max`.
 /// Absent or oversized `Content-Length` ⇒ false, so the request is left to
 /// forward normally rather than buffered for a default-interception check.
@@ -275,6 +374,109 @@ fn content_length_at_most(headers: &hyper::HeaderMap, max: usize) -> bool {
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<usize>().ok())
         .is_some_and(|n| n <= max)
+}
+
+/// Whether a call that stops for a person can be kept: stored whole, its
+/// agent answered at once, and sent by the gateway when a person approves.
+/// Not git or a model call, whose clients cannot act on that answer and
+/// send again by themselves. Not a call whose answer carries a secret: the
+/// answer would be stored. Not one that declares a larger body than is
+/// kept. Such a call is held on its connection instead.
+///
+/// A call that can be kept is also one the session may already have kept,
+/// so this is what decides whether it is looked for among them. Its agent
+/// asking for it not to be kept ([`kept::KEEP_HEADER`]) is not read here:
+/// that decides how a new call waits, never whether a call is new.
+fn can_be_kept(
+    method: &hyper::Method,
+    path: &str,
+    host: &str,
+    policy_host: &str,
+    has_injections: bool,
+    injection_rules: &[inject::InjectionRule],
+    headers: &hyper::HeaderMap,
+) -> bool {
+    common::git::smart_http(method.as_str(), path).is_none()
+        && common::git::lfs(path).is_none()
+        && !policy::is_llm_host(host)
+        && super::llm_chain::sent_key(injection_rules, path).is_none()
+        && policy_engine::secret_read(policy_host, path, has_injections).is_none()
+        && (!headers.contains_key(hyper::header::CONTENT_LENGTH)
+            || content_length_at_most(headers, kept::BODY_MAX))
+}
+
+/// The start of a request body read off its stream, with the stream it came
+/// from: enough to show a person what the request carries, or the whole of
+/// a small body, without losing a byte of what is sent on.
+struct BodyStart {
+    chunks: Vec<Bytes>,
+    /// Whether the body ended within what was read.
+    ended: bool,
+    rest: std::pin::Pin<Box<http_body_util::BodyDataStream<reqwest::Body>>>,
+}
+
+impl BodyStart {
+    /// Read `body` until `limit` bytes are in hand or it ends.
+    async fn read(body: reqwest::Body, limit: usize) -> Result<Self> {
+        let mut rest = Box::pin(http_body_util::BodyDataStream::new(body));
+        let mut chunks: Vec<Bytes> = Vec::new();
+        let mut len: usize = 0;
+        let mut ended = false;
+        while len < limit {
+            match rest.next().await {
+                Some(Ok(data)) => {
+                    len += data.len();
+                    chunks.push(data);
+                }
+                Some(Err(e)) => {
+                    return Err(anyhow::anyhow!("reading request body for preview: {e}"));
+                }
+                None => {
+                    ended = true;
+                    break;
+                }
+            }
+        }
+        Ok(Self {
+            chunks,
+            ended,
+            rest,
+        })
+    }
+
+    /// How many bytes were read.
+    fn len(&self) -> usize {
+        self.chunks.iter().map(Bytes::len).sum()
+    }
+
+    /// The first `limit` bytes of what was read.
+    fn prefix(&self, limit: usize) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(self.len().min(limit));
+        for chunk in &self.chunks {
+            let take = (limit - buf.len()).min(chunk.len());
+            buf.extend_from_slice(&chunk[..take]);
+            if buf.len() >= limit {
+                break;
+            }
+        }
+        buf
+    }
+
+    /// The whole body, when it ended within what was read and is no larger
+    /// than `max`.
+    fn whole(&self, max: usize) -> Option<Vec<u8>> {
+        let len = self.len();
+        (self.ended && len <= max).then(|| self.prefix(len))
+    }
+
+    /// The body again, to send on: what was read, then the rest.
+    fn into_body(self) -> reqwest::Body {
+        let read = futures_util::stream::iter(self.chunks.into_iter().map(Ok::<_, std::io::Error>));
+        let rest = self
+            .rest
+            .map(|r| r.map_err(|e| std::io::Error::other(e.to_string())));
+        reqwest::Body::wrap_stream(read.chain(rest))
+    }
 }
 
 // ── Request forwarding ──────────────────────────────────────────────────
@@ -392,8 +594,8 @@ pub async fn materialize_injections<'a>(
                     path = %super::log_redact::redact_for_log(path),
                     "connection needs reconnect; the allowed request was not forwarded"
                 );
-                return Err(Box::new(response::connection_needs_reconnect(
-                    &crate::connect::ConnectionChoice::from_row(&pending.conn),
+                return Err(Box::new(response::service_needs_reconnect(
+                    &crate::connect::ServiceChoice::from_row(&pending.conn),
                     Some(pending.workspace_id.as_str()),
                 )));
             }
@@ -405,12 +607,12 @@ pub async fn materialize_injections<'a>(
                     path = %super::log_redact::redact_for_log(path),
                     "could not resolve the connection's credential after the request was allowed"
                 );
-                return Err(Box::new(response::json(
+                return Err(Box::new(response::json_error(
                     StatusCode::BAD_GATEWAY,
                     serde_json::json!({
                         "error": response::ERROR_CREDENTIAL_UNAVAILABLE,
                         "message": format!(
-                            "OneCLI could not obtain a credential for the {} connection, \
+                            "OneCLI could not obtain a credential for the {} service, \
                              so the request was not forwarded.",
                             pending.conn.provider
                         ),
@@ -438,14 +640,16 @@ pub async fn materialize_injections<'a>(
 ///    host belongs to a known app → return an actionable error for the agent
 /// 5. Stream response back to client
 ///
-/// For `ManualApproval`, the gateway peeks a bounded prefix of the body
+/// For `ManualApproval`, the request stops for a person. A call that can be
+/// kept (`kept`) is stored whole and its agent answered at once: the gateway
+/// sends it itself when a person approves. One that cannot is held on its
+/// connection as before: the gateway peeks a bounded prefix of the body
 /// ([`summary::BODY_PEEK`]) to build a human-readable approval summary and a
 /// redacted preview, then chains it back with the remaining stream for
-/// forwarding. No full-body buffering — the body stays in the TCP pipe during
-/// the approval wait.
+/// forwarding, so the body stays in the TCP pipe during the approval wait.
 #[allow(clippy::too_many_arguments)]
-pub async fn forward_request(
-    req: Request<Incoming>,
+pub async fn forward_request<B: RequestBody>(
+    req: Request<B>,
     host: &str,
     // The original, pre-rewrite host the live policy rules were assembled from —
     // the host policy must match against. Differs from `host` only when an app
@@ -459,6 +663,8 @@ pub async fn forward_request(
     proxy_ctx: &ProxyContext,
     approval_store: &Arc<dyn ApprovalStore>,
     engine: &crate::connect::PolicyEngine,
+    // Where the request came in, or the approval it goes out with (`kept`).
+    entry: kept::Entry<'_>,
 ) -> Result<Response<hooks::ForwardResponseBody>> {
     forward_request_metered(
         req,
@@ -471,16 +677,37 @@ pub async fn forward_request(
         proxy_ctx,
         approval_store,
         engine,
+        entry,
         context::hooks::usage_meter(),
+        &crate::connect::FromDatabase,
     )
     .await
 }
 
-/// [`forward_request`] with the usage meter passed in: the build's own on
-/// the request path, a test's in a test.
+/// A request body the pipeline reads and sends on: a connection's own for a
+/// request an agent just made, a stored one for a kept call the gateway
+/// sends itself.
+pub trait RequestBody:
+    hyper::body::Body<Data = Bytes, Error: std::error::Error + Send + Sync + 'static>
+    + Send
+    + Sync
+    + 'static
+{
+}
+
+impl<B> RequestBody for B where
+    B: hyper::body::Body<Data = Bytes, Error: std::error::Error + Send + Sync + 'static>
+        + Send
+        + Sync
+        + 'static
+{
+}
+
+/// [`forward_request`] with the usage meter and the release check passed
+/// in: the build's own on the request path, a test's in a test.
 #[allow(clippy::too_many_arguments)]
-async fn forward_request_metered(
-    req: Request<Incoming>,
+async fn forward_request_metered<B: RequestBody>(
+    req: Request<B>,
     host: &str,
     policy_host: &str,
     scheme: &str,
@@ -490,7 +717,9 @@ async fn forward_request_metered(
     proxy_ctx: &ProxyContext,
     approval_store: &Arc<dyn ApprovalStore>,
     engine: &crate::connect::PolicyEngine,
+    entry: kept::Entry<'_>,
     meter: &dyn context::hooks::UsageMeter,
+    release: &dyn crate::connect::ReleaseCheck,
 ) -> Result<Response<hooks::ForwardResponseBody>> {
     let start = std::time::Instant::now();
     let method = req.method().clone();
@@ -511,6 +740,15 @@ async fn forward_request_metered(
     // kind a stale-token refusal may resend (see `stale_token`).
     let has_body = !hyper::body::Body::is_end_stream(req.body());
 
+    // What became of a kept call a person approved, for whoever sends it:
+    // it must know a call that never reached the service (approving again
+    // may send it) from one that may have run (never sent again).
+    let note = |sent: kept::Sent| {
+        if let kept::Entry::Approved(approved) = entry {
+            approved.note(sent);
+        }
+    };
+
     // Destination guard, IP-literal half: an IP host never reaches the DNS
     // resolver, so it is judged here — before approval, injection or anything
     // else can act on a request that must not leave. Named hosts are judged at
@@ -518,6 +756,14 @@ async fn forward_request_metered(
     // Every refusal is recorded: nothing was dialed, so the normal telemetry
     // further down never runs for it.
     let refuse_destination = |refusal: &super::egress::GuardRefusal| {
+        // A lookup that got no answer in time says nothing of where the
+        // call goes, and the next one may answer: a kept call a person
+        // approved waits again. A destination that is not allowed is
+        // refused for good.
+        note(match refusal {
+            super::egress::GuardRefusal::LookupTimedOut(_) => kept::Sent::NeverReached,
+            super::egress::GuardRefusal::NotAllowed(_) => kept::Sent::No,
+        });
         if let Some(explained) = mismatch_for_timed_out_lookup(
             rules,
             proxy_ctx,
@@ -562,6 +808,10 @@ async fn forward_request_metered(
     {
         return Ok(resp);
     }
+    // For the same reason, a path that services read as different endpoints.
+    if let Some(resp) = super::request_path::refuse(proxy_ctx, host, &method, &path) {
+        return Ok(resp);
+    }
 
     // An access limit that allows nothing reaches nothing, so refuse before anything can
     // hand out or mint a credential — ahead of the token interception below,
@@ -580,6 +830,15 @@ async fn forward_request_metered(
         if apps::is_intercept_target(common::util::strip_port(host), &path)
             && method == hyper::Method::POST
         {
+            // A call answered here is answered at once and never kept. So a
+            // kept call that would be answered here now was kept before its
+            // session had this connection: a person approved a call to the
+            // service, not this token, and the token would be stored as
+            // the call's answer.
+            if let kept::Entry::Approved(approved) = entry {
+                warn!(method = %method, url = %url, approval_id = %approved.approval_id, "approved before its session had the connection whose token would answer it; request not sent");
+                return Ok(response::approval_no_longer_valid(&approved.approval_id));
+            }
             info!(
                 method = %method,
                 url = %url,
@@ -615,11 +874,21 @@ async fn forward_request_metered(
     // matched default interception. `needs_body_buffer` is host-narrowed:
     // only requests a body-needing rule could actually match get buffered, so
     // unrelated large-bodied traffic (LLM calls, telemetry, uploads) skips the
-    // buffer entirely. In OSS, both predicates return false → zero overhead
-    // unless a default interception matched.
+    // buffer entirely. A Git LFS batch (small JSON) is read too: its body says
+    // whether it is part of an approved clone (`git_ops`). In OSS, the
+    // predicates return false → zero overhead unless a default interception
+    // or an LFS batch matched.
     let (condition_buffer, req) =
         if policy_engine::needs_body_buffer(&rules.policy_rules_v2, policy_host, &path)
             || hooks::needs_request_body(rules, host, method.as_str(), &path)
+            || super::git_ops::reads_body(
+                method.as_str(),
+                &path,
+                req.headers()
+                    .get(hyper::header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse().ok()),
+            )
         {
             let (parts, incoming) = req.into_parts();
             let (buf, fwd_body) =
@@ -685,6 +954,133 @@ async fn forward_request_metered(
         ));
     }
 
+    // ── A call its session already has kept ────────────────────────
+    // What an agent says of a call OneCLI keeps for it comes before any rule
+    // judges the call it says it with. A rule is met by the kept call, when
+    // it is sent: a call that already went out is never told as blocked, or
+    // as over a limit, by a rule that changed after, and reading its answer
+    // uses nothing of an allowance.
+    let kept_as = kept::Decided::with(
+        has_injections,
+        rules.winning_connection_id.as_deref(),
+        &injected_secret_ids,
+    );
+    let req = match (
+        entry,
+        proxy_ctx.organization_id.as_deref(),
+        proxy_ctx.workspace_id.as_deref(),
+        proxy_ctx.session_id.as_deref(),
+    ) {
+        (kept::Entry::Agent(origin), Some(org_id), Some(workspace_id), Some(session_id)) => {
+            // A call that names a call of its session as replaced withdraws
+            // it: one that waits is cancelled, and the kept answer of a read
+            // is dropped, so this call is sent anew. An id that is neither
+            // is ignored.
+            let replaced = req
+                .headers()
+                .get(kept::REPLACES_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .map(str::trim);
+            if let Some(replaced) = replaced {
+                let cancelled = kept::cancel(
+                    &**approval_store,
+                    &engine.pool,
+                    org_id,
+                    workspace_id,
+                    session_id,
+                    replaced,
+                )
+                .await;
+                // Named only once the store knew it: until then it is
+                // whatever the agent sent.
+                match cancelled {
+                    kept::Cancel::Now => {
+                        info!(method = %method, url = %url, approval_id = %replaced, "a waiting call was replaced by this one");
+                    }
+                    kept::Cancel::Dropped => {
+                        info!(method = %method, url = %url, approval_id = %replaced, "the kept answer of a read was replaced by this call");
+                    }
+                    // The call it names waits on, beside this one. A person
+                    // sees both.
+                    kept::Cancel::Unrecorded => {
+                        warn!(method = %method, url = %url, approval_id = %replaced, "the call this one replaces was not withdrawn");
+                    }
+                    // The answer it names is read again still, and this may
+                    // be the very call that reads it: its agent asked for a
+                    // new send, so it never gets the old answer in its place.
+                    kept::Cancel::Undropped => {
+                        warn!(method = %method, url = %url, approval_id = %replaced, "the kept answer this call replaces was not dropped; request not sent");
+                        return Ok(response::approval_store_unavailable());
+                    }
+                    // It may be such an answer, or a call that waits: the
+                    // store could not say, so nothing takes its place yet.
+                    kept::Cancel::Unread => {
+                        warn!(method = %method, url = %url, approval_id = %replaced, "the call this one replaces could not be read; request not sent");
+                        return Ok(response::approval_store_unavailable());
+                    }
+                    kept::Cancel::Already | kept::Cancel::NotFound | kept::Cancel::Conflict => {}
+                }
+            }
+            // The same call again is answered by where the kept one
+            // stands, and never sent beside it: it would run twice. Only a
+            // call that could have been kept, of a session that may have
+            // one, is looked at: every other call goes on with its body
+            // unread. The session's own rules are enough to tell: nothing
+            // deferred is minted for a call that may yet be refused.
+            if can_be_kept(
+                &method,
+                &path,
+                host,
+                policy_host,
+                has_injections,
+                &rules.injection_rules,
+                req.headers(),
+            ) && approval_store
+                .may_have_calls(org_id, workspace_id, session_id)
+                .await
+            {
+                let (parts, body) = req.into_parts();
+                let start = BodyStart::read(body, kept::BODY_MAX + 1).await?;
+                // A body larger than is kept is no kept call's.
+                if let Some(whole) = start.whole(kept::BODY_MAX) {
+                    let fingerprint = kept::Call::of(
+                        origin,
+                        scheme,
+                        &method,
+                        &path,
+                        &parts.headers,
+                        whole,
+                        kept_as.clone(),
+                    )
+                    .fingerprint(session_id);
+                    // Never git's nor a secret read's: neither can be kept.
+                    let command = super::command::of(
+                        &origin,
+                        &parts.headers,
+                        &kept_as,
+                        super::command::reads(policy_host, method.as_str(), &path, None),
+                    );
+                    if let Some(resp) = kept::answer_as_kept(
+                        &**approval_store,
+                        &engine.crypto,
+                        proxy_ctx,
+                        &fingerprint,
+                        &kept_as,
+                        command.as_ref(),
+                    )
+                    .await
+                    {
+                        return Ok(resp);
+                    }
+                }
+                Request::from_parts(parts, start.into_body())
+            } else {
+                req
+            }
+        }
+        _ => req,
+    };
+
     // The first-match engine over the published `policy_rules` is authoritative.
     // `policy_host` is the pre-rewrite rule-match host; `is_llm_host(host)` is the
     // effective host for the deny-default carve.
@@ -731,7 +1127,7 @@ async fn forward_request_metered(
                 method.as_str(),
                 &path,
                 host,
-                proxy_ctx.agent_id.as_deref(),
+                proxy_ctx.session_id.as_deref(),
                 proxy_ctx.workspace_id.as_deref(),
             ));
         }
@@ -747,7 +1143,7 @@ async fn forward_request_metered(
                 method.as_str(),
                 &path,
                 rule_name,
-                proxy_ctx.agent_id.as_deref(),
+                proxy_ctx.session_id.as_deref(),
                 proxy_ctx.workspace_id.as_deref(),
             ));
         }
@@ -769,21 +1165,124 @@ async fn forward_request_metered(
         _ => {}
     }
 
+    // A kept call a person approved goes out only with the services it was
+    // approved with. Decided here, before anything is minted for it: a
+    // person never approves a call for one account and has it run with
+    // another.
+    if let kept::Entry::Approved(approved) = entry {
+        if approved.decided != kept_as {
+            warn!(method = %method, url = %url, approval_id = %approved.approval_id, "approved with other services than it would go out with now; request not sent");
+            return Ok(response::approval_no_longer_valid(&approved.approval_id));
+        }
+    }
+
+    // ── git: one approval for a clone, a fetch or a push ───────────
+    // A request a rule would hold goes without a hold when it is a push's
+    // ref discovery that a clone would read without asking, or part of a
+    // clone or fetch a person just approved (see `git_ops`). Everything
+    // above (a block, a rate limit) still stands.
+    let whole_body = condition_buffer
+        .as_ref()
+        .filter(|b| !b.truncated)
+        .map(|b| b.bytes.as_slice());
+    let git_pass = match &decision {
+        PolicyDecision::ManualApproval { .. } => {
+            super::git_ops::pass(
+                cache,
+                proxy_ctx,
+                &super::git_answer::remote_url(scheme, host),
+                // A grant covers only the service its approval was for.
+                &kept::service_of(rules.winning_connection_id.as_deref(), &injected_secret_ids),
+                method.as_str(),
+                &path,
+                whole_body,
+                |read_path| {
+                    policy_engine::preview(
+                        proxy_ctx,
+                        policy_host,
+                        "GET",
+                        read_path,
+                        has_injections,
+                        policy::is_llm_host(host),
+                        rules.winning_connection_id.as_deref(),
+                        &inject::secret_ids_on_path(&rules.injection_rules, read_path),
+                        &rules.policy_rules_v2,
+                    )
+                },
+            )
+            .await
+        }
+        _ => None,
+    };
+    // `granted`: the approval a request goes under without being held.
+    let (decision, matched_rule, granted) = match git_pass {
+        Some(super::git_ops::Pass::RefDiscovery { rule }) => (PolicyDecision::Allow, rule, None),
+        Some(super::git_ops::Pass::PushProbe) => (PolicyDecision::Allow, matched_rule, None),
+        Some(super::git_ops::Pass::Granted(grant)) => {
+            info!(method = %method, url = %url, approval_id = %grant.approval_id, "git read already approved");
+            (PolicyDecision::Allow, matched_rule, Some(grant))
+        }
+        None => (decision, matched_rule, None),
+    };
+
+    // ── A command a person approved ────────────────────────────────
+    // The command an agent's call belongs to, when `onecli exec` said one.
+    // A call of it that a rule would hold goes without a hold when a person
+    // approved the whole command and this is the run that approval is for
+    // (see `command`). Everything above still stands (a block, a rate
+    // limit), and so does what the same call already had kept.
+    //
+    // A request whose answer carries a secret has no command: a person sees
+    // that one request, whatever command they approved, and it waits on its
+    // connection for them as it always did.
+    let returns_secret = policy_engine::secret_read(policy_host, &path, has_injections).is_some();
+    // Whether `onecli exec` made the call, with a command to approve or not.
+    let in_a_run = matches!(
+        entry,
+        kept::Entry::Agent(origin) if super::command::in_a_run(&origin, req.headers())
+    );
+    let command = match entry {
+        kept::Entry::Agent(origin) if !returns_secret => super::command::of(
+            &origin,
+            req.headers(),
+            &kept_as,
+            super::command::reads(policy_host, method.as_str(), &path, whole_body),
+        ),
+        _ => None,
+    };
+    let command_pass = match (&decision, &command) {
+        (PolicyDecision::ManualApproval { .. }, Some(command)) => {
+            super::command::pass(&**approval_store, proxy_ctx, command).await
+        }
+        _ => None,
+    };
+    let (decision, granted) = match command_pass {
+        Some(pass) => {
+            info!(method = %method, url = %url, approval_id = %pass.approval_id, "command already approved");
+            let grant = super::git_ops::ReadGrant {
+                approval_id: pass.approval_id,
+                triggered_at: pass.triggered_at,
+                approved_by: pass.approved_by,
+            };
+            (PolicyDecision::Allow, Some(grant))
+        }
+        None => (decision, granted),
+    };
+
     // ── Consume request (both ManualApproval and Allow) ────────────
     let (parts, body) = req.into_parts();
 
-    let mut headers = hyper::HeaderMap::new();
-    for (name, value) in forwarded_headers(&parts.headers, is_forwarded_request_header) {
-        headers.append(name.clone(), value.clone());
-    }
+    let mut headers = agent_headers(&parts.headers);
+
+    // Whether this request stops for a person: a rule asks, and it is not a
+    // kept call a person already approved.
+    let asks_a_person = matches!(&decision, PolicyDecision::ManualApproval { .. })
+        && matches!(entry, kept::Entry::Agent(_));
 
     // Sanitize headers for approval metadata (BEFORE injection, so the
-    // approver never sees real credentials). Only built for ManualApproval.
-    let sanitized_headers = if matches!(&decision, PolicyDecision::ManualApproval { .. }) {
-        Some(card_headers(&headers))
-    } else {
-        None
-    };
+    // approver never sees real credentials). Only built for a request that
+    // stops for a person.
+    let sanitized_headers = asks_a_person.then(|| card_headers(&headers));
 
     // The request is allowed: mint any deferred credential now. Everything
     // above could have refused it, and a refused request must never cause a
@@ -797,9 +1296,25 @@ async fn forward_request_metered(
     // Apply injection rules. `upstream_path` may gain query-param secrets, so
     // it is never logged; log lines name the masked `url` instead.
     let mut upstream_path = path.clone();
-    let (injection_count, item_refs) =
+    let (injection_count, service_refs) =
         inject::apply_injections_tracked(&mut headers, &mut upstream_path, &injection_rules);
     let upstream_url = format!("{scheme}://{host}{upstream_path}");
+
+    // An unclaimed account sends only what carries its own credential, and
+    // a counted number of those. Decided here, where what was added is
+    // known, and before anything can hold, meter or send the request.
+    if let Some(resp) = super::unclaimed::refuse(
+        proxy_ctx,
+        host,
+        method.as_str(),
+        &path,
+        injection_count,
+        cache,
+    )
+    .await
+    {
+        return Ok(resp);
+    }
 
     if let Some(resp) = hooks::pre_forward(
         rules,
@@ -821,32 +1336,81 @@ async fn forward_request_metered(
 
     // The deciding user (for the approved-path telemetry below) is captured
     // here because the approve arm returns the body tuple, not the identity.
-    let mut approval_approved_by: Option<String> = None;
+    // A request that goes under an approval it already has (a git read's, a
+    // command's) carries that approval's person.
+    let mut approval_approved_by: Option<String> =
+        granted.as_ref().and_then(|g| g.approved_by.clone());
     // What the approved request's result is read with (see
     // `ApprovedResultTarget`): the app the request matched and its card
     // title, both already resolved for the card.
     let mut approval_result_shape: Option<(&'static str, String)> = None;
-    // The matched app, resolved once for the card.
-    let matched_app = match &decision {
-        PolicyDecision::ManualApproval { .. } => {
-            apps::provider_for_host_and_path(common::util::strip_port(host), &path)
+    // The matched app, resolved once for the card, and for the result of a
+    // kept call a person approved.
+    let matched_app = (asks_a_person || matches!(entry, kept::Entry::Approved(_)))
+        .then(|| apps::provider_for_host_and_path(common::util::strip_port(host), &path))
+        .flatten();
+    // Where the call came in, when it is one the gateway can keep.
+    let kept_origin = || match entry {
+        kept::Entry::Agent(origin)
+            if can_be_kept(
+                &method,
+                &path,
+                host,
+                policy_host,
+                has_injections,
+                &injection_rules,
+                &parts.headers,
+            ) =>
+        {
+            Some(origin)
         }
         _ => None,
     };
+    // The call as it is kept, with its whole body.
+    let kept_call_of = |origin: kept::Origin<'_>, body: Vec<u8>| {
+        kept::Call::of(
+            origin,
+            scheme,
+            &method,
+            &path,
+            &parts.headers,
+            body,
+            kept_as.clone(),
+        )
+    };
     let (forward_body, approval_log_id, approval_id_for_telemetry, approval_triggered_at) =
-        if let PolicyDecision::ManualApproval { rule_id } = &decision {
+        if let kept::Entry::Approved(approved) = entry {
+            // A person approved this very call, so no rule that asks stops
+            // it again. Its log row is the one it opened when it was kept.
+            info!(method = %method, url = %url, approval_id = %approved.approval_id, "APPROVED: sending the kept request");
+            approval_approved_by = approved.approved_by.clone();
+            approval_result_shape = approved
+                .action
+                .clone()
+                .map(|action| (matched_app.map_or("", |(app, _)| app), action));
+            (
+                body,
+                Some(approved.log_id.clone()),
+                Some(approved.approval_id.clone()),
+                Some(approved.triggered_at.clone()),
+            )
+        } else if let PolicyDecision::ManualApproval { rule_id } = &decision {
             info!(method = %method, url = %url, rule_id = %rule_id, "MANUAL APPROVAL required");
 
-            let workspace_id = match proxy_ctx.workspace_id.as_deref() {
-                Some(id) => id,
-                None => {
-                    warn!(url = %url, "manual approval requires authenticated agent");
-                    return Ok(response::approval_store_unavailable());
-                }
+            // A request is held only for a known session of a known vault:
+            // its approval and its watch are found by these ids.
+            let (Some(workspace_id), Some(org_id), Some(session_id)) = (
+                proxy_ctx.workspace_id.as_deref(),
+                proxy_ctx.organization_id.as_deref(),
+                proxy_ctx.session_id.as_deref(),
+            ) else {
+                warn!(url = %url, "manual approval requires an agent session");
+                return Ok(response::approval_store_unavailable());
             };
-            let org_id = proxy_ctx.organization_id.as_deref().unwrap_or("");
-            let agent_id = proxy_ctx.agent_id.as_deref().unwrap_or("unknown");
-            let agent_name = proxy_ctx.agent_name.as_deref().unwrap_or("Unknown Agent");
+            let session_name = proxy_ctx
+                .session_name
+                .as_deref()
+                .unwrap_or("Unknown session");
 
             // Peek a bounded prefix of the body for the summary + preview, then
             // build the forwarding body. If condition buffering already captured
@@ -863,48 +1427,43 @@ async fn forward_request_metered(
                 }
                 _ => summary::BODY_PEEK,
             };
-            let (summary_bytes, fwd_body): (Cow<'_, [u8]>, reqwest::Body) = if let Some(ref buf) =
-                condition_buffer
-            {
+            // Where the call came in, when it can be kept: it is then read
+            // whole, up to what is kept, to be stored and sent on approval.
+            let kept_origin = kept_origin();
+            let (summary_bytes, fwd_body, kept_body): (
+                Cow<'_, [u8]>,
+                reqwest::Body,
+                Option<Vec<u8>>,
+            ) = match &condition_buffer {
                 // Body already buffered for condition matching — borrow its prefix
                 // for the summary instead of copying it again.
-                let take = buf.bytes.len().min(peek_limit);
-                (Cow::Borrowed(&buf.bytes[..take]), body)
-            } else {
-                let mut body_stream = Box::pin(http_body_util::BodyDataStream::new(body));
-                let mut peeked: Vec<Bytes> = Vec::new();
-                let mut peeked_len: usize = 0;
-
-                while peeked_len < peek_limit {
-                    match body_stream.next().await {
-                        Some(Ok(data)) => {
-                            peeked_len += data.len();
-                            peeked.push(data);
-                        }
-                        Some(Err(e)) => {
-                            return Err(anyhow::anyhow!("reading request body for preview: {e}"));
-                        }
-                        None => break,
-                    }
+                Some(buf) if kept_origin.is_none() => {
+                    let take = buf.bytes.len().min(peek_limit);
+                    (Cow::Borrowed(&buf.bytes[..take]), body, None)
                 }
-
-                let mut buf = Vec::with_capacity(peeked_len.min(peek_limit));
-                for chunk in &peeked {
-                    let take = (peek_limit - buf.len()).min(chunk.len());
-                    buf.extend_from_slice(&chunk[..take]);
-                    if buf.len() >= peek_limit {
-                        break;
-                    }
+                _ => {
+                    let limit = match kept_origin {
+                        Some(_) => peek_limit.max(kept::BODY_MAX + 1),
+                        None => peek_limit,
+                    };
+                    let start = BodyStart::read(body, limit).await?;
+                    let whole = kept_origin.and_then(|_| start.whole(kept::BODY_MAX));
+                    (
+                        Cow::Owned(start.prefix(peek_limit)),
+                        start.into_body(),
+                        whole,
+                    )
                 }
-
-                let peeked_stream =
-                    futures_util::stream::iter(peeked.into_iter().map(Ok::<_, std::io::Error>));
-                let remaining_stream =
-                    body_stream.map(|r| r.map_err(|e| std::io::Error::other(e.to_string())));
-                let reassembled = reqwest::Body::wrap_stream(peeked_stream.chain(remaining_stream));
-
-                (Cow::Owned(buf), reassembled)
             };
+            // The call as it is kept, and what makes it the same call when
+            // it is sent again. One the session already had was answered
+            // before the rules were asked, and one kept by another
+            // connection since then is found where this one is stored.
+            let kept_call = kept_origin.zip(kept_body).map(|(origin, body)| {
+                let call = kept_call_of(origin, body);
+                let fingerprint = call.fingerprint(session_id);
+                (call, fingerprint)
+            });
 
             // Resolve provider + content-type for the summarizer. Both degrade
             // gracefully: unknown provider → generic summary, no content-type →
@@ -985,9 +1544,8 @@ async fn forward_request_metered(
                 id: approval_id.clone(),
                 organization_id: org_id.to_string(),
                 workspace_id: workspace_id.to_string(),
-                agent_id: agent_id.to_string(),
-                agent_name: agent_name.to_string(),
-                agent_identifier: proxy_ctx.agent_identifier.clone(),
+                session_id: session_id.to_string(),
+                session_name: session_name.to_string(),
                 method: method.to_string(),
                 scheme: scheme.to_string(),
                 host: host.to_string(),
@@ -1008,14 +1566,14 @@ async fn forward_request_metered(
                 rule_id: matched_rule
                     .as_ref()
                     .and_then(policy::MatchedRule::workspace_logical_id),
-                grant_tool: matched_rule.as_ref().and_then(|m| m.grant_tool.clone()),
+                always_allow_tool: matched_rule
+                    .as_ref()
+                    .and_then(|m| m.always_allow_tool.clone()),
+                kept: None,
+                command,
                 created_at: now,
                 expires_at: now + APPROVAL_TIMEOUT_SECS,
             };
-            // The card's copy of the body (up to `FILE_UPLOAD_BODY_PEEK`) is
-            // done with: free it before the wait, which can last minutes.
-            drop(summary_bytes);
-
             let triggered_at = hooks::iso_now();
             let log_id = uuid::Uuid::new_v4().to_string();
             // The telemetry row for each step of this approval: the pending
@@ -1027,6 +1585,133 @@ async fn forward_request_metered(
                         meta
                     })
             };
+            // Runs once the card is visible, kept or held: its pending row.
+            let on_stored = |what: &'static str| {
+                emit_approval_telemetry(
+                    approval_meta(202, 0),
+                    telemetry::core::RequestDecision::ApprovalPending {
+                        approval_id: approval_id.clone(),
+                        triggered_at: triggered_at.clone(),
+                        generic_card,
+                    },
+                    Some(log_id.clone()),
+                    None,
+                    // The pending INSERT is what persists the column
+                    // (approval resolution is an UPDATE that never
+                    // writes it).
+                    matched_rule.clone(),
+                );
+                info!(
+                    url = %url,
+                    approval_id = %approval_id,
+                    session = %session_name,
+                    injections = injection_count,
+                    "{what}"
+                );
+            };
+
+            // A call that can be kept is not held: it is stored whole, its
+            // agent is answered now, and the gateway sends it when a person
+            // approves (`kept`). Unless its agent asked for it not to be:
+            // that one is held, as a call that cannot be kept is. It was
+            // still looked for above: asking does not make it a new call.
+            let asked_to_wait = kept::asks_not_to_be_kept(&parts.headers);
+            let kept_call = kept_call.filter(|_| !asked_to_wait);
+            // Why it waits on its connection, when it does: what its agent
+            // is told if nobody answers.
+            let why_held = response::Held::of(returns_secret, asked_to_wait, in_a_run);
+            // What the call is told by when it was read whole and found no
+            // room to be kept.
+            let mut read_whole = None;
+            if let Some((call, fingerprint)) = kept_call {
+                let card = PendingApproval {
+                    kept: Some(approval::kept::Kept {
+                        fingerprint: fingerprint.clone(),
+                        state: approval::kept::KeptState::Waiting,
+                        log_id: log_id.clone(),
+                        triggered_at: triggered_at.clone(),
+                        unreachable: false,
+                        command_only: false,
+                    }),
+                    expires_at: now + approval::kept::KEEP_SECS,
+                    ..approval.clone()
+                };
+                let kept = kept::keep(&**approval_store, &engine.crypto, &card, &call, || {
+                    on_stored("keeping request for approval");
+                })
+                .await;
+                if let Some(resp) = kept {
+                    return Ok(resp);
+                }
+                // Its organization has no room left in the store for it,
+                // or the store has none: it is not kept, as a call that
+                // cannot be kept is not.
+                read_whole = Some(fingerprint);
+            }
+
+            // A refused push is told why in git's own protocol, which needs
+            // the refs it pushes and how it asked to be answered.
+            let held_push = super::git_answer::HeldPush::of(method.as_str(), &path, &summary_bytes);
+            // The card's copy of the body (up to `FILE_UPLOAD_BODY_PEEK`) is
+            // done with: free it before the wait, which can last minutes.
+            drop(summary_bytes);
+
+            // A call that is not kept, of a command: it is not held either.
+            // Its card is stored with no call behind it and its agent is
+            // answered now. A person approves the whole command, and the
+            // command run again sends the call (`command`). Unless its
+            // agent asked for it to wait: that one is held.
+            let for_command = match (entry, &approval.command) {
+                (kept::Entry::Agent(origin), Some(command)) if !asked_to_wait => {
+                    Some((origin, command))
+                }
+                _ => None,
+            };
+            if let Some((origin, command)) = for_command {
+                // A call that was read whole stays the call it is: sent
+                // again, it is looked for as a kept call is, and finds this
+                // card. One whose body was not read is told by all but its
+                // body.
+                let fingerprint = read_whole.unwrap_or_else(|| {
+                    let call = kept_call_of(origin, Vec::new());
+                    super::command::fingerprint(&call, session_id, command)
+                });
+                let card = PendingApproval {
+                    kept: Some(approval::kept::Kept {
+                        fingerprint,
+                        state: approval::kept::KeptState::Waiting,
+                        log_id: log_id.clone(),
+                        triggered_at: triggered_at.clone(),
+                        unreachable: false,
+                        command_only: true,
+                    }),
+                    expires_at: now + approval::kept::KEEP_SECS,
+                    ..approval.clone()
+                };
+                let stopped = kept::keep_for_command(
+                    &**approval_store,
+                    &engine.crypto,
+                    &card,
+                    &kept_as,
+                    || {
+                        on_stored("stopping request for its command's approval");
+                    },
+                )
+                .await;
+                if let Some(resp) = stopped {
+                    return Ok(super::git_answer::refuse_unread(
+                        held_push.as_ref(),
+                        fwd_body,
+                        resp,
+                    )
+                    .await);
+                }
+                // The store has no room for even its card: it is held.
+            }
+
+            let refused =
+                |body, resp| super::git_answer::refuse_held(held_push.as_ref(), body, resp);
+
             // A refused hold UPDATEs the pending row with its outcome.
             let emit_denied = |status: u16, reason: &str, approved_by: Option<String>| {
                 emit_approval_telemetry(
@@ -1044,42 +1729,126 @@ async fn forward_request_metered(
                 );
             };
 
+            // Why the session stopped, when that is what ends the hold.
+            let stopped = std::sync::OnceLock::new();
+            // The agent went away while it waited: its pending row closes
+            // as cancelled, with the status it opened with. Queued behind
+            // the row's own insert, so a call dropped right after it was
+            // held still finds its row.
+            let cancelled: approval::OnDropped = Box::new({
+                let meta = approval_meta(202, 0);
+                let (approval_id, triggered_at) = (approval_id.clone(), triggered_at.clone());
+                let log_id = log_id.clone();
+                move || {
+                    emit_approval_telemetry(
+                        meta.map(|mut meta| {
+                            meta.latency_ms = start.elapsed().as_millis() as u32;
+                            meta
+                        }),
+                        telemetry::core::RequestDecision::ApprovalCancelled {
+                            approval_id,
+                            triggered_at,
+                            resolved_at: hooks::iso_now(),
+                        },
+                        None,
+                        Some(log_id),
+                        None,
+                    );
+                }
+            });
             let held = approval::hold::hold(
                 approval_store,
                 &approval,
-                Some(approval::hold::HoldLog {
-                    log_id: log_id.clone(),
-                    pool: engine.pool.clone(),
-                }),
-                || {
-                    emit_approval_telemetry(
-                        approval_meta(202, 0),
-                        telemetry::core::RequestDecision::ApprovalPending {
-                            approval_id: approval_id.clone(),
-                            triggered_at: triggered_at.clone(),
-                            generic_card,
-                        },
-                        Some(log_id.clone()),
-                        None,
-                        // The pending INSERT is what persists the column
-                        // (approval resolution is an UPDATE that never
-                        // writes it).
-                        matched_rule.clone(),
-                    );
-                    info!(
-                        url = %url,
-                        approval_id = %approval_id,
-                        agent = %agent_name,
-                        injections = injection_count,
-                        "holding request for approval"
-                    );
+                Some(cancelled),
+                async {
+                    let why =
+                        crate::connect::session_stopped(&engine.pool, org_id, session_id).await;
+                    let _ = stopped.set(why);
                 },
+                || on_stored("holding request for approval"),
             )
             .await;
 
             match held {
-                HoldOutcome::Approved { approved_by } => {
+                HoldOutcome::Approved {
+                    approved_by,
+                    command: whole_command,
+                } => {
+                    // The approval says this call may run. Whether the
+                    // session may still make it is asked again, now.
+                    let release = release
+                        .release(
+                            engine,
+                            &crate::connect::HeldRequest {
+                                proxy_ctx,
+                                policy_host,
+                                method: method.as_str(),
+                                path: &path,
+                                body: policy::ConditionBody::from_buffered(
+                                    condition_buffer.as_ref(),
+                                ),
+                                has_injections,
+                                is_llm_host: policy::is_llm_host(host),
+                                winning_connection_id: rules.winning_connection_id.as_deref(),
+                                injected_secret_ids: &injected_secret_ids,
+                            },
+                        )
+                        .await;
+                    match release {
+                        crate::connect::Release::Go => {}
+                        crate::connect::Release::SessionOver => {
+                            warn!(url = %url, approval_id = %approval_id, "approved after its session was over; request not forwarded");
+                            emit_denied(401, crate::connect::Stopped::Over.reason(), approved_by);
+                            return Ok(refused(fwd_body, response::session_over()).await);
+                        }
+                        crate::connect::Release::SessionPaused => {
+                            warn!(url = %url, approval_id = %approval_id, "approved while its session is paused; request not forwarded");
+                            emit_denied(401, crate::connect::Stopped::Paused.reason(), approved_by);
+                            return Ok(refused(fwd_body, response::session_paused()).await);
+                        }
+                        crate::connect::Release::NoLongerAllowed => {
+                            warn!(url = %url, approval_id = %approval_id, "approved after its service or permission was taken away; request not forwarded");
+                            emit_denied(403, "no_longer_allowed", approved_by);
+                            return Ok(refused(
+                                fwd_body,
+                                response::approval_no_longer_valid(&approval_id),
+                            )
+                            .await);
+                        }
+                        crate::connect::Release::Unavailable => {
+                            warn!(url = %url, approval_id = %approval_id, "approved, but the session could not be checked; request not forwarded");
+                            emit_denied(502, "release_check_unavailable", approved_by);
+                            return Ok(refused(
+                                fwd_body,
+                                response::approval_wait_unavailable(&approval_id),
+                            )
+                            .await);
+                        }
+                    }
                     info!(url = %url, approval_id = %approval_id, "APPROVED — forwarding request");
+                    // The rest of an approved clone or fetch goes without
+                    // asking again. Approved with its command, it goes under
+                    // that pass, which is for this run alone.
+                    if !whole_command {
+                        super::git_ops::grant_read(
+                            cache,
+                            proxy_ctx,
+                            &super::git_answer::remote_url(scheme, host),
+                            &kept::service_of(
+                                rules.winning_connection_id.as_deref(),
+                                &injected_secret_ids,
+                            ),
+                            method.as_str(),
+                            &path,
+                            whole_body,
+                            &super::git_ops::ReadGrant {
+                                approval_id: approval_id.clone(),
+                                triggered_at: triggered_at.clone(),
+                                approved_by: approved_by.clone(),
+                            },
+                        )
+                        .await;
+                    }
                     approval_approved_by = approved_by;
                     (
                         fwd_body,
@@ -1095,15 +1864,41 @@ async fn forward_request_metered(
                     let reason = rejection.telemetry_reason();
                     warn!(url = %url, approval_id = %approval_id, reason, "MANUAL APPROVAL rejected");
                     emit_denied(403, reason, decided_by);
-                    return Ok(response::manual_approval_denied(&approval_id, rejection));
+                    let answer = match rejection {
+                        approval::hold::Rejection::Declined => {
+                            response::manual_approval_denied(&approval_id, rejection)
+                        }
+                        // Nothing of a held call is left to answer later:
+                        // its agent gets the page to bring its person to.
+                        approval::hold::Rejection::Expired => response::approval_wait_expired(
+                            &approval_id,
+                            &super::links::approve(session_id, workspace_id),
+                            why_held,
+                        ),
+                    };
+                    return Ok(refused(fwd_body, answer).await);
+                }
+                HoldOutcome::Withdrawn => {
+                    let why = stopped
+                        .get()
+                        .copied()
+                        .unwrap_or(crate::connect::Stopped::Over);
+                    let reason = why.reason();
+                    warn!(url = %url, approval_id = %approval_id, reason, "session stopped while held; request let go");
+                    emit_denied(401, reason, None);
+                    return Ok(refused(fwd_body, response::session_stopped(why)).await);
                 }
                 HoldOutcome::StoreUnavailable => {
-                    return Ok(response::approval_store_unavailable());
+                    return Ok(refused(fwd_body, response::approval_store_unavailable()).await);
                 }
                 HoldOutcome::WaitFailed(error) => {
                     warn!(approval_id = %approval_id, %error, "approval wait failed; request not forwarded");
                     emit_denied(502, "approval_store_unavailable", None);
-                    return Ok(response::approval_wait_unavailable(&approval_id));
+                    return Ok(refused(
+                        fwd_body,
+                        response::approval_wait_unavailable(&approval_id),
+                    )
+                    .await);
                 }
                 HoldOutcome::ShuttingDown => {
                     warn!(
@@ -1112,31 +1907,44 @@ async fn forward_request_metered(
                         "shutting down — releasing held request for retry"
                     );
                     emit_denied(503, "gateway_restarting", None);
-                    return Ok(response::gateway_restarting(&approval_id));
+                    return Ok(refused(fwd_body, response::gateway_restarting(&approval_id)).await);
                 }
             }
+        } else if let Some(grant) = granted {
+            // Recorded as approved by the approval it went under: a row of
+            // its own, since it was never held.
+            (
+                body,
+                None,
+                Some(grant.approval_id),
+                Some(grant.triggered_at),
+            )
         } else {
             (body, None, None, None)
         };
 
     // The request's manual-approval outcome, as the telemetry row records it
     // (`None` when no approval was involved): the card it waited on (its
-    // pending row is updated in place). Built once per emission: the
+    // pending row is updated in place), or the approval a git read was
+    // already granted by (a row of its own). Built once per emission: the
     // meter's refusal, the guidance answers and the normal path all carry it.
-    let approval_decision = || match (
-        &approval_log_id,
-        &approval_id_for_telemetry,
-        &approval_triggered_at,
-    ) {
-        (Some(log_id), Some(approval_id), Some(triggered_at)) => Some((
-            Some(log_id.clone()),
-            telemetry::core::RequestDecision::ApprovalApproved {
-                approval_id: approval_id.clone(),
-                triggered_at: triggered_at.clone(),
-                resolved_at: hooks::iso_now(),
-                approved_by: approval_approved_by.clone(),
-            },
-        )),
+    let approval_decision = || match (&approval_id_for_telemetry, &approval_triggered_at) {
+        (Some(approval_id), Some(triggered_at)) => {
+            // Every row built here is emitted, so the pipeline closes a kept
+            // call's log row from here on, and its sender leaves it alone.
+            if let kept::Entry::Approved(approved) = entry {
+                approved.note_logged();
+            }
+            Some((
+                approval_log_id.clone(),
+                telemetry::core::RequestDecision::ApprovalApproved {
+                    approval_id: approval_id.clone(),
+                    triggered_at: triggered_at.clone(),
+                    resolved_at: hooks::iso_now(),
+                    approved_by: approval_approved_by.clone(),
+                },
+            ))
+        }
         _ => None,
     };
 
@@ -1176,8 +1984,8 @@ async fn forward_request_metered(
     // ── Provider-specific body transformation ────────────────────
     let forward_body = match rules.body_transform {
         Some(apps::BodyTransform::GitHubCommitTrailer) => {
-            if let (Some(agent_name), Some(workspace_id)) = (
-                proxy_ctx.agent_name.as_deref(),
+            if let (Some(session_name), Some(workspace_id)) = (
+                proxy_ctx.session_name.as_deref(),
                 proxy_ctx.workspace_id.as_deref(),
             ) {
                 match super::transforms::github_commit_trailer::try_inject_trailer(
@@ -1185,7 +1993,7 @@ async fn forward_request_metered(
                     &method,
                     &path,
                     forward_body,
-                    agent_name,
+                    session_name,
                     workspace_id,
                 )
                 .await
@@ -1225,17 +2033,39 @@ async fn forward_request_metered(
             .await?
         }
         Some(apps::RequestFinalizer::AwsAssumeRole) => {
+            // A role is assumed only for a known session of a known vault.
+            let (Some(organization_id), Some(workspace_id), Some(session_id)) = (
+                proxy_ctx.organization_id.as_deref(),
+                proxy_ctx.workspace_id.as_deref(),
+                proxy_ctx.session_id.as_deref(),
+            ) else {
+                anyhow::bail!("no agent session to assume a role for");
+            };
             super::finalizers::aws_sts::finalize_request(
                 host,
                 method.as_str(),
                 &upstream_path,
                 &mut headers,
                 forward_body,
+                super::finalizers::aws_sts::Caller {
+                    organization_id,
+                    workspace_id,
+                    session_id,
+                },
             )
             .await?
         }
         None => forward_body,
     };
+    // A signer takes off the headers it signed with. Any left (a credential
+    // it could not read whole, or one no signer serves) would go out as they
+    // are, so the request is refused here instead, before anything is dialed.
+    if holds_internal_aws_header(&headers) {
+        warn!(method = %method, url = %url, "an internal AWS header was left after request signing, so the request was not sent");
+        let resp = response::resolution_failed();
+        close_approval(&resp);
+        return Ok(resp);
+    }
 
     // ── Forward to upstream ──────────────────────────────────────────
     // Every guidance answer below replaces the upstream response and returns
@@ -1279,8 +2109,14 @@ async fn forward_request_metered(
     // an error its caller may drop. A request to a host none of the agent's
     // host-bound connections serves is told the bound host instead.
     let undelivered = |e: reqwest::Error| {
+        note(if e.is_connect() {
+            kept::Sent::NeverReached
+        } else {
+            kept::Sent::NoAnswer
+        });
+        let closed = closed_during_handshake(&e);
         let error = send_failure(e, &url);
-        warn!(method = %method, error = ?error, "upstream send failed");
+        warn!(method = %method, error = ?error, closed_during_handshake = closed, "upstream send failed");
         let hostname = common::util::strip_port(policy_host);
         match rules.host_mismatch.as_deref() {
             Some(connections) => {
@@ -1291,56 +2127,65 @@ async fn forward_request_metered(
                     &path,
                     start,
                 );
-                response::connection_host_mismatch(hostname, &path, connections)
+                response::service_host_mismatch(hostname, &path, connections)
             }
-            None => response::upstream_unreachable(hostname),
+            None => undelivered_response(closed, hostname),
         }
     };
 
-    let mut upstream = http_client.request(method.clone(), &upstream_url);
-    for (name, value) in headers.iter() {
-        upstream = upstream.header(name.clone(), value.clone());
-    }
-    upstream = upstream.body(forward_body);
-
-    // Bounded around `send()` alone. `send()` resolves once the response head
-    // has been read, so this caps the wait for response headers (and the
-    // connect + request-write that precede them) and nothing else: the body is
-    // streamed from the `Response` afterwards, outside this deadline, leaving
-    // SSE and long downloads unbounded as before. `reqwest`'s own
-    // `ClientBuilder::timeout` / `RequestBuilder::timeout` could not be used
-    // for this — both are total deadlines still enforced while the body
-    // streams, and `read_timeout` fires on idle-but-healthy streams.
-    //
-    // Without this bound, an upstream that accepts the request and then never
-    // answers leaves the forwarding future pending forever while the client
-    // sees only its own eventual timeout.
-    let upstream_resp = match tokio::time::timeout(upstream_header_timeout(), upstream.send()).await
-    {
-        Ok(Ok(resp)) => resp,
-        Ok(Err(e)) => {
-            // The resolver refused every address this name resolved to, or
-            // got no answer in time; nothing was dialed. Same answer and
-            // same activity row as the pre-send half.
-            if let Some(refusal) = super::egress::find_guard_refusal(&e) {
-                return Ok(refuse_destination(&refusal));
-            }
-            return Ok(undelivered(e));
-        }
-        // Deliberately NOT replayed. Once the request has gone upstream its
-        // outcome is unknown, and re-sending could double a non-idempotent
-        // operation the upstream already performed. Report and stop; the
-        // pooled connection the stall happened on is abandoned when the
-        // request future drops, so it is not handed to a later request.
-        Err(_elapsed) => {
+    // What the agent is told when a send gets no answer: a send that never
+    // reached the upstream (`undelivered`), one the destination guard
+    // refused at resolution (the same answer and activity row as the
+    // pre-send half), or one whose answer did not come in time. A request
+    // that got no answer in time is deliberately NOT sent again: once it
+    // has gone upstream its outcome is unknown, and a second send could
+    // double an operation the upstream already performed. The pooled
+    // connection the stall happened on is abandoned when the request
+    // future drops, so it is not handed to a later request.
+    let unanswered = |failure: Unanswered| match failure {
+        Unanswered::Failed(e) => match super::egress::find_guard_refusal(&e) {
+            // Refused before anything was dialed.
+            Some(refusal) => refuse_destination(&refusal),
+            None => undelivered(e),
+        },
+        Unanswered::TimedOut => {
+            note(kept::Sent::NoAnswer);
             warn!(
                 method = %method,
                 url = %url,
                 timeout_secs = upstream_header_timeout().as_secs(),
                 "upstream did not send response headers before the deadline — failing without retry",
             );
-            return Ok(response::upstream_timeout());
+            response::upstream_timeout()
         }
+    };
+
+    // A model call that goes with a key of a provider whose keys chain is
+    // judged on its answer (`llm_chain`): a key refused for a reason of its
+    // own rests, whether or not the request can move. The call keeps its
+    // body to be sent again with the next key, when it has one to move to:
+    // never a signed or transformed one, whose bytes are bound to the first
+    // send, nor one too long or too slow to keep.
+    let judged = super::llm_chain::sent_key(&injection_rules, &path)
+        .filter(|_| super::llm_chain::is_model_call(&method, &path))
+        .cloned();
+    let (forward_body, kept_body) = match judged {
+        Some(_)
+            if !rules.llm_fallbacks.is_empty()
+                && finalizer.is_none()
+                && rules.body_transform.is_none() =>
+        {
+            super::llm_chain::keep_body(forward_body, &parts.headers).await?
+        }
+        _ => (forward_body, None),
+    };
+
+    let upstream =
+        request_upstream(&http_client, &method, &upstream_url, &headers).body(forward_body);
+    note(kept::Sent::Yes);
+    let upstream_resp = match send_upstream(upstream).await {
+        Ok(resp) => resp,
+        Err(failure) => return Ok(unanswered(failure)),
     };
 
     // The upstream answered, with whatever status: the credential was used,
@@ -1400,15 +2245,15 @@ async fn forward_request_metered(
                 // instead of the provider's raw 401, so it asks the user
                 // rather than retrying.
                 super::stale_token::Recovery::Reconnect => {
-                    let connection = super::connect::ConnectionChoice::for_connection(
+                    let connection = super::connect::ServiceChoice::for_connection(
                         target.connection_id,
                         target.provider,
                         rules.connection_label.clone(),
                     );
-                    info!(method = %method, url = %url, connection_id = %target.connection_id, "refusal no refresh fixes; answering connection_needs_reconnect");
+                    info!(method = %method, url = %url, connection_id = %target.connection_id, "refusal no refresh fixes; answering service_needs_reconnect");
                     return guidance(
-                        response::ERROR_CONNECTION_NEEDS_RECONNECT,
-                        response::connection_needs_reconnect(
+                        response::ERROR_SERVICE_NEEDS_RECONNECT,
+                        response::service_needs_reconnect(
                             &connection,
                             proxy_ctx.workspace_id.as_deref(),
                         ),
@@ -1423,49 +2268,292 @@ async fn forward_request_metered(
                         hyper::header::HeaderValue::from_str(&format!("Bearer {access_token}"))
                             .context("refreshed token is not a valid header value")?;
                     headers.insert(hyper::header::AUTHORIZATION, value);
-                    let mut retry = http_client.request(method.clone(), &upstream_url);
-                    for (name, value) in headers.iter() {
-                        retry = retry.header(name.clone(), value.clone());
-                    }
+                    let retry = request_upstream(&http_client, &method, &upstream_url, &headers);
                     info!(method = %method, url = %url, "resending with the refreshed token");
-                    match tokio::time::timeout(upstream_header_timeout(), retry.send()).await {
-                        Ok(Ok(resp)) => resp,
-                        Ok(Err(e)) => {
-                            if let Some(refusal) = super::egress::find_guard_refusal(&e) {
-                                return Ok(refuse_destination(&refusal));
-                            }
-                            return Ok(undelivered(e));
-                        }
-                        Err(_elapsed) => {
-                            warn!(
-                                method = %method,
-                                url = %url,
-                                timeout_secs = upstream_header_timeout().as_secs(),
-                                "upstream did not send response headers to the resend before the deadline",
-                            );
-                            return Ok(response::upstream_timeout());
-                        }
+                    match send_upstream(retry).await {
+                        Ok(resp) => resp,
+                        Err(failure) => return Ok(unanswered(failure)),
                     }
                 }
                 // Forward the provider's 401 byte for byte: the head read
                 // above, then whatever was not read.
-                None => {
-                    let head = Bytes::from(head.bytes);
-                    let replayed =
-                        futures_util::stream::once(async move { Ok(head) }).chain(stream);
-                    let mut rebuilt = hyper::Response::new(reqwest::Body::wrap_stream(replayed));
-                    *rebuilt.status_mut() = first_status;
-                    *rebuilt.version_mut() = first_version;
-                    *rebuilt.headers_mut() = first_headers;
-                    reqwest::Response::from(rebuilt)
-                }
+                None => super::body::response_with_head(
+                    first_status,
+                    first_version,
+                    first_headers,
+                    head.bytes,
+                    stream,
+                ),
             }
         }
         _ => upstream_resp,
     };
 
+    // The provider refused the request's LLM key for a reason of the key's
+    // own: the request is sent again with the next key of its vault's chain,
+    // before a byte of the answer reaches the agent (`llm_chain`). The key
+    // that was refused rests. Each refused try is a row of its own; the call
+    // was metered once, above.
+    let mut upstream_resp = upstream_resp;
+    let mut injection_rules = injection_rules;
+    let (mut injection_count, mut service_refs) = (injection_count, service_refs);
+    let mut fallbacks = rules.llm_fallbacks.iter();
+    // The keys that refused this request for a reason of its own: they rest
+    // nothing, and a move a person must approve passes them over.
+    let mut passed = Vec::new();
+    let mut sent = judged;
+    let mut tried_at = start;
+    while let Some(sent_rule) = sent.take() {
+        let Some(key) = sent_rule.llm.as_ref() else {
+            break;
+        };
+        let (verdict, resp) =
+            super::llm_chain::judge_answer(key, upstream_resp, std::time::SystemTime::now())
+                .await?;
+        upstream_resp = resp;
+        let super::llm_chain::Verdict::MovesOn(refusal) = verdict else {
+            break;
+        };
+        let reason = refusal.as_str();
+        match (refusal, proxy_ctx.organization_id.as_deref()) {
+            (super::llm_chain::Refusal::Rests(rest, why), Some(organization_id)) => {
+                super::llm_chain::rest(
+                    cache,
+                    organization_id,
+                    &sent_rule,
+                    rest,
+                    why,
+                    std::time::SystemTime::now(),
+                )
+                .await;
+            }
+            (super::llm_chain::Refusal::Rests(..), None) => {}
+            _ => passed.push(key.id.clone()),
+        }
+        let (Some(body), Some(next)) = (
+            kept_body.as_ref(),
+            fallbacks.next().and_then(|rule| rule.llm.as_ref()),
+        ) else {
+            info!(method = %method, url = %url, key_id = %key.id, reason, "LLM key refused, and the request does not move");
+            break;
+        };
+        // Read again: a person may have changed the session while the first
+        // key answered.
+        let Some((next, now)) =
+            super::llm_chain::held_now(engine, cache, proxy_ctx, policy_host, next, &path).await
+        else {
+            info!(method = %method, url = %url, key_id = %key.id, reason, "LLM key refused, and the session no longer holds the next one");
+            break;
+        };
+        let next_rules = super::llm_chain::swap_key(&injection_rules, &sent_rule, &next);
+        let next_secret_ids = inject::secret_ids_on_path(&next_rules, &path);
+        // The rest of what it carries goes again only while the session
+        // still holds it: a custom key or an app taken out while the first
+        // key answered stops the move, as it stops an approved call at its
+        // release.
+        if !super::connect::still_carried(
+            &now,
+            &path,
+            &next_secret_ids,
+            rules.winning_connection_id.as_deref(),
+        ) {
+            info!(method = %method, url = %url, key_id = %key.id, reason, "LLM key refused, and the session no longer holds a service the request carries");
+            break;
+        }
+        if scheme == "http" && !inject::cleartext_allowed(&next_rules, [], false) {
+            info!(method = %method, url = %url, key_id = %key.id, reason, "LLM key refused, and the next one is not allowed over plain http");
+            break;
+        }
+        // The next key goes on only where the rules as they are now let the
+        // request out, read without counting: the first send took its count
+        // of a rate limit, and this is the same call. A block saved while
+        // the first key answered stops the move. So does a rule that asks a
+        // person, unless a person already approved this call: the request
+        // is held as a new one when the agent sends it again. Both checks
+        // read the whole body kept for the retry: a rule saved meanwhile
+        // may read a body the first send had no rule to buffer.
+        let whole = policy::ConditionBody::Full(body);
+        let ask = match policy_engine::preview_with_body(
+            proxy_ctx,
+            policy_host,
+            method.as_str(),
+            &path,
+            whole,
+            true,
+            policy::is_llm_host(host),
+            rules.winning_connection_id.as_deref(),
+            &next_secret_ids,
+            &now.policy_rules_v2,
+        )
+        .0
+        {
+            policy_engine::PreviewDecision::Blocked { .. }
+            | policy_engine::PreviewDecision::BlockedByDefault => {
+                info!(method = %method, url = %url, key_id = %key.id, reason, "LLM key refused, and the rules refuse the request now");
+                break;
+            }
+            policy_engine::PreviewDecision::NeedsApproval { .. } => {
+                approval_id_for_telemetry.is_none()
+            }
+            policy_engine::PreviewDecision::Allow
+            | policy_engine::PreviewDecision::AllowWithinLimit { .. } => false,
+        };
+        // The next key's own permission decides too, whatever a person
+        // approved: they approved the call with the key it went with. A key
+        // a person approves calls for stops the move: the agent gets the
+        // refusal, and its retry starts at that key, held as any request.
+        let permission = match policy_engine::carried_services_permission(
+            proxy_ctx,
+            policy_host,
+            method.as_str(),
+            &path,
+            policy::is_llm_host(host),
+            rules.winning_connection_id.as_deref(),
+            &next_secret_ids,
+            &now.policy_rules_v2,
+            whole,
+        ) {
+            policy_engine::CarriedPermission::Allow if ask => policy_engine::CarriedPermission::Ask,
+            permission => permission,
+        };
+        match permission {
+            policy_engine::CarriedPermission::Allow => {}
+            policy_engine::CarriedPermission::Ask => {
+                if let (Some(organization_id), Some(session_id)) = (
+                    proxy_ctx.organization_id.as_deref(),
+                    proxy_ctx.session_id.as_deref(),
+                ) {
+                    if !passed.is_empty() {
+                        super::llm_chain::pass_over(
+                            cache,
+                            organization_id,
+                            session_id,
+                            std::mem::take(&mut passed),
+                            std::time::SystemTime::now(),
+                        )
+                        .await;
+                    }
+                }
+                info!(method = %method, url = %url, key_id = %key.id, reason, "LLM key refused, and the next one asks a person");
+                break;
+            }
+            policy_engine::CarriedPermission::Refuse => {
+                info!(method = %method, url = %url, key_id = %key.id, reason, "LLM key refused, and the next one is not allowed");
+                break;
+            }
+        }
+        info!(method = %method, url = %url, key_id = %key.id, reason, "LLM key refused; moving to the next");
+
+        // The refused try: what its refusal drops, and a row of its own.
+        let status = upstream_resp.status();
+        let tried_refs = std::mem::take(&mut service_refs);
+        super::source_refresh::after_response(
+            status,
+            &rules.source_values,
+            &tried_refs,
+            engine,
+            cache,
+            proxy_ctx,
+            policy_host,
+        )
+        .await;
+        if let Some(mut meta) = hooks::request_meta(
+            proxy_ctx,
+            host,
+            method.as_str(),
+            &path,
+            status.as_u16(),
+            tried_at.elapsed().as_millis() as u32,
+        ) {
+            meta.injection_count = injection_count as u16;
+            meta.injected = injection_count > 0;
+            meta.service_refs = tried_refs;
+            hooks::attribute_to_connection(&mut meta, rules, injection_count);
+            meta.matched_rule = matched_rule.clone();
+            telemetry::on_request(meta.into_event());
+        }
+
+        // Sent again from the agent's own headers, with the next key on.
+        let mut next_headers = agent_headers(&parts.headers);
+        let mut next_path = path.clone();
+        (injection_count, service_refs) =
+            inject::apply_injections_tracked(&mut next_headers, &mut next_path, &next_rules);
+        // Each send of an unclaimed account counts, the next try included.
+        if let Some(resp) = super::unclaimed::refuse(
+            proxy_ctx,
+            host,
+            method.as_str(),
+            &path,
+            injection_count,
+            cache,
+        )
+        .await
+        {
+            return Ok(resp);
+        }
+        let retry = request_upstream(
+            &http_client,
+            &method,
+            &format!("{scheme}://{host}{next_path}"),
+            &next_headers,
+        )
+        .body(body.clone());
+        tried_at = std::time::Instant::now();
+        upstream_resp = match send_upstream(retry).await {
+            Ok(resp) => resp,
+            Err(failure) => return Ok(unanswered(failure)),
+        };
+        sent = Some(next);
+        injection_rules = Cow::Owned(next_rules);
+    }
+
     let status = upstream_resp.status();
     let resp_headers = upstream_resp.headers().clone();
+    super::source_refresh::after_response(
+        status,
+        &rules.source_values,
+        &service_refs,
+        engine,
+        cache,
+        proxy_ctx,
+        policy_host,
+    )
+    .await;
+
+    // git asks for a password when it is answered 401, and an agent has
+    // none to give. When the server refused the credential the gateway put
+    // on a git request, say which service needs reconnecting, or which
+    // custom key needs a new value, instead (`refused_credential`).
+    if status == StatusCode::UNAUTHORIZED
+        && injection_count > 0
+        && common::git::smart_http(method.as_str(), &path).is_some()
+    {
+        match refused_credential(&service_refs, &injection_rules, rules) {
+            Some(Refused::Connection { id, provider }) => {
+                let connection = super::connect::ServiceChoice::for_connection(
+                    id,
+                    provider,
+                    rules.connection_label.clone(),
+                );
+                info!(method = %method, url = %url, connection_id = %id, "git credential refused upstream; answering service_needs_reconnect");
+                return guidance(
+                    response::ERROR_SERVICE_NEEDS_RECONNECT,
+                    response::service_needs_reconnect(
+                        &connection,
+                        proxy_ctx.workspace_id.as_deref(),
+                    ),
+                );
+            }
+            Some(Refused::Key(key)) => {
+                info!(method = %method, url = %url, secret_id = %key.id, "git key refused upstream; answering service_needs_reconnect");
+                return guidance(
+                    response::ERROR_SERVICE_NEEDS_RECONNECT,
+                    response::key_needs_replacing(key, proxy_ctx.workspace_id.as_deref()),
+                );
+            }
+            None => {}
+        }
+    }
 
     // Response hints: intercept known-deprecated host error responses.
     {
@@ -1518,17 +2606,13 @@ async fn forward_request_metered(
         && !is_real_oauth_exchange
         && (status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN || wrong_host_404)
     {
-        // A Bearer challenge with a URL realm is a container registry /
-        // OAuth2 token exchange the client resolves ITSELF (the anonymous
-        // Docker Registry v2 token dance). Hijacking it with the
-        // credential_not_found nudge strips the `WWW-Authenticate` challenge
-        // and breaks every `podman pull` / `docker run` of a public image from
-        // inside a sandbox, so on an unknown host the real 401 is forwarded
-        // instead. (Basic, label-realm Bearer, and header-less 401s do not
-        // match: they keep the nudge, which is correct for them.)
-        let nudge_unknown_host = !upstream_offers_anonymous_token_challenge(&resp_headers);
+        // On an unknown host, a refusal the client must act on itself (a
+        // registry token challenge: the nudge would strip it and break every
+        // `podman pull` of a public image) or a web page no key gets past
+        // reaches the client as sent. See `KeptAnswer`.
+        let kept = KeptAnswer::of(&resp_headers);
         if let Some((error, resp)) =
-            auth_failure_guidance(status, host, &path, rules, proxy_ctx, nudge_unknown_host)
+            auth_failure_guidance(status, host, &path, rules, proxy_ctx, kept.is_none())
         {
             info!(method = %method, url = %url, status = %status.as_u16(), error, "uncredentialed auth failure answered with guidance");
             return guidance(error, resp);
@@ -1537,43 +2621,53 @@ async fn forward_request_metered(
             method = %method,
             url = %url,
             status = %status.as_u16(),
-            "forwarding registry/token-exchange auth challenge (no nudge)"
+            reason = kept.map_or("", KeptAnswer::as_str),
+            "forwarding an unknown host's own auth answer (no nudge)"
         );
     }
 
     // Some APIs (e.g. Google) return 400 instead of 401 for invalid/missing API keys.
-    // Buffer the body and check for auth-related keywords before deciding.
-    // Real OAuth exchanges are exempt here too: a 400 `invalid_grant` from a
-    // token endpoint must reach the client verbatim.
-    if injection_count == 0 && !is_real_oauth_exchange && status == StatusCode::BAD_REQUEST {
-        let body_bytes = upstream_resp
-            .bytes()
+    // Read the head of the body, no more, and check it for auth-related
+    // keywords before deciding. Never the whole body: an upstream of the
+    // caller's choosing can answer 400 with a body that never ends, and the
+    // gateway would hold all of it. Real OAuth exchanges are exempt here
+    // too: a 400 `invalid_grant` from a token endpoint must reach the
+    // client verbatim.
+    let upstream_stream: UpstreamStream = Box::pin(upstream_resp.bytes_stream());
+    let upstream_stream: UpstreamStream = if injection_count == 0
+        && !is_real_oauth_exchange
+        && status == StatusCode::BAD_REQUEST
+    {
+        let mut stream = upstream_stream;
+        let head = super::body::read_head(&mut stream, AUTH_CHECK_BODY_LIMIT)
             .await
             .context("reading 400 response body for auth check")?;
-
-        let check_slice = &body_bytes[..body_bytes.len().min(AUTH_CHECK_BODY_LIMIT)];
+        let check_slice = &head.bytes[..head.bytes.len().min(AUTH_CHECK_BODY_LIMIT)];
 
         if body_indicates_auth_error(check_slice) {
+            let kept = KeptAnswer::of(&resp_headers);
             if let Some((error, resp)) =
-                auth_failure_guidance(status, host, &path, rules, proxy_ctx, true)
+                auth_failure_guidance(status, host, &path, rules, proxy_ctx, kept.is_none())
             {
                 info!(method = %method, url = %url, status = 400, error, "auth-related 400 answered with guidance");
                 return guidance(error, resp);
             }
+            info!(
+                method = %method,
+                url = %url,
+                status = 400,
+                reason = kept.map_or("", KeptAnswer::as_str),
+                "forwarding an unknown host's own auth answer (no nudge)"
+            );
         }
 
-        // Not auth-related: forward the buffered 400 as-is. An approved
-        // request records what the upstream refused (its log row only).
-        if let Some(target) = &result_target {
-            target.record(status, &resp_headers, Some(&body_bytes));
-        }
-        let mut response = Response::new(Either::Left(Full::new(body_bytes)));
-        *response.status_mut() = status;
-        for (name, value) in forwarded_headers(&resp_headers, is_forwarded_response_header) {
-            response.headers_mut().append(name.clone(), value.clone());
-        }
-        return Ok(response);
-    }
+        // Not auth-related, or an unknown host's own answer: the 400 goes on
+        // as any answer does, the head read here and then the rest, as a
+        // stream.
+        super::body::with_head(head.bytes, stream)
+    } else {
+        upstream_stream
+    };
 
     let content_type = resp_headers
         .get("content-type")
@@ -1595,7 +2689,7 @@ async fn forward_request_metered(
         )?;
         meta.injection_count = injection_count as u16;
         meta.injected = injection_count > 0;
-        meta.item_refs = item_refs;
+        meta.service_refs = service_refs;
         hooks::attribute_to_connection(&mut meta, rules, injection_count);
         meta.connection_label = rules.connection_label.clone();
         if let Some((log_id, approved)) = approval_decision() {
@@ -1611,7 +2705,6 @@ async fn forward_request_metered(
     // `github_org_access`: the refusal is answered with guidance instead of
     // GitHub's body and recorded on the connection; a later success of the
     // refused endpoint clears it. Every other response streams as before.
-    let upstream_stream: UpstreamStream = Box::pin(upstream_resp.bytes_stream());
     let upstream_stream = if super::github_org_access::applies(
         common::util::strip_port(host),
         rules.winning_provider.as_deref(),
@@ -1678,8 +2771,7 @@ async fn forward_request_metered(
                 &resp_headers,
                 head.complete.then_some(&head.bytes[..]),
             );
-            let head = Bytes::from(head.bytes);
-            Box::pin(futures_util::stream::once(async move { Ok(head) }).chain(stream))
+            super::body::with_head(head.bytes, stream)
         }
     };
 
@@ -1695,7 +2787,37 @@ async fn forward_request_metered(
     // Record every authenticated proxied request and stream the body back.
     let body_stream: hooks::BodyStream = match forwarded_meta(status.as_u16()) {
         Some(meta) => hooks::track_and_wrap(meta, upstream_stream),
-        None => Box::pin(upstream_stream.map_ok(Frame::data)),
+        None => Box::pin(hooks::untracked(upstream_stream)),
+    };
+    // "Ended" means ended for an answer in flight too: the body is cut,
+    // with an error, when its session stops (`session_stream`). All three
+    // ways in pass here.
+    let body_stream = match (
+        &proxy_ctx.organization_id,
+        &proxy_ctx.workspace_id,
+        &proxy_ctx.session_id,
+    ) {
+        (Some(organization_id), Some(vault_id), Some(session_id)) => {
+            let (pool, organization_id, vault_id, session_id) = (
+                engine.pool.clone(),
+                organization_id.clone(),
+                vault_id.clone(),
+                session_id.clone(),
+            );
+            let host = host.to_string();
+            super::session_stream::ends_with_its_session(body_stream, async move {
+                let why = crate::connect::open_connection_stopped(
+                    &pool,
+                    &organization_id,
+                    &vault_id,
+                    &session_id,
+                )
+                .await;
+                warn!(host = %host, session_id = %session_id, reason = ?why, "response cut: its session stopped");
+                why
+            })
+        }
+        _ => body_stream,
     };
 
     let body = http_body_util::StreamBody::new(body_stream);
@@ -1712,6 +2834,54 @@ async fn forward_request_metered(
 /// The upstream body as a stream, so a peeked head can be replayed in front of
 /// what was not read.
 type UpstreamStream = futures_util::stream::BoxStream<'static, Result<Bytes, reqwest::Error>>;
+
+/// The agent's request headers that go upstream: every one but the hop's
+/// own and OneCLI's ([`is_forwarded_request_header`]). A credential goes on
+/// after.
+fn agent_headers(from: &hyper::HeaderMap) -> hyper::HeaderMap {
+    let mut headers = hyper::HeaderMap::new();
+    for (name, value) in forwarded_headers(from, is_forwarded_request_header) {
+        headers.append(name.clone(), value.clone());
+    }
+    headers
+}
+
+/// `method` to `url` with `headers`, ready for a body and [`send_upstream`].
+fn request_upstream(
+    http_client: &reqwest::Client,
+    method: &hyper::Method,
+    url: &str,
+    headers: &hyper::HeaderMap,
+) -> reqwest::RequestBuilder {
+    http_client
+        .request(method.clone(), url)
+        .headers(headers.clone())
+}
+
+/// Why a send got no answer ([`send_upstream`]).
+enum Unanswered {
+    /// The send failed: nothing was dialed, or the connection broke.
+    Failed(reqwest::Error),
+    /// The answer's head did not come within [`upstream_header_timeout`].
+    TimedOut,
+}
+
+/// Send `request` and wait for its answer's head, no longer than
+/// [`upstream_header_timeout`]. The bound is around `send()` alone, which
+/// resolves once the response head has been read: the body streams from
+/// the `Response` afterwards, outside the deadline, so SSE and long
+/// downloads stay unbounded. `reqwest`'s own `timeout`s could not be used:
+/// both are total deadlines still enforced while the body streams, and
+/// `read_timeout` fires on idle but healthy streams. Without the bound, an
+/// upstream that accepts the request and never answers leaves it pending
+/// for ever while the client sees only its own eventual timeout.
+async fn send_upstream(request: reqwest::RequestBuilder) -> Result<reqwest::Response, Unanswered> {
+    match tokio::time::timeout(upstream_header_timeout(), request.send()).await {
+        Ok(Ok(resp)) => Ok(resp),
+        Ok(Err(e)) => Err(Unanswered::Failed(e)),
+        Err(_elapsed) => Err(Unanswered::TimedOut),
+    }
+}
 
 /// The outcome of [`github_org_access_check`].
 enum GitHubOrgAccess {
@@ -1745,8 +2915,7 @@ async fn github_org_access_check(
             .context("reading GitHub 403 body")?;
         refusal = classify(status, headers, &head.bytes);
         if refusal.is_none() {
-            let head = Bytes::from(head.bytes);
-            stream = Box::pin(futures_util::stream::once(async move { Ok(head) }).chain(stream));
+            stream = super::body::with_head(head.bytes, stream);
         }
     }
 
@@ -1825,11 +2994,42 @@ impl ApprovedResultTarget {
         let drain_guard = shutdown::task_guard();
         tokio::spawn(async move {
             let _drain_guard = drain_guard;
-            if let Err(error) = db::record_approval_result(&pool, &log_id, &json).await {
+            let write = || db::record_approval_result(&pool, &log_id, &json);
+            if let Err(error) = written(&RESULT_ROW_WAITS, write).await {
                 warn!(log_id = %log_id, %error, "recording an approved request's result failed");
             }
         });
     }
+}
+
+/// How long after a result found no row to write to it is written again.
+///
+/// The row is the telemetry flush's to write, a moment after the request it
+/// is for. A request approved at once can have its result before its row
+/// (a kept call a program approves, a test), and that result was lost: the
+/// card kept a plain "Approved". The last wait ends past a whole flush
+/// interval, so a row that is ever written is found.
+const RESULT_ROW_WAITS: [Duration; 3] = [
+    Duration::from_millis(250),
+    Duration::from_secs(1),
+    Duration::from_secs(telemetry::core::FLUSH_INTERVAL_SECS),
+];
+
+/// Run `write` until it says it wrote a row, waiting each of `waits` in turn
+/// after a try that wrote none. `false` when none did. An error ends it:
+/// nothing says the next try would do better.
+async fn written<F, Fut>(waits: &[Duration], mut write: F) -> anyhow::Result<bool>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<bool>>,
+{
+    for wait in waits {
+        if write().await? {
+            return Ok(true);
+        }
+        tokio::time::sleep(*wait).await;
+    }
+    write().await
 }
 
 /// Apply one change to a connection's GitHub organization record, off the
@@ -1905,18 +3105,15 @@ pub(crate) fn mismatch_for_timed_out_lookup(
     let connections = rules.host_mismatch.as_deref()?;
     let hostname = common::util::strip_port(policy_host);
     hooks::record_host_mismatch_failure(proxy_ctx, hostname, method, path, start);
-    Some(response::connection_host_mismatch(
-        hostname,
-        path,
-        connections,
-    ))
+    Some(response::service_host_mismatch(hostname, path, connections))
 }
 
 /// The guidance that replaces an uncredentialed upstream auth failure, most
 /// specific first, as (stable error code, response). `None` only for an
-/// unknown host when `nudge_unknown_host` is off (the upstream's own
-/// challenge must reach the client). Shared by the 401/403 path and the
-/// auth-shaped 400 path, so the two can never answer differently.
+/// unknown host when `nudge_unknown_host` is off (the upstream's own answer
+/// must reach the client, see [`KeptAnswer`]). Shared by the
+/// 401/403 path and the auth-shaped 400 path, so the two can never answer
+/// differently.
 fn auth_failure_guidance(
     status: StatusCode,
     host: &str,
@@ -1925,108 +3122,130 @@ fn auth_failure_guidance(
     proxy_ctx: &ProxyContext,
     nudge_unknown_host: bool,
 ) -> Option<(&'static str, Response<hooks::ForwardResponseBody>)> {
+    let sent = response::Uncredentialed::Sent(status);
+    missing_credential_guidance(sent, host, path, rules, proxy_ctx).or_else(|| {
+        // Nothing in the vault serves it. A host no app is known for keeps
+        // the upstream's own answer unless the caller asks for the nudge.
+        let hostname = common::util::strip_port(host);
+        let known = apps::guidance_provider_for(hostname, path).is_some()
+            || apps::provider_for_host(hostname).is_some();
+        (known || nudge_unknown_host)
+            .then(|| no_service_guidance(status, hostname, path, proxy_ctx))
+    })
+}
+
+/// The answer to an address-form request the session has no credential
+/// for, as (stable error code, response). The agent named the host itself,
+/// so a request the gateway adds nothing to would make it an open relay:
+/// nothing is sent, and the answer says why in the words an upstream's
+/// refusal of the same request gets ([`auth_failure_guidance`]). A 403,
+/// or the 421 of a service bound to another host.
+pub fn no_credential_refusal(
+    host: &str,
+    path: &str,
+    rules: &ResolvedRules,
+    proxy_ctx: &ProxyContext,
+) -> (&'static str, Response<hooks::ForwardResponseBody>) {
+    let request = response::Uncredentialed::NotSent;
+    missing_credential_guidance(request, host, path, rules, proxy_ctx).unwrap_or_else(|| {
+        no_service_guidance(
+            request.status(),
+            common::util::strip_port(host),
+            path,
+            proxy_ctx,
+        )
+    })
+}
+
+/// `no_service`: nothing in the vault serves the request.
+fn no_service_guidance(
+    status: StatusCode,
+    hostname: &str,
+    path: &str,
+    proxy_ctx: &ProxyContext,
+) -> (&'static str, Response<hooks::ForwardResponseBody>) {
+    (
+        response::ERROR_NO_SERVICE,
+        response::no_service(status, hostname, path, proxy_ctx.workspace_id.as_deref()),
+    )
+}
+
+/// What the vault has for a request that carries no credential, most
+/// specific first. `None`: the vault has nothing for it.
+fn missing_credential_guidance(
+    request: response::Uncredentialed,
+    host: &str,
+    path: &str,
+    rules: &ResolvedRules,
+    proxy_ctx: &ProxyContext,
+) -> Option<(&'static str, Response<hooks::ForwardResponseBody>)> {
+    let status = request.status();
     let hostname = common::util::strip_port(host);
     let workspace_id = proxy_ctx.workspace_id.as_deref();
-    let agent_name = proxy_ctx.agent_name.as_deref();
-    let connecting_agent = proxy_ctx.connecting_agent();
+    let session_id = proxy_ctx.session_id.as_deref();
 
-    // 1. A granted host-gated connection on the wrong host: the agent HAS the
-    //    credential, the URL is what is wrong. Checked before
-    //    `access_restricted`, which is often also true here (the broad
-    //    suffix match) and would send the agent to switch on what it holds.
+    // 1. A host-gated service of the session on the wrong host: the session
+    //    HAS the credential, the URL is what is wrong. Checked before
+    //    `not_in_session`, which is often also true here (the broad suffix
+    //    match) and would send the agent to ask for what it holds.
     if let Some(connections) = rules.host_mismatch.as_deref() {
         return Some((
-            response::ERROR_CONNECTION_HOST_MISMATCH,
-            response::connection_host_mismatch(hostname, path, connections),
+            response::ERROR_SERVICE_HOST_MISMATCH,
+            response::service_host_mismatch(hostname, path, connections),
         ));
     }
 
-    // 2. A granted secret for this host whose value could not be produced:
-    //    the agent HAS the credential, so the fix is re-entering it, never
-    //    attaching it (`access_restricted` is not even resolved then).
-    if let Some(kind) = rules.credential_unavailable {
+    // 2. A secret of the session for this host whose value could not be
+    //    produced: the fix is entering it again, never asking for it
+    //    (`not_in_session` is not even resolved then).
+    if let Some(service_id) = rules.credential_unavailable.as_deref() {
         return Some((
             response::ERROR_CREDENTIAL_UNAVAILABLE,
-            response::credential_unavailable(
+            response::credential_unavailable(request, service_id, hostname, path, workspace_id),
+        ));
+    }
+
+    // 3. The vault has a service for this request that the session cannot
+    //    use: a secret for the host, or an account of THIS request's app.
+    //    Anything else (the accounts serve another app on this shared host,
+    //    or each one is waiting on a reconnect) falls through.
+    let out_of_session = match &rules.not_in_session {
+        Some(OutOfSession::Secret(id)) => Some((id.as_str(), None)),
+        Some(OutOfSession::AppConnections(unlisted)) => unlisted_app_for(unlisted, hostname, path)
+            .map(|app| (app.service_id.as_str(), Some(app.provider.as_str()))),
+        None => None,
+    };
+    if let Some((service_id, provider)) = out_of_session {
+        return Some((
+            response::ERROR_NOT_IN_SESSION,
+            response::not_in_session(
                 status,
-                kind,
+                service_id,
+                provider,
                 hostname,
                 path,
                 workspace_id,
-                proxy_ctx.agent_id.as_deref(),
+                session_id,
             ),
         ));
     }
 
-    match &rules.access_restricted {
-        // 3. A secret exists for this host that the agent was not given.
-        Some(RestrictedCredential::Secret(kind)) => {
-            return Some((
-                response::ERROR_ACCESS_RESTRICTED,
-                response::secret_access_restricted(
-                    status,
-                    *kind,
-                    hostname,
-                    path,
-                    workspace_id,
-                    proxy_ctx.agent_id.as_deref(),
-                ),
-            ));
-        }
-        // 4. A connected account of THIS request's app is just off for the
-        //    agent: turning it on is the fix (connecting another stays the
-        //    alternative). Anything else (the accounts serve another app on
-        //    this shared host, or each one is waiting on a reconnect) falls
-        //    through to "connect it".
-        Some(RestrictedCredential::AppConnections(inactive)) => {
-            if let Some(app) = inactive_app_for(inactive, hostname, path) {
-                return Some((
-                    response::ERROR_ACCESS_RESTRICTED,
-                    response::app_access_restricted(
-                        status,
-                        app,
-                        proxy_ctx.agent_id.as_deref(),
-                        connecting_agent,
-                        workspace_id,
-                    ),
-                ));
-            }
-        }
-        None => {}
-    }
-
-    // 5. A known app host (or a provider's alias host): connect it.
-    if let Some((provider, display_name)) = apps::guidance_provider_for(hostname, path) {
-        return Some((
-            response::ERROR_APP_NOT_CONNECTED,
-            response::app_not_connected(
-                status,
-                provider,
-                display_name,
-                connecting_agent,
-                workspace_id,
-            ),
-        ));
-    }
-
-    // 6. A known host on a path no app serves: request the app.
-    if apps::provider_for_host(hostname).is_some() {
-        return Some((
-            response::ERROR_APP_NOT_CONNECTED,
-            response::app_not_connected_unknown_provider(
-                status,
-                hostname,
-                agent_name,
-                workspace_id,
-            ),
-        ));
-    }
-
-    // 7. An unknown host: add a custom credential.
-    nudge_unknown_host.then(|| {
+    // 4. The session lists a service for this request and the vault's
+    //    permissions withhold it (not set, or the whole service at never):
+    //    the fix is on the service's page, never adding what the vault
+    //    already has.
+    withheld_for(&rules.withheld, hostname, path).map(|service| {
         (
-            response::ERROR_CREDENTIAL_NOT_FOUND,
-            response::credential_not_found(status, hostname, path, workspace_id),
+            response::withheld_code(service.why),
+            response::withheld(
+                request,
+                service.why,
+                &service.service_id,
+                service.provider.as_deref(),
+                hostname,
+                path,
+                workspace_id,
+            ),
         )
     })
 }
@@ -2038,7 +3257,7 @@ fn auth_failure_guidance(
 ///   `api.snowflake.com`) only under the API surface that exists solely on
 ///   the tenant's own host (`/services/data/`, `/api/v2/`). The alias's own
 ///   APIs (Salesforce's Einstein models) keep their genuine 404s.
-/// - On any other host, when a granted host-bound connection of
+/// - On any other host, when a selected host-bound connection of
 ///   `mismatched_provider` refused this request for going to a sibling host
 ///   in its zone (`oauth2.snowflakecomputing.com` for a connection bound to
 ///   `acme.snowflakecomputing.com`), and that zone holds only tenant hosts
@@ -2051,11 +3270,46 @@ fn wrong_host_not_found(hostname: &str, path: &str, mismatched_provider: Option<
     }
 }
 
+/// Whose credential a server refused, for a git request it answered 401.
+#[derive(Debug, PartialEq)]
+enum Refused<'a> {
+    /// The app connection the request went out with.
+    Connection { id: &'a str, provider: &'a str },
+    /// A custom key of the vault or the organization.
+    Key(&'a inject::secret_choice::SecretRef),
+}
+
+/// The one service whose credential went out on the request, if exactly one
+/// did. `carried` is what `apply_injections_tracked` applied and `applied`
+/// the rules it was given. With two, either may be the one the server
+/// refused, so none is named and the server's own answer goes to git.
+fn refused_credential<'a>(
+    carried: &[common::service_ref::ServiceRef],
+    applied: &'a [inject::InjectionRule],
+    rules: &'a ResolvedRules,
+) -> Option<Refused<'a>> {
+    let [only] = carried else { return None };
+    match only.kind {
+        common::service_ref::ServiceKind::AppConnection => Some(Refused::Connection {
+            id: rules
+                .winning_connection_id
+                .as_deref()
+                .filter(|id| *id == only.id)?,
+            provider: rules.winning_provider.as_deref()?,
+        }),
+        common::service_ref::ServiceKind::Secret => applied
+            .iter()
+            .filter(|rule| rule.service.as_ref() == Some(only))
+            .find_map(|rule| rule.secret.as_ref())
+            .map(Refused::Key),
+    }
+}
+
 /// A request-log event for one step of a manual approval: the pending row
 /// (pre-assigned `log_id`, so the resolution can find it) or its resolution
 /// (`existing_log_id`, updating that row in place). `meta` is `None` for an
 /// unauthenticated request, which is never logged.
-fn emit_approval_telemetry(
+pub(crate) fn emit_approval_telemetry(
     meta: Option<hooks::RequestMeta>,
     decision: telemetry::core::RequestDecision,
     log_id: Option<String>,
@@ -2112,11 +3366,119 @@ fn send_failure(e: reqwest::Error, url: &str) -> anyhow::Error {
     anyhow::Error::new(e.without_url()).context(format!("forwarding to {url}"))
 }
 
+/// Whether a failed send had reached the upstream and was cut off in the TLS
+/// handshake: the host took the connection, then reset or closed it. A name
+/// that does not resolve, or a dial that is refused, never gets that far.
+///
+/// Never behind an operator's environment proxy. There the gateway dials the
+/// proxy, and a close may be the proxy's own (one that resets a destination
+/// it does not allow), so it cannot be pinned on the host.
+pub(crate) fn closed_during_handshake(error: &reqwest::Error) -> bool {
+    error.is_connect() && !super::egress::env_proxy_configured() && peer_closed(error)
+}
+
+/// Whether a failure to connect holds the peer resetting or closing the
+/// connection. A dial that is refused or times out does not, so on a
+/// connection still being opened this is the TLS handshake cut off.
+pub(crate) fn peer_closed(error: &(dyn std::error::Error + 'static)) -> bool {
+    use std::io::ErrorKind;
+
+    std::iter::successors(Some(error), |&cause| cause.source())
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .flat_map(io_error_kinds)
+        .any(|kind| {
+            matches!(
+                kind,
+                ErrorKind::ConnectionReset | ErrorKind::UnexpectedEof | ErrorKind::BrokenPipe
+            )
+        })
+}
+
+/// The kind of an I/O error, then of each I/O error it wraps. The client
+/// hands the TLS connector's error over inside one of kind `Other`, where
+/// `source()` does not look.
+fn io_error_kinds(error: &std::io::Error) -> impl Iterator<Item = std::io::ErrorKind> + '_ {
+    std::iter::successors(Some(error), |wrapper| {
+        wrapper.get_ref()?.downcast_ref::<std::io::Error>()
+    })
+    .map(std::io::Error::kind)
+}
+
+/// The 502 for a request that never reached the upstream, by how far it got
+/// ([`closed_during_handshake`]).
+pub(crate) fn undelivered_response<S>(
+    closed_during_handshake: bool,
+    host: &str,
+) -> Response<response::ForwardBody<S>> {
+    if closed_during_handshake {
+        response::upstream_closed_handshake(host)
+    } else {
+        response::upstream_unreachable(host)
+    }
+}
+
 // ── Tests ────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use hyper::body::Incoming;
+
+    // ── Whose credential a git 401 is laid on ─────────────────────────────
+
+    #[test]
+    fn a_git_401_is_laid_on_the_one_service_whose_credential_went_out() {
+        use common::service_ref::ServiceRef;
+        let rule = |service: ServiceRef, key: Option<&str>| inject::InjectionRule {
+            path_pattern: "*".to_string(),
+            injections: Vec::new(),
+            secret: key.map(|name| inject::secret_choice::SecretRef {
+                id: service.id.clone(),
+                name: name.to_string(),
+                scope: "workspace".to_string(),
+            }),
+            llm: None,
+            service: Some(service),
+            allow_plain_http: false,
+        };
+        let applied = [
+            rule(ServiceRef::secret("k1"), Some("ci key")),
+            rule(ServiceRef::secret("k2"), Some("other key")),
+            rule(ServiceRef::secret("plain"), None),
+            rule(ServiceRef::app_connection("c1"), None),
+        ];
+        let rules = ResolvedRules {
+            winning_connection_id: Some("c1".to_string()),
+            winning_provider: Some("github".to_string()),
+            ..permissive_rules()
+        };
+        let refused = |carried: &[ServiceRef]| refused_credential(carried, &applied, &rules);
+
+        assert!(matches!(
+            refused(&[ServiceRef::secret("k2")]),
+            Some(Refused::Key(key)) if key.name == "other key"
+        ));
+        assert_eq!(
+            refused(&[ServiceRef::app_connection("c1")]),
+            Some(Refused::Connection {
+                id: "c1",
+                provider: "github"
+            })
+        );
+        // Two went out: either may be the one refused.
+        assert_eq!(
+            refused(&[ServiceRef::secret("k1"), ServiceRef::secret("k2")]),
+            None
+        );
+        assert_eq!(
+            refused(&[ServiceRef::app_connection("c1"), ServiceRef::secret("k1")]),
+            None
+        );
+        // Not a custom key, not the request's connection, or nothing at all.
+        assert_eq!(refused(&[ServiceRef::secret("plain")]), None);
+        assert_eq!(refused(&[ServiceRef::app_connection("c2")]), None);
+        assert_eq!(refused(&[]), None);
+    }
 
     // ── Connection-listed headers and the approval card ──────────────────
 
@@ -2176,9 +3538,28 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn request_header_strips_connection_id() {
+    fn request_header_strips_the_service_id() {
         assert!(!is_forwarded_request_header(&HeaderName::from_static(
-            crate::connect::CONNECTION_ID_HEADER
+            crate::connect::SERVICE_ID_HEADER
+        )));
+    }
+
+    /// Every header an AWS finalizer reads is one the agent cannot send.
+    #[test]
+    fn request_header_strips_the_internal_aws_headers() {
+        for provider in ["aws", "aws-role"] {
+            let names = apps::credential_headers(provider);
+            assert!(!names.is_empty(), "{provider} has credential headers");
+            for header in names {
+                assert!(
+                    !is_forwarded_request_header(&HeaderName::from_static(header.header_name)),
+                    "{} should be stripped from requests",
+                    header.header_name
+                );
+            }
+        }
+        assert!(!is_forwarded_request_header(&HeaderName::from_static(
+            "x-onecli-aws-session-policy"
         )));
     }
 
@@ -2232,11 +3613,12 @@ pub(crate) mod tests {
     }
 
     // An API cannot pass its answer off as the gateway's: agents open the
-    // `connect_url` of a `no_credential` answer in the person's browser.
+    // `url` of a `no_service` answer in the person's browser.
     #[test]
     fn response_header_never_passes_on_an_upstream_decision() {
         let mut h = hyper::HeaderMap::new();
         h.insert(response::DECISION_HEADER, "no_credential".parse().unwrap());
+        h.insert(response::ERROR_HEADER, "no_service".parse().unwrap());
         h.insert("content-type", "application/json".parse().unwrap());
         let kept: Vec<&str> = forwarded_headers(&h, is_forwarded_response_header)
             .map(|(n, _)| n.as_str())
@@ -2279,7 +3661,7 @@ pub(crate) mod tests {
     #[test]
     fn auth_error_detects_dropbox_invalid_authorization_400() {
         // Dropbox answers a missing credential with a plain-text 400, not a
-        // 401 — this exact phrase must keep routing to app_not_connected or
+        // 401: this exact phrase must keep routing to no_service or
         // the chat's connect card never shows for Dropbox.
         let body = br#"Error in call to API function "files/list_folder": Invalid authorization value in HTTP header/URL parameter"#;
         assert!(body_indicates_auth_error(body));
@@ -2505,6 +3887,82 @@ pub(crate) mod tests {
         assert!(upstream_offers_anonymous_token_challenge(&h));
     }
 
+    fn response_headers(pairs: &[(&'static str, &'static str)]) -> hyper::HeaderMap {
+        let mut h = hyper::HeaderMap::new();
+        for (name, value) in pairs {
+            h.append(*name, hyper::header::HeaderValue::from_static(value));
+        }
+        h
+    }
+
+    /// A page for a person to read: a Cloudflare challenge on any content
+    /// type, or an HTML document whatever its parameters or casing.
+    #[test]
+    fn web_page_true_for_challenges_and_html() {
+        let pages = [
+            vec![("content-type", "text/html; charset=UTF-8")],
+            vec![("content-type", "TEXT/HTML")],
+            vec![("content-type", " text/html ;charset=utf-8")],
+            vec![("content-type", "application/xhtml+xml")],
+            vec![
+                ("content-type", "application/json"),
+                ("cf-mitigated", "challenge"),
+            ],
+            vec![("cf-mitigated", "Challenge")],
+        ];
+        for page in pages {
+            assert!(
+                upstream_answered_a_web_page(&response_headers(&page)),
+                "expected a web page for: {page:?}"
+            );
+        }
+    }
+
+    /// An API's answer keeps the nudge: JSON, plain text, no content type,
+    /// a media type that only starts like HTML, or a `cf-mitigated` with
+    /// another value.
+    #[test]
+    fn web_page_false_for_api_answers() {
+        let answers = [
+            vec![],
+            vec![("content-type", "application/json; charset=utf-8")],
+            vec![("content-type", "application/problem+json")],
+            vec![("content-type", "text/plain")],
+            vec![("content-type", "text/html-sandboxed")],
+            vec![
+                ("content-type", "application/json"),
+                ("cf-mitigated", "none"),
+            ],
+            vec![("cf-ray", "8f2b3c4d5e6f7a1b-SJC"), ("server", "cloudflare")],
+        ];
+        for answer in answers {
+            assert!(
+                !upstream_answered_a_web_page(&response_headers(&answer)),
+                "expected an API answer for: {answer:?}"
+            );
+        }
+    }
+
+    /// The reason names the token challenge first (it is what the client
+    /// acts on), then a web page, and is `None` when the nudge is right.
+    #[test]
+    fn kept_answer_names_the_reason() {
+        let mut challenge = www_auth(r#"Bearer realm="https://auth.docker.io/token""#);
+        challenge.append(
+            hyper::header::CONTENT_TYPE,
+            hyper::header::HeaderValue::from_static("text/html"),
+        );
+        assert_eq!(KeptAnswer::of(&challenge), Some(KeptAnswer::TokenChallenge));
+        assert_eq!(
+            KeptAnswer::of(&response_headers(&[("cf-mitigated", "challenge")])),
+            Some(KeptAnswer::WebPage)
+        );
+        assert_eq!(
+            KeptAnswer::of(&response_headers(&[("content-type", "application/json")])),
+            None
+        );
+    }
+
     #[test]
     fn param_is_url_realm_quoted_bare_and_case() {
         assert!(param_is_url_realm(r#"realm="https://x/token""#));
@@ -2652,10 +4110,13 @@ pub(crate) mod tests {
     pub(crate) fn permissive_rules() -> ResolvedRules {
         ResolvedRules {
             injection_rules: Vec::new(),
+            llm_fallbacks: Vec::new(),
             pending_injections: Vec::new(),
+            source_values: Vec::new(),
             policy_rules_v2: db::PolicyV2Rules::default(),
             reachable_apps: db::ReachableApps::default(),
-            access_restricted: None,
+            not_in_session: None,
+            withheld: Vec::new(),
             credential_unavailable: None,
             credential_skipped: false,
             intercept_token: None,
@@ -2734,11 +4195,10 @@ pub(crate) mod tests {
                     let proxy_ctx = ProxyContext {
                         workspace_id: Some("ws".into()),
                         organization_id: Some("org".into()),
-                        agent_id: Some("agent".into()),
-                        agent_name: None,
-                        agent_identifier: None,
-                        agent_token: "test-token".to_string(),
-                        vault_id: None,
+                        session_id: Some("session".into()),
+                        session_name: None,
+                        session_token: "test-token".to_string(),
+                        unclaimed_until_ms: None,
                     };
 
                     forward_request(
@@ -2752,6 +4212,7 @@ pub(crate) mod tests {
                         &proxy_ctx,
                         &approvals,
                         &engine,
+                        kept::from_a_tunnel(&host),
                     )
                     .await
                 }
@@ -2773,11 +4234,10 @@ pub(crate) mod tests {
         let ctx = ProxyContext {
             workspace_id: Some("ws".into()),
             organization_id: Some("org".into()),
-            agent_id: Some("agent".into()),
-            agent_name: None,
-            agent_identifier: None,
-            agent_token: "test-token".to_string(),
-            vault_id: None,
+            session_id: Some("session".into()),
+            session_name: None,
+            session_token: "test-token".to_string(),
+            unclaimed_until_ms: None,
         };
         let row = || {
             hooks::request_meta(&ctx, "api.github.com:443", "GET", "/repos/o/r", 200, 1)
@@ -2831,7 +4291,7 @@ pub(crate) mod tests {
     /// and this request went elsewhere.
     pub(crate) fn host_mismatch_rules() -> ResolvedRules {
         ResolvedRules {
-            host_mismatch: Some(vec![crate::connect::ConnectionChoice {
+            host_mismatch: Some(vec![crate::connect::ServiceChoice {
                 id: "conn_sf".to_string(),
                 label: Some("jane@acme.com".to_string()),
                 provider: "salesforce".to_string(),
@@ -2843,8 +4303,8 @@ pub(crate) mod tests {
     }
 
     /// An upstream 401 on a request that a recorded host mismatch explains
-    /// must come back as `connection_host_mismatch` (421) naming the bound
-    /// host — not as the generic `credential_not_found` the uncredentialed
+    /// must come back as `service_host_mismatch` (421) naming the bound
+    /// host, not as the generic `no_service` the uncredentialed
     /// 401 path would otherwise produce.
     #[tokio::test]
     async fn upstream_401_with_recorded_host_mismatch_becomes_421() {
@@ -2869,8 +4329,8 @@ pub(crate) mod tests {
             Some("false")
         );
         let json: serde_json::Value = response.json().await.expect("json body");
-        assert_eq!(json["error"], "connection_host_mismatch");
-        assert_eq!(json["connections"][0]["host"], "acme.my.salesforce.com");
+        assert_eq!(json["error"], "service_host_mismatch");
+        assert_eq!(json["services"][0]["host"], "acme.my.salesforce.com");
         assert!(json["message"]
             .as_str()
             .unwrap()
@@ -2878,14 +4338,14 @@ pub(crate) mod tests {
     }
 
     /// The guidance an uncredentialed auth failure on `host` + `path` gets
-    /// under `access_restricted`, as (error code, `manage_url`).
+    /// under `not_in_session`, as (error code, the service it names).
     async fn guidance_for(
-        access_restricted: Option<crate::connect::RestrictedCredential>,
+        not_in_session: Option<crate::connect::OutOfSession>,
         host: &str,
         path: &str,
     ) -> (String, Option<String>) {
         let rules = ResolvedRules {
-            access_restricted,
+            not_in_session,
             ..permissive_rules()
         };
         guidance_under(&rules, host, path).await
@@ -2897,180 +4357,260 @@ pub(crate) mod tests {
         host: &str,
         path: &str,
     ) -> (String, Option<String>) {
-        let ctx = ProxyContext {
+        let (error, resp) = auth_failure_guidance(
+            StatusCode::UNAUTHORIZED,
+            host,
+            path,
+            rules,
+            &session_ctx(),
+            true,
+        )
+        .expect("an uncredentialed auth failure always gets guidance here");
+        said(error, resp).await
+    }
+
+    /// The session every guidance test asks as.
+    fn session_ctx() -> ProxyContext {
+        ProxyContext {
             workspace_id: Some("ws".into()),
             organization_id: Some("org".into()),
-            agent_id: Some("ag".into()),
-            agent_name: Some("Bot".into()),
-            agent_identifier: None,
-            agent_token: "test-token".to_string(),
-            vault_id: None,
-        };
-        let (error, resp) =
-            auth_failure_guidance(StatusCode::UNAUTHORIZED, host, path, rules, &ctx, true)
-                .expect("an uncredentialed auth failure always gets guidance here");
+            session_id: Some("sess".into()),
+            session_name: Some("Bot".into()),
+            session_token: "test-token".to_string(),
+            unclaimed_until_ms: None,
+        }
+    }
+
+    /// What a guidance answer says, as (error code, the service it names).
+    /// The code returned beside it is the body's own.
+    async fn said(
+        error: &str,
+        resp: Response<hooks::ForwardResponseBody>,
+    ) -> (String, Option<String>) {
         let body = resp.into_body().collect().await.expect("body").to_bytes();
         let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
         assert_eq!(json["error"], error);
-        let manage_url = json["manage_url"].as_str().map(|url| {
-            url.strip_prefix(response::dashboard_url())
-                .expect("dashboard link")
-                .to_string()
-        });
-        (error.to_string(), manage_url)
+        let service_id = json["service_id"].as_str().map(str::to_string);
+        (error.to_string(), service_id)
     }
 
-    /// A granted secret whose value could not be produced answers
-    /// `credential_unavailable` on its kind's page. It ranks above
-    /// `access_restricted` (resolution never sets both, but the order must not
-    /// depend on that) and below a host mismatch, which names a URL problem
-    /// the agent can fix itself.
+    /// The address form's refusal under `rules`, as (status, the decision
+    /// it is marked with, error code, the service it names).
+    async fn refusal_under(
+        rules: &ResolvedRules,
+        host: &str,
+        path: &str,
+    ) -> (StatusCode, String, String, Option<String>) {
+        let (error, resp) = no_credential_refusal(host, path, rules, &session_ctx());
+        let status = resp.status();
+        let decision = resp.headers()[response::DECISION_HEADER]
+            .to_str()
+            .expect("a decision in ascii")
+            .to_string();
+        let (error, service_id) = said(error, resp).await;
+        (status, decision, error, service_id)
+    }
+
+    /// The address form sends nothing it adds no credential to, and says
+    /// why as an upstream's refusal of the same request is answered: the
+    /// service the session was not given, the one a permission withholds,
+    /// the host a service is bound to. Only when the vault has nothing for
+    /// the host is it `no_service`, on a host no app is known for too.
     #[tokio::test]
-    async fn auth_failure_guidance_puts_an_unreadable_grant_before_a_missing_one() {
-        use crate::connect::{RestrictedCredential, SecretKind};
+    async fn no_credential_refusal_says_what_the_vault_has_for_the_host() {
+        use crate::connect::{OutOfSession, Withheld, Withholding};
+        let refused = |status: StatusCode, decision: &str, error: &str, id: Option<&str>| {
+            (
+                status,
+                decision.to_string(),
+                error.to_string(),
+                id.map(str::to_string),
+            )
+        };
+        let forbidden = |error, id| refused(StatusCode::FORBIDDEN, "no_credential", error, id);
+
+        let not_given = ResolvedRules {
+            not_in_session: Some(OutOfSession::Secret("sec_other".into())),
+            ..permissive_rules()
+        };
+        assert_eq!(
+            refusal_under(&not_given, "api.internal.example", "/v1").await,
+            forbidden("not_in_session", Some("sec_other"))
+        );
+
+        for (why, code) in [
+            (Withholding::NotSet, "permission_not_set"),
+            (Withholding::Never, "permission_never"),
+        ] {
+            let withheld = ResolvedRules {
+                withheld: vec![Withheld {
+                    service_id: "conn_resend".into(),
+                    provider: Some("resend".into()),
+                    why,
+                }],
+                ..permissive_rules()
+            };
+            assert_eq!(
+                refusal_under(&withheld, "api.resend.com", "/emails").await,
+                forbidden(code, Some("conn_resend"))
+            );
+        }
+
         let unreadable = ResolvedRules {
-            credential_unavailable: Some(SecretKind::LlmKey),
-            access_restricted: Some(RestrictedCredential::Secret(SecretKind::LlmKey)),
+            credential_unavailable: Some("sec_held".into()),
+            ..permissive_rules()
+        };
+        assert_eq!(
+            refusal_under(&unreadable, "api.internal.example", "/v1").await,
+            forbidden("credential_unavailable", Some("sec_held"))
+        );
+
+        assert_eq!(
+            refusal_under(
+                &host_mismatch_rules(),
+                "login.salesforce.com",
+                "/services/data/"
+            )
+            .await,
+            refused(
+                StatusCode::MISDIRECTED_REQUEST,
+                "destination_refused",
+                "service_host_mismatch",
+                None
+            )
+        );
+
+        for host in ["api.resend.com", "api.internal.example"] {
+            assert_eq!(
+                refusal_under(&permissive_rules(), host, "/v1").await,
+                forbidden("no_service", None)
+            );
+        }
+    }
+
+    /// A secret of the session whose value could not be produced answers
+    /// `credential_unavailable`, naming it. It ranks above `not_in_session`
+    /// (resolution never sets both, but the order must not depend on that)
+    /// and below a host mismatch, which names a URL problem the agent can
+    /// fix itself.
+    #[tokio::test]
+    async fn auth_failure_guidance_puts_an_unreadable_key_before_a_missing_one() {
+        use crate::connect::OutOfSession;
+        let unreadable = ResolvedRules {
+            credential_unavailable: Some("sec_held".into()),
+            not_in_session: Some(OutOfSession::Secret("sec_other".into())),
             ..permissive_rules()
         };
         assert_eq!(
             guidance_under(&unreadable, "api.anthropic.com", "/v1/messages").await,
-            (
-                "credential_unavailable".into(),
-                Some("/w/ws/agents/ag/models".into())
-            )
-        );
-        let custom = ResolvedRules {
-            credential_unavailable: Some(SecretKind::Custom),
-            ..permissive_rules()
-        };
-        assert_eq!(
-            guidance_under(&custom, "api.unknown-service.test", "/v1").await,
-            (
-                "credential_unavailable".into(),
-                Some("/w/ws/agents/ag/connections?tab=custom".into())
-            )
+            ("credential_unavailable".into(), Some("sec_held".into()))
         );
         let mismatch = ResolvedRules {
-            credential_unavailable: Some(SecretKind::Custom),
+            credential_unavailable: Some("sec_held".into()),
             ..host_mismatch_rules()
         };
         assert_eq!(
             guidance_under(&mismatch, "login.salesforce.com", "/services/data/")
                 .await
                 .0,
-            "connection_host_mismatch"
+            "service_host_mismatch"
         );
     }
 
     /// The decision order, shared by the 401/403 and auth-shaped 400 paths:
-    /// an ungranted secret first, then an inactive account of THIS request's
-    /// app, else "connect it". Accounts of another app on a shared host, or an
-    /// app with every account granted or waiting on a reconnect, never turn a
-    /// "connect" into a "switch it on".
+    /// a secret the session lacks first, then an account of THIS request's
+    /// app, else `no_service`. Accounts of another app on a shared host, or
+    /// an app whose every account is usable or waiting on a reconnect, never
+    /// turn a `no_service` into a `not_in_session`.
     #[tokio::test]
-    async fn auth_failure_guidance_offers_the_switch_only_for_the_requested_app() {
-        use crate::connect::{InactiveApp, RestrictedCredential, SecretKind};
-        let inactive = |provider: &str| {
-            Some(RestrictedCredential::AppConnections(vec![InactiveApp {
+    async fn auth_failure_guidance_names_a_service_only_for_the_requested_app() {
+        use crate::connect::{OutOfSession, UnlistedApp};
+        let unlisted = |provider: &str| {
+            Some(OutOfSession::AppConnections(vec![UnlistedApp {
                 provider: provider.to_string(),
-                shared_by_organization: true,
+                service_id: format!("conn_{provider}"),
             }]))
         };
         let gmail = ("www.googleapis.com", "/gmail/v1/users/me/messages");
 
         assert_eq!(
-            guidance_for(inactive("resend"), "api.resend.com", "/emails").await,
-            (
-                "access_restricted".into(),
-                Some("/w/ws/agents/ag/connections?attach=resend".into())
-            )
+            guidance_for(unlisted("resend"), "api.resend.com", "/emails").await,
+            ("not_in_session".into(), Some("conn_resend".into()))
         );
         assert_eq!(
-            guidance_for(inactive("gmail"), gmail.0, gmail.1).await,
-            (
-                "access_restricted".into(),
-                Some("/w/ws/agents/ag/connections?attach=gmail".into())
-            )
+            guidance_for(unlisted("gmail"), gmail.0, gmail.1).await,
+            ("not_in_session".into(), Some("conn_gmail".into()))
         );
         // A Calendar account does not answer for a Gmail request.
         assert_eq!(
-            guidance_for(inactive("google-calendar"), gmail.0, gmail.1).await,
-            ("app_not_connected".into(), None)
+            guidance_for(unlisted("google-calendar"), gmail.0, gmail.1).await,
+            ("no_service".into(), None)
         );
-        // Accounts exist, but none can simply be switched on.
+        // Accounts exist, but none can simply be asked for.
         assert_eq!(
             guidance_for(
-                Some(RestrictedCredential::AppConnections(Vec::new())),
+                Some(OutOfSession::AppConnections(Vec::new())),
                 "api.resend.com",
                 "/emails"
             )
             .await,
-            ("app_not_connected".into(), None)
+            ("no_service".into(), None)
         );
         assert_eq!(
             guidance_for(None, "api.resend.com", "/emails").await,
-            ("app_not_connected".into(), None)
+            ("no_service".into(), None)
         );
-        // An ungranted secret keeps its own page, wherever the host belongs.
+        // A secret is named, wherever the host belongs.
         assert_eq!(
             guidance_for(
-                Some(RestrictedCredential::Secret(SecretKind::Custom)),
+                Some(OutOfSession::Secret("sec_1".into())),
                 "api.resend.com",
                 "/emails"
             )
             .await,
-            (
-                "access_restricted".into(),
-                Some("/w/ws/agents/ag/connections?tab=custom".into())
-            )
+            ("not_in_session".into(), Some("sec_1".into()))
         );
         assert_eq!(
             guidance_for(None, "api.unknown-service.test", "/v1").await,
-            ("credential_not_found".into(), None)
+            ("no_service".into(), None)
         );
     }
 
-    /// The "connect it" link names the session's agent, id included, so the
-    /// account the user connects through it lands on for that agent; a
-    /// session without an agent mints the plain workspace link.
+    /// A withheld service answers only after `not_in_session` finds
+    /// nothing, and before `no_service`, with the code of its own state.
     #[tokio::test]
-    async fn auth_failure_guidance_connect_link_names_the_sessions_agent() {
-        let connect_url = |agent: Option<(&str, &str)>| {
-            let ctx = ProxyContext {
-                workspace_id: Some("ws".into()),
-                organization_id: Some("org".into()),
-                agent_id: agent.map(|(id, _)| id.to_string()),
-                agent_name: agent.map(|(_, name)| name.to_string()),
-                agent_identifier: None,
-                agent_token: "test-token".to_string(),
-                vault_id: None,
-            };
-            let (_, resp) = auth_failure_guidance(
-                StatusCode::UNAUTHORIZED,
-                "api.resend.com",
-                "/emails",
-                &permissive_rules(),
-                &ctx,
-                true,
-            )
-            .expect("a known app host always gets guidance");
-            async move {
-                let body = resp.into_body().collect().await.expect("body").to_bytes();
-                let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
-                json["connect_url"]
-                    .as_str()
-                    .and_then(|url| url.strip_prefix(response::dashboard_url()))
-                    .expect("dashboard connect link")
-                    .to_string()
-            }
+    async fn auth_failure_guidance_names_a_listed_service_its_permission_withholds() {
+        use crate::connect::{OutOfSession, Withheld, Withholding};
+        let resend = |why| {
+            vec![Withheld {
+                service_id: "conn_resend".into(),
+                provider: Some("resend".into()),
+                why,
+            }]
         };
-
+        for (why, code) in [
+            (Withholding::NotSet, "permission_not_set"),
+            (Withholding::Never, "permission_never"),
+        ] {
+            let rules = ResolvedRules {
+                withheld: resend(why),
+                ..permissive_rules()
+            };
+            assert_eq!(
+                guidance_under(&rules, "api.resend.com", "/emails").await,
+                (code.into(), Some("conn_resend".into()))
+            );
+        }
+        // A service the session does not list is the one to ask for first.
+        let rules = ResolvedRules {
+            not_in_session: Some(OutOfSession::Secret("sec_other".into())),
+            withheld: resend(Withholding::NotSet),
+            ..permissive_rules()
+        };
         assert_eq!(
-            connect_url(Some(("ag-1", "Mail Bot"))).await,
-            "/w/ws/connections?connect=resend&source=agent&agent_name=Mail%20Bot&agent_id=ag%2D1"
+            guidance_under(&rules, "api.resend.com", "/emails").await,
+            ("not_in_session".into(), Some("sec_other".into()))
         );
-        assert_eq!(connect_url(None).await, "/w/ws/connections?connect=resend");
     }
 
     /// An unknown host whose upstream offers its own token challenge keeps
@@ -3080,11 +4620,10 @@ pub(crate) mod tests {
         let ctx = ProxyContext {
             workspace_id: None,
             organization_id: None,
-            agent_id: None,
-            agent_name: None,
-            agent_identifier: None,
-            agent_token: "test-token".to_string(),
-            vault_id: None,
+            session_id: None,
+            session_name: None,
+            session_token: "test-token".to_string(),
+            unclaimed_until_ms: None,
         };
         let rules = permissive_rules();
         assert!(auth_failure_guidance(
@@ -3338,6 +4877,77 @@ pub(crate) mod tests {
         );
     }
 
+    /// What a test's stored AWS credential holds in every field.
+    pub(crate) const AWS_CANARY: &str = "AWS-CANARY-SECRET";
+
+    /// Rules that inject every field of a stored `provider` credential (`aws`
+    /// or `aws-role`) as its service does, with `finalizer` as the signer the
+    /// request resolved to. Shared with the WebSocket lane's tests.
+    pub(crate) fn aws_credential_rules(
+        provider: &str,
+        finalizer: Option<apps::RequestFinalizer>,
+    ) -> ResolvedRules {
+        ResolvedRules {
+            injection_rules: vec![inject::InjectionRule {
+                path_pattern: "*".to_string(),
+                injections: apps::credential_headers(provider)
+                    .iter()
+                    .map(|header| inject::Injection::SetHeader {
+                        name: header.header_name.to_string(),
+                        value: AWS_CANARY.to_string().into(),
+                    })
+                    .collect(),
+                secret: None,
+                llm: None,
+                service: None,
+                allow_plain_http: false,
+            }],
+            finalizer,
+            ..permissive_rules()
+        }
+    }
+
+    /// A stored AWS credential whose headers outlive signing is never sent:
+    /// one the signer cannot read whole (no key id, so it signs nothing), and
+    /// one on a request no signer serves. Either would hand the upstream the
+    /// secret key in the gateway's own header. The gateway answers it
+    /// `resolution_failed` itself, and nothing is dialed.
+    #[tokio::test]
+    async fn an_aws_credential_left_unsigned_is_never_sent() {
+        pin_test_header_timeout();
+        let cases: [fn() -> ResolvedRules; 2] = [
+            || {
+                let mut rules = aws_credential_rules("aws", Some(apps::RequestFinalizer::AwsSigV4));
+                rules.injection_rules[0].injections.retain(|injection| {
+                    !matches!(injection, inject::Injection::SetHeader { name, .. }
+                        if name == "x-onecli-aws-access-key-id")
+                });
+                rules
+            },
+            || aws_credential_rules("aws", None),
+        ];
+        for rules in cases {
+            let (upstream_addr, accepts) = silent_upstream();
+            let gateway_addr = gateway_serving_one_request_with(upstream_addr, rules).await;
+
+            let response = reqwest::Client::new()
+                .get(format!("http://{gateway_addr}/"))
+                .send()
+                .await
+                .expect("the gateway answered");
+
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            let body = response.text().await.expect("body");
+            assert!(body.contains("\"resolution_failed\""), "{body}");
+            assert!(!body.contains(AWS_CANARY), "{body}");
+            assert_eq!(
+                accepts.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "the upstream was dialed"
+            );
+        }
+    }
+
     /// A failed send is logged by mitm.rs as `error = ?e`. reqwest's own
     /// message ends with the upstream URL, which carries any injected query
     /// credential, so neither the raw query nor the URL may be in it.
@@ -3370,7 +4980,7 @@ pub(crate) mod tests {
     // ── A send that never reaches the upstream ──────────────────────────────
 
     /// A port nothing listens on: the dial is refused at once.
-    fn closed_port() -> std::net::SocketAddr {
+    pub(crate) fn closed_port() -> std::net::SocketAddr {
         std::net::TcpListener::bind("127.0.0.1:0")
             .expect("bind")
             .local_addr()
@@ -3403,6 +5013,59 @@ pub(crate) mod tests {
         assert_unreachable(status, &body, "127.0.0.1");
     }
 
+    /// An upstream that takes the connection and drops it: at once, or with
+    /// the gateway's ClientHello arrived and unread, which the kernel turns
+    /// into a reset.
+    pub(crate) fn upstream_closing_in_the_handshake(
+        with_the_hello_unread: bool,
+    ) -> std::net::SocketAddr {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                if with_the_hello_unread {
+                    let _ = stream.peek(&mut [0u8; 1]);
+                }
+            }
+        });
+        addr
+    }
+
+    /// The message of the 502 that answers an `https` request to `upstream`.
+    async fn unreachable_message(upstream: std::net::SocketAddr) -> String {
+        pin_test_header_timeout();
+        ca::install_crypto_provider();
+        let gateway =
+            gateway_serving_one_request_to(upstream.to_string(), "https", permissive_rules).await;
+        let (status, body) = answer_of(gateway).await;
+        assert_unreachable(status, &body, "127.0.0.1");
+        body["message"].as_str().expect("a message").to_owned()
+    }
+
+    #[tokio::test]
+    async fn an_upstream_that_closes_in_the_tls_handshake_is_not_called_a_bad_hostname() {
+        for with_the_hello_unread in [false, true] {
+            let upstream = upstream_closing_in_the_handshake(with_the_hello_unread);
+            let message = unreachable_message(upstream).await;
+            assert!(message.contains("during the TLS handshake"), "{message}");
+            assert!(!message.contains("may not exist"), "{message}");
+        }
+
+        // A dial that is refused never reached a handshake.
+        let message = unreachable_message(closed_port()).await;
+        assert!(message.contains("may not exist"), "{message}");
+    }
+
+    /// Behind an environment proxy the gateway dials the proxy, and a close
+    /// may be the proxy's own, so the host is not said to have been reached.
+    #[tokio::test]
+    async fn behind_a_proxy_a_closed_handshake_is_not_pinned_on_the_host() {
+        let _proxy = BehindEnvProxy::enter();
+        let message = unreachable_message(upstream_closing_in_the_handshake(true)).await;
+        assert!(message.contains("may not exist"), "{message}");
+    }
+
     #[tokio::test]
     async fn a_name_that_does_not_resolve_is_a_typed_502() {
         pin_test_header_timeout();
@@ -3427,7 +5090,7 @@ pub(crate) mod tests {
         let gateway = gateway_serving_one_request_with(closed_port(), host_mismatch_rules).await;
         let (status, body) = answer_of(gateway).await;
         assert_eq!(status, StatusCode::MISDIRECTED_REQUEST);
-        assert_eq!(body["error"], "connection_host_mismatch");
+        assert_eq!(body["error"], "service_host_mismatch");
     }
 
     /// A commit whose body cannot be read whole is refused, never sent with
@@ -3450,11 +5113,10 @@ pub(crate) mod tests {
                 let proxy_ctx = ProxyContext {
                     workspace_id: Some("ws".into()),
                     organization_id: Some("org".into()),
-                    agent_id: Some("agent".into()),
-                    agent_name: Some("bot".into()),
-                    agent_identifier: None,
-                    agent_token: "test-token".to_string(),
-                    vault_id: None,
+                    session_id: Some("session".into()),
+                    session_name: Some("bot".into()),
+                    session_token: "test-token".to_string(),
+                    unclaimed_until_ms: None,
                 };
                 let host = format!("api.github.com:{}", upstream.port());
                 forward_request(
@@ -3471,6 +5133,7 @@ pub(crate) mod tests {
                     &proxy_ctx,
                     &approval::in_memory(),
                     &crate::connect::PolicyEngine::test_stub(),
+                    kept::from_a_tunnel(&host),
                 )
                 .await
             });
@@ -3615,11 +5278,10 @@ pub(crate) mod tests {
                 let proxy_ctx = ProxyContext {
                     workspace_id: Some("ws".into()),
                     organization_id: Some("org".into()),
-                    agent_id: Some("agent".into()),
-                    agent_name: None,
-                    agent_identifier: None,
-                    agent_token: "test-token".to_string(),
-                    vault_id: None,
+                    session_id: Some("session".into()),
+                    session_name: None,
+                    session_token: "test-token".to_string(),
+                    unclaimed_until_ms: None,
                 };
                 forward_request(
                     req,
@@ -3635,6 +5297,7 @@ pub(crate) mod tests {
                     &proxy_ctx,
                     &approvals,
                     &engine,
+                    kept::from_a_tunnel(host),
                 )
                 .await
             });
@@ -3661,10 +5324,10 @@ pub(crate) mod tests {
             Some("false"),
             "the same request to the same host cannot succeed",
         );
-        assert_eq!(body["error"], "connection_host_mismatch");
+        assert_eq!(body["error"], "service_host_mismatch");
         assert_eq!(body["requested_host"], requested);
         assert_eq!(body["provider"], "salesforce");
-        assert_eq!(body["connections"][0]["host"], "acme.my.salesforce.com");
+        assert_eq!(body["services"][0]["host"], "acme.my.salesforce.com");
         assert!(
             body["message"]
                 .as_str()
@@ -3746,11 +5409,10 @@ pub(crate) mod tests {
         let ctx = ProxyContext {
             workspace_id: Some("ws".into()),
             organization_id: Some("org".into()),
-            agent_id: Some("agent".into()),
-            agent_name: None,
-            agent_identifier: None,
-            agent_token: "test-token".to_string(),
-            vault_id: None,
+            session_id: Some("session".into()),
+            session_name: None,
+            session_token: "test-token".to_string(),
+            unclaimed_until_ms: None,
         };
         let host = "your-domain.my.salesforce.com";
         let timed_out =
@@ -3760,6 +5422,7 @@ pub(crate) mod tests {
         let not_allowed =
             crate::egress::GuardRefusal::NotAllowed(crate::egress::DestinationNotAllowed {
                 host: host.to_string(),
+                own_store: false,
             });
         let answer = |rules: &ResolvedRules, refusal: &crate::egress::GuardRefusal| {
             mismatch_for_timed_out_lookup(
@@ -3825,7 +5488,8 @@ pub(crate) mod tests {
                     value: "Bearer test-token".to_string().into(),
                 }],
                 secret: None,
-                item: None,
+                llm: None,
+                service: None,
                 allow_plain_http: false,
             }],
             winning_connection_id: Some("conn_gh".into()),
@@ -3862,11 +5526,10 @@ pub(crate) mod tests {
                 let proxy_ctx = ProxyContext {
                     workspace_id: Some("ws_1".into()),
                     organization_id: Some("org_1".into()),
-                    agent_id: Some("agent_1".into()),
-                    agent_name: None,
-                    agent_identifier: None,
-                    agent_token: "test-token".to_string(),
-                    vault_id: None,
+                    session_id: Some("session_1".into()),
+                    session_name: None,
+                    session_token: "test-token".to_string(),
+                    unclaimed_until_ms: None,
                 };
                 let host = format!("api.github.com:{}", upstream.port());
                 forward_request(
@@ -3884,6 +5547,7 @@ pub(crate) mod tests {
                     &proxy_ctx,
                     &approvals,
                     &engine,
+                    kept::from_a_tunnel(&host),
                 )
                 .await
             });
@@ -3920,11 +5584,8 @@ pub(crate) mod tests {
         assert_eq!(json["error"], "github_org_access_required");
         assert_eq!(json["org"], "acme");
         assert_eq!(json["reason"], "sso_required");
-        let url = json["connect_url"].as_str().expect("connect_url");
-        assert!(
-            url.ends_with("/w/ws_1/connections/apps/github?org_access=acme"),
-            "{url}"
-        );
+        let url = json["url"].as_str().expect("url");
+        assert!(url.ends_with("/v/ws_1?add=github&org_access=acme"), "{url}");
         // GitHub's own (per-call) SSO link never reaches the agent.
         assert!(!json.to_string().contains("authorization_request"));
     }
@@ -4099,6 +5760,27 @@ pub(crate) mod tests {
         }
     }
 
+    /// The session of a metered test request.
+    const SESSION: &str = "session_1";
+    /// Its token, in the shape the connect cache binds an answer to.
+    const SESSION_TOKEN: &str = "oc_agent_aaaaaaaaaaaa_0000000000000000000000000000000000000000000";
+
+    /// These tests have no database behind them: an approved request is
+    /// released. What the real check decides is tested beside it, in
+    /// `connect`.
+    struct AlwaysGo;
+
+    #[async_trait::async_trait]
+    impl crate::connect::ReleaseCheck for AlwaysGo {
+        async fn release(
+            &self,
+            _engine: &crate::connect::PolicyEngine,
+            _held: &crate::connect::HeldRequest<'_>,
+        ) -> crate::connect::Release {
+            crate::connect::Release::Go
+        }
+    }
+
     /// [`github_gateway`] with the usage meter chosen by the test.
     async fn metered_gateway(
         upstream: std::net::SocketAddr,
@@ -4113,6 +5795,20 @@ pub(crate) mod tests {
     async fn metered_gateway_with_approvals(
         upstream: std::net::SocketAddr,
         rules: fn() -> ResolvedRules,
+        meter: Arc<TestMeter>,
+        approvals: Arc<dyn ApprovalStore>,
+    ) -> std::net::SocketAddr {
+        changed_gateway(upstream, rules, rules, meter, approvals).await
+    }
+
+    /// [`metered_gateway_with_approvals`] whose session reads as `now` when
+    /// it is read again, as a move to the next LLM key does
+    /// (`llm_chain::held_now`): what a person changed while the first key
+    /// answered. The request itself goes with `rules`.
+    async fn changed_gateway(
+        upstream: std::net::SocketAddr,
+        rules: fn() -> ResolvedRules,
+        now: fn() -> ResolvedRules,
         meter: Arc<TestMeter>,
         approvals: Arc<dyn ApprovalStore>,
     ) -> std::net::SocketAddr {
@@ -4132,13 +5828,33 @@ pub(crate) mod tests {
                     let proxy_ctx = ProxyContext {
                         workspace_id: Some("ws_1".into()),
                         organization_id: Some("org_1".into()),
-                        agent_id: Some("agent_1".into()),
-                        agent_name: None,
-                        agent_identifier: None,
-                        agent_token: "test-token".to_string(),
-                        vault_id: Some("vault_1".into()),
+                        session_id: Some(SESSION.into()),
+                        session_name: None,
+                        session_token: SESSION_TOKEN.to_string(),
+                        unclaimed_until_ms: None,
                     };
                     let host = format!("api.github.com:{}", upstream.port());
+                    // The session as it resolves when it is read again,
+                    // where a move to the next LLM key reads it
+                    // (`llm_chain::held_now`).
+                    let resolved = now();
+                    crate::connect::seed_connect_cache(
+                        &*cache,
+                        "org_1",
+                        &crate::connect::connect_cache_key("org_1", "ws_1", SESSION, &host),
+                        SESSION_TOKEN,
+                        &crate::connect::ConnectResponse {
+                            injection_rules: resolved
+                                .injection_rules
+                                .iter()
+                                .chain(&resolved.llm_fallbacks)
+                                .cloned()
+                                .collect(),
+                            policy_rules_v2: resolved.policy_rules_v2,
+                            ..Default::default()
+                        },
+                    )
+                    .await;
                     forward_request_metered(
                         req,
                         &host,
@@ -4154,7 +5870,9 @@ pub(crate) mod tests {
                         &proxy_ctx,
                         &approvals,
                         &engine,
+                        kept::from_a_tunnel(&host),
                         &*meter,
+                        &AlwaysGo,
                     )
                     .await
                 }
@@ -4230,40 +5948,1597 @@ pub(crate) mod tests {
         assert!(delivered, "the approval reached the held request");
     }
 
+    // ── Calls that ask a person ─────────────────────────────────────────────
+
+    /// What an upstream was sent.
+    #[derive(Debug, Clone)]
+    struct Received {
+        method: String,
+        path: String,
+        headers: hyper::HeaderMap,
+        body: Vec<u8>,
+    }
+
+    type ReceivedLog = Arc<std::sync::Mutex<Vec<Received>>>;
+
+    /// An upstream that answers every request with `status` and `answer`,
+    /// and keeps what it was sent, each body read whole.
+    async fn recording_upstream(
+        status: u16,
+        answer: &'static str,
+    ) -> (std::net::SocketAddr, ReceivedLog) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind upstream");
+        let addr = listener.local_addr().expect("local addr");
+        let received = ReceivedLog::default();
+        let log = Arc::clone(&received);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let log = Arc::clone(&log);
+                tokio::spawn(async move {
+                    let service = hyper::service::service_fn(move |req: Request<Incoming>| {
+                        let log = Arc::clone(&log);
+                        async move {
+                            let (parts, body) = req.into_parts();
+                            let body = body.collect().await?.to_bytes().to_vec();
+                            log.lock().expect("upstream log").push(Received {
+                                method: parts.method.to_string(),
+                                path: parts
+                                    .uri
+                                    .path_and_query()
+                                    .map_or_else(String::new, ToString::to_string),
+                                headers: parts.headers,
+                                body,
+                            });
+                            let mut resp = Response::new(http_body_util::Full::new(
+                                Bytes::from_static(answer.as_bytes()),
+                            ));
+                            *resp.status_mut() = StatusCode::from_u16(status).expect("status");
+                            resp.headers_mut().insert(
+                                hyper::header::CONTENT_TYPE,
+                                hyper::header::HeaderValue::from_static("application/json"),
+                            );
+                            Ok::<_, hyper::Error>(resp)
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+        (addr, received)
+    }
+
+    /// An address nothing listens on: a dial to it is refused.
+    fn closed_upstream() -> std::net::SocketAddr {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.local_addr().expect("local addr")
+    }
+
+    /// One session's calls to `api.github.com` through the pipeline, as a
+    /// tunnel runs them, over a store and a meter the test holds.
+    struct Lane {
+        host: String,
+        client: reqwest::Client,
+        approvals: Arc<dyn ApprovalStore>,
+        engine: crate::connect::PolicyEngine,
+        cache: Arc<dyn CacheStore>,
+        meter: TestMeter,
+    }
+
+    impl Lane {
+        fn to(upstream: std::net::SocketAddr, meter: TestMeter) -> Arc<Self> {
+            Self::at("api.github.com", upstream, meter)
+        }
+
+        /// A lane to the host `name`, which the client resolves to
+        /// `upstream`.
+        fn at(name: &str, upstream: std::net::SocketAddr, meter: TestMeter) -> Arc<Self> {
+            Arc::new(Self {
+                host: format!("{name}:{}", upstream.port()),
+                client: reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .resolve(name, upstream)
+                    .build()
+                    .expect("client"),
+                approvals: approval::in_memory(),
+                engine: crate::connect::PolicyEngine::test_stub(),
+                cache: cache::in_memory(),
+                meter,
+            })
+        }
+
+        async fn pass<B: RequestBody>(
+            &self,
+            req: Request<B>,
+            rules: &ResolvedRules,
+            entry: kept::Entry<'_>,
+        ) -> Response<hooks::ForwardResponseBody> {
+            let proxy_ctx = ProxyContext {
+                workspace_id: Some("ws_1".into()),
+                organization_id: Some("org_1".into()),
+                session_id: Some(SESSION.into()),
+                session_name: None,
+                session_token: SESSION_TOKEN.to_string(),
+                unclaimed_until_ms: None,
+            };
+            forward_request_metered(
+                req,
+                &self.host,
+                &self.host,
+                "http",
+                self.client.clone(),
+                rules,
+                &*self.cache,
+                &proxy_ctx,
+                &self.approvals,
+                &self.engine,
+                entry,
+                &self.meter,
+                &AlwaysGo,
+            )
+            .await
+            .expect("the pipeline answered")
+        }
+
+        /// A request an agent makes, under `rules`.
+        async fn agent_under<B: RequestBody>(
+            &self,
+            rules: &ResolvedRules,
+            req: Request<B>,
+        ) -> Response<hooks::ForwardResponseBody> {
+            self.pass(req, rules, kept::from_a_tunnel(&self.host)).await
+        }
+
+        /// A request an agent makes, under a rule that asks a person first.
+        async fn agent<B: RequestBody>(
+            &self,
+            req: Request<B>,
+        ) -> Response<hooks::ForwardResponseBody> {
+            self.agent_under(&github_rules_held_for_approval(), req)
+                .await
+        }
+
+        /// [`agent`](Self::agent), on a connection whose proxy username
+        /// said its calls belong to `run` of a command.
+        async fn agent_running<B: RequestBody>(
+            &self,
+            run: &common::exec_run::ExecRun,
+            req: Request<B>,
+        ) -> Response<hooks::ForwardResponseBody> {
+            self.pass(
+                req,
+                &github_rules_held_for_approval(),
+                kept::from_a_tunnel_of(&self.host, Some(run)),
+            )
+            .await
+        }
+
+        /// A person approves the whole command of the waiting call `id`.
+        async fn approve_command(&self, id: &str) {
+            let card = self
+                .approvals
+                .get_pending("org_1", "ws_1", id)
+                .await
+                .expect("the call waits");
+            assert_eq!(
+                crate::command::approve(&*self.approvals, &card, "user_1").await,
+                crate::command::Approved::Stored
+            );
+        }
+
+        /// Take the kept call `id` as a person's approval does: claimed,
+        /// marked as sending, and opened. With the call in its sender's
+        /// hands, to end the send with.
+        async fn taken(&self, id: &str) -> (approval::kept::Claimed, kept::Call, kept::Approved) {
+            let store = &*self.approvals;
+            let claimed = kept::claim_waiting(store, "org_1", "ws_1", id)
+                .await
+                .expect("the call waits");
+            let sending = kept::mark_sending(store, claimed, Some("user_1".to_string()))
+                .await
+                .expect("marked");
+            let sealed = store.kept_call("org_1", "ws_1", id).await.expect("kept");
+            let call = kept::Slot::of(&sending.card)
+                .open_call(&self.engine.crypto, &sealed)
+                .await
+                .expect("the call opens");
+            let approved = kept::Approved::of(&sending.card, &call).expect("a kept call's card");
+            (sending, call, approved)
+        }
+
+        /// [`taken`](Self::taken), for a test that only sends the call.
+        async fn approved(&self, id: &str) -> (kept::Call, kept::Approved) {
+            let (_, call, approved) = self.taken(id).await;
+            (call, approved)
+        }
+
+        /// The kept call `id` sent as approved, under `rules`.
+        async fn send_approved(
+            &self,
+            call: &kept::Call,
+            approved: &kept::Approved,
+            rules: &ResolvedRules,
+        ) -> Response<hooks::ForwardResponseBody> {
+            self.pass(
+                call.request().expect("the call is a request"),
+                rules,
+                kept::Entry::Approved(approved),
+            )
+            .await
+        }
+
+        /// A person approves the kept call `id`: it is sent under `rules`,
+        /// and its answer is stored for its agent.
+        async fn approve(&self, id: &str, rules: &ResolvedRules) {
+            let (sending, call, approved) = self.taken(id).await;
+            let resp = self.send_approved(&call, &approved, rules).await;
+            let answer = kept::Answer::capture(&call, resp)
+                .await
+                .map_err(|e| anyhow::anyhow!(e.to_string()));
+            kept::end_send(
+                &*self.approvals,
+                &self.engine.crypto,
+                &sending,
+                &approved,
+                answer,
+            )
+            .await;
+        }
+
+        /// A request an agent makes once no rule asks a person about it.
+        async fn agent_unasked<B: RequestBody>(
+            &self,
+            req: Request<B>,
+        ) -> Response<hooks::ForwardResponseBody> {
+            self.agent_under(&github_oauth_rules(), req).await
+        }
+    }
+
+    /// A request that opens an issue with `body`, its length declared.
+    fn issue(body: impl Into<Bytes>) -> Request<http_body_util::Full<Bytes>> {
+        let body = body.into();
+        Request::builder()
+            .method("POST")
+            .uri("/repos/acme/api/issues")
+            .header("content-type", "application/json")
+            .header("content-length", body.len())
+            .body(http_body_util::Full::new(body))
+            .expect("request")
+    }
+
+    /// A request that lists issues: a read.
+    fn issues() -> Request<http_body_util::Full<Bytes>> {
+        Request::builder()
+            .method("GET")
+            .uri("/repos/acme/api/issues")
+            .body(http_body_util::Full::new(Bytes::new()))
+            .expect("request")
+    }
+
+    /// A request that opens an issue with a body of `len` bytes that comes
+    /// in pieces, its length not declared.
+    fn streamed_issue(len: usize) -> Request<impl RequestBody> {
+        let pieces: Vec<Result<hyper::body::Frame<Bytes>, std::convert::Infallible>> =
+            vec![b'x'; len]
+                .chunks(64 * 1024)
+                .map(|piece| Ok(hyper::body::Frame::data(Bytes::copy_from_slice(piece))))
+                .collect();
+        Request::builder()
+            .method("POST")
+            .uri("/repos/acme/api/issues")
+            .body(http_body_util::StreamBody::new(futures_util::stream::iter(
+                pieces,
+            )))
+            .expect("request")
+    }
+
+    /// One byte more than is kept: a call with this body is held instead.
+    fn too_large_to_keep() -> Vec<u8> {
+        vec![b'x'; kept::BODY_MAX + 1]
+    }
+
+    async fn answer_json(resp: Response<hooks::ForwardResponseBody>) -> serde_json::Value {
+        let body = resp.into_body().collect().await.expect("body").to_bytes();
+        serde_json::from_slice(&body).expect("a JSON answer")
+    }
+
+    /// The id a kept call was answered with.
+    fn pending_id(resp: &Response<hooks::ForwardResponseBody>) -> String {
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        resp.headers()[response::APPROVAL_ID_HEADER]
+            .to_str()
+            .expect("an id")
+            .to_string()
+    }
+
+    /// A call that asks a person is not held on its connection: it is
+    /// stored as it was sent, and its agent is answered at once with the
+    /// approval to wait on. Nothing is sent and nothing is metered.
+    #[tokio::test]
+    async fn a_call_that_asks_a_person_is_kept_and_answered_at_once() {
+        let (upstream, received) = recording_upstream(201, r#"{"number":7}"#).await;
+        let lane = Lane::to(upstream, TestMeter::default());
+
+        let resp = tokio::time::timeout(
+            Duration::from_secs(10),
+            lane.agent(issue(r#"{"title":"a"}"#)),
+        )
+        .await
+        .expect("answered without waiting for a person");
+        let id = pending_id(&resp);
+        assert_eq!(resp.headers()[response::DECISION_HEADER], "needs_approval");
+        let body = answer_json(resp).await;
+        assert_eq!(body["error"], response::ERROR_APPROVAL_PENDING);
+        assert_eq!(body["approval_id"], id.as_str());
+
+        assert!(received.lock().unwrap().is_empty(), "sent before approval");
+        assert_eq!(lane.meter.seen(), Vec::new(), "metered while it waits");
+
+        // Its card is a kept call's, with the time a kept call has.
+        let card = lane
+            .approvals
+            .get_pending("org_1", "ws_1", &id)
+            .await
+            .expect("its card is listed");
+        let state = card.kept.as_ref().expect("a kept call").state.clone();
+        assert_eq!(state, approval::kept::KeptState::Waiting);
+        assert_eq!(card.expires_at - card.created_at, approval::kept::KEEP_SECS);
+        // What is stored is the call as the agent sent it: no credential of
+        // the gateway's is in it.
+        let (call, _) = lane.approved(&id).await;
+        assert_eq!(call.door, kept::Door::Tunnel);
+        assert_eq!(call.authority, lane.host);
+        assert_eq!(
+            (call.method.as_str(), call.path.as_str()),
+            ("POST", "/repos/acme/api/issues")
+        );
+        assert_eq!(call.body, br#"{"title":"a"}"#);
+        assert!(call
+            .headers
+            .iter()
+            .all(|header| header.name != "authorization"));
+    }
+
+    /// An approved kept call goes out once, as it was sent, with the
+    /// credential injected now. It is metered then, and its own log row is
+    /// the one the pipeline closes.
+    #[tokio::test]
+    async fn an_approved_kept_call_goes_out_as_it_was_sent_and_is_metered_then() {
+        let (upstream, received) = recording_upstream(201, r#"{"number":7}"#).await;
+        let lane = Lane::to(upstream, TestMeter::default());
+        let id = pending_id(&lane.agent(issue(r#"{"title":"a"}"#)).await);
+
+        let (call, approved) = lane.approved(&id).await;
+        let resp = lane
+            .send_approved(&call, &approved, &github_rules_held_for_approval())
+            .await;
+
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert_eq!(answer_json(resp).await, serde_json::json!({ "number": 7 }));
+        let received = received.lock().unwrap().clone();
+        assert_eq!(received.len(), 1, "sent once");
+        assert_eq!(received[0].method, "POST");
+        assert_eq!(received[0].path, "/repos/acme/api/issues");
+        assert_eq!(received[0].body, br#"{"title":"a"}"#);
+        assert_eq!(received[0].headers["content-type"], "application/json");
+        assert_eq!(received[0].headers["authorization"], "Bearer test-token");
+
+        assert_eq!(approved.sent(), kept::Sent::Yes);
+        assert!(approved.logged(), "the pipeline closed its row");
+        let seen = lane.meter.seen();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(matches!(seen[0], Metered::Admit { .. }), "{seen:?}");
+        assert!(matches!(seen[1], Metered::Record(_)), "{seen:?}");
+        // The rule that asks did not stop it again: no second card.
+        assert_eq!(lane.approvals.list_pending("org_1", "ws_1").await.len(), 1);
+    }
+
+    /// A kept call goes out only with the services it was approved with: a
+    /// person never approves a call for one account and has it run with
+    /// another.
+    #[tokio::test]
+    async fn a_kept_call_approved_with_other_services_is_not_sent() {
+        let (upstream, received) = recording_upstream(201, "{}").await;
+        let lane = Lane::to(upstream, TestMeter::default());
+        let id = pending_id(&lane.agent(issue("{}")).await);
+
+        let (call, approved) = lane.approved(&id).await;
+        // By now the session's call would carry another connection.
+        let now = ResolvedRules {
+            winning_connection_id: Some("conn_other".into()),
+            ..github_rules_held_for_approval()
+        };
+        let resp = lane.send_approved(&call, &approved, &now).await;
+
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            answer_json(resp).await["error"],
+            response::ERROR_APPROVAL_NO_LONGER_VALID
+        );
+        assert!(received.lock().unwrap().is_empty(), "it was sent");
+        assert_eq!(approved.sent(), kept::Sent::No);
+        assert_eq!(lane.meter.seen(), Vec::new());
+    }
+
+    /// A rule that blocks a kept call by the time a person approves it
+    /// refuses it as it refuses any call. The row the call opened when it
+    /// was kept stays its sender's to close.
+    #[tokio::test]
+    async fn an_approved_kept_call_a_rule_now_blocks_is_refused_and_leaves_its_row_to_its_sender() {
+        let (upstream, received) = recording_upstream(201, "{}").await;
+        let lane = Lane::to(upstream, TestMeter::default());
+        let id = pending_id(&lane.agent(issue("{}")).await);
+
+        let (call, approved) = lane.approved(&id).await;
+        // By now the vault blocks the host.
+        let mut now = github_rules_held_for_approval();
+        now.policy_rules_v2.workspace = vec![host_rule("blocked", "block", false)];
+        let resp = lane.send_approved(&call, &approved, &now).await;
+
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body = answer_json(resp).await;
+        assert_eq!(body["error"], "blocked_by_policy");
+        assert_eq!(body["rule_name"], "blocked");
+        assert!(received.lock().unwrap().is_empty(), "it was sent");
+        assert_eq!(approved.sent(), kept::Sent::No);
+        assert!(!approved.logged(), "its row is its sender's to close");
+        assert_eq!(lane.meter.seen(), Vec::new());
+    }
+
+    /// A session's SDK that asks for its own token is answered at once with
+    /// its connection's token, and that call is never kept. So a kept call
+    /// that would be answered that way by the time a person approves it was
+    /// kept before its session had the connection. It is refused: a person
+    /// approved a call to the service, not this token, and the token would
+    /// be stored as the call's answer.
+    #[tokio::test]
+    async fn an_approved_kept_call_is_never_answered_with_a_connections_token() {
+        const TOKEN: &str = "ya29.the-connections-token";
+        let (upstream, received) = recording_upstream(400, "{}").await;
+        let lane = Lane::at("oauth2.googleapis.com", upstream, TestMeter::default());
+        let asks_first = || {
+            let mut rules = permissive_rules();
+            rules.policy_rules_v2.workspace =
+                vec![rule_on("oauth2.googleapis.com", "ask first", "allow", true)];
+            rules
+        };
+        let token_call = || {
+            let body = Bytes::from_static(b"grant_type=refresh_token&refresh_token=dummy");
+            Request::builder()
+                .method("POST")
+                .uri("/token")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .header("content-length", body.len())
+                .body(http_body_util::Full::new(body))
+                .expect("request")
+        };
+        let from_agent = || kept::from_a_tunnel(&lane.host);
+
+        // With no connection for the host it is a call like any other.
+        let kept = lane.pass(token_call(), &asks_first(), from_agent()).await;
+        let id = pending_id(&kept);
+        let (call, approved) = lane.approved(&id).await;
+
+        // By now the session has a connection whose token answers the call.
+        let with_connection = || {
+            let mut rules = asks_first();
+            rules.intercept_token = Some(crate::mitm::InterceptToken {
+                access_token: inject::Secret::new(TOKEN.to_string()),
+                expires_in: 3600,
+            });
+            rules
+        };
+        let resp = lane
+            .send_approved(&call, &approved, &with_connection())
+            .await;
+
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body = resp.into_body().collect().await.expect("body").to_bytes();
+        let text = String::from_utf8_lossy(&body);
+        assert!(!text.contains(TOKEN), "the token was given out: {text}");
+        let answer: serde_json::Value = serde_json::from_slice(&body).expect("a JSON answer");
+        assert_eq!(answer["error"], response::ERROR_APPROVAL_NO_LONGER_VALID);
+        assert!(received.lock().unwrap().is_empty(), "it was sent");
+        assert_eq!(approved.sent(), kept::Sent::No);
+        assert!(!approved.logged(), "its row is its sender's to close");
+
+        // The session's own call for its token is answered as before.
+        let live = lane
+            .pass(token_call(), &with_connection(), from_agent())
+            .await;
+        assert_eq!(live.status(), StatusCode::OK);
+        assert_eq!(answer_json(live).await["access_token"], TOKEN);
+    }
+
+    /// The same call sent again makes no second card. While a person has
+    /// not answered it is told so at once, under the same id. Once the call
+    /// was sent, it gets its answer.
+    #[tokio::test]
+    async fn the_same_call_again_is_the_kept_one_and_gets_its_answer() {
+        let (upstream, received) = recording_upstream(201, "{}").await;
+        let lane = Lane::to(upstream, TestMeter::default());
+        let id = pending_id(&lane.agent(issue(r#"{"title":"a"}"#)).await);
+
+        let again = tokio::time::timeout(
+            Duration::from_secs(1),
+            lane.agent(issue(r#"{"title":"a"}"#)),
+        )
+        .await
+        .expect("answered at once, not left waiting for a person");
+        assert_eq!(pending_id(&again), id);
+        assert_eq!(lane.approvals.list_pending("org_1", "ws_1").await.len(), 1);
+        assert!(received.lock().unwrap().is_empty(), "sent before approval");
+
+        // A person approves, and the call is sent and answered.
+        lane.approve(&id, &github_rules_held_for_approval()).await;
+
+        let resp = lane.agent(issue(r#"{"title":"a"}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert_eq!(resp.headers()[response::APPROVAL_ID_HEADER], id.as_str());
+        assert_eq!(resp.into_body().collect().await.unwrap().to_bytes(), "{}");
+        assert_eq!(received.lock().unwrap().len(), 1, "sent once");
+    }
+
+    /// A rule that asked may be changed while its call is kept (a person
+    /// turns it to allow, or chooses Always allow on the card). The same
+    /// call sent again then needs no approval, and it is still the kept
+    /// call: sent beside it, it would run twice.
+    #[tokio::test]
+    async fn a_call_no_rule_asks_about_any_more_is_still_the_kept_one() {
+        let (upstream, received) = recording_upstream(201, "{}").await;
+        let lane = Lane::to(upstream, TestMeter::default());
+        let id = pending_id(&lane.agent(issue(r#"{"title":"a"}"#)).await);
+
+        // The rule no longer asks, and nobody answered the card yet: the
+        // call still waits for that answer.
+        let waits = lane.agent_unasked(issue(r#"{"title":"a"}"#)).await;
+        assert_eq!(pending_id(&waits), id);
+        assert_eq!(
+            answer_json(waits).await["error"],
+            response::ERROR_APPROVAL_PENDING
+        );
+        assert!(received.lock().unwrap().is_empty(), "sent beside its card");
+        assert_eq!(lane.approvals.list_pending("org_1", "ws_1").await.len(), 1);
+
+        // A person approves: the kept call goes out, once.
+        lane.approve(&id, &github_oauth_rules()).await;
+        assert_eq!(received.lock().unwrap().len(), 1);
+
+        // Sent again, it gets that answer and is not sent a second time.
+        let resp = lane.agent_unasked(issue(r#"{"title":"a"}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert_eq!(resp.headers()[response::APPROVAL_ID_HEADER], id.as_str());
+        assert_eq!(received.lock().unwrap().len(), 1, "sent twice");
+
+        // Its answer collected, the same call is a new call: no rule asks,
+        // so it goes out.
+        let resp = lane.agent_unasked(issue(r#"{"title":"a"}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert!(!resp.headers().contains_key(response::APPROVAL_ID_HEADER));
+        assert_eq!(received.lock().unwrap().len(), 2);
+    }
+
+    /// A rule may change after a kept call went out: to a few calls a
+    /// minute, or to block. The same call again is still answered with what
+    /// became of the kept one, before any rule is asked. Told that it is
+    /// over a limit its own send used up, or blocked, its agent would take
+    /// a call that ran for one that did not, and send it again later.
+    #[tokio::test]
+    async fn a_kept_call_is_answered_as_it_stands_whatever_a_rule_says_now() {
+        let (upstream, received) = recording_upstream(201, "{}").await;
+        let lane = Lane::to(upstream, TestMeter::default());
+        // One call a minute, and the approved send is that one.
+        let mut one_a_minute = host_rule("one a minute", "allow", false);
+        one_a_minute.rate_limit = Some(1);
+        one_a_minute.rate_limit_window = Some("minute".to_string());
+        let mut limited = github_oauth_rules();
+        limited.policy_rules_v2.workspace = vec![one_a_minute];
+        let id = pending_id(&lane.agent(issue(r#"{"title":"a"}"#)).await);
+        lane.approve(&id, &limited).await;
+        assert_eq!(received.lock().unwrap().len(), 1);
+        // The send was counted: another call is over the limit.
+        let other = lane.agent_under(&limited, issue(r#"{"title":"b"}"#)).await;
+        assert_eq!(other.status(), StatusCode::TOO_MANY_REQUESTS);
+        // The same call again reads its answer, and uses none of the limit.
+        let resp = lane.agent_under(&limited, issue(r#"{"title":"a"}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert_eq!(resp.headers()[response::APPROVAL_ID_HEADER], id.as_str());
+        // Its answer collected, it is a new call, and the limit is its to
+        // meet.
+        let resp = lane.agent_under(&limited, issue(r#"{"title":"a"}"#)).await;
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // A rule that blocks: while the kept call waits, the same call
+        // again reads that it waits.
+        let mut blocked = github_oauth_rules();
+        blocked.policy_rules_v2.workspace = vec![host_rule("blocked", "block", false)];
+        let id = pending_id(&lane.agent(issue(r#"{"title":"c"}"#)).await);
+        let waits = lane.agent_under(&blocked, issue(r#"{"title":"c"}"#)).await;
+        assert_eq!(pending_id(&waits), id);
+        // Sent before the rule changed, it reads its answer.
+        lane.approve(&id, &github_rules_held_for_approval()).await;
+        let resp = lane.agent_under(&blocked, issue(r#"{"title":"c"}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert_eq!(resp.headers()[response::APPROVAL_ID_HEADER], id.as_str());
+        // Collected, it is a new call, and the rule blocks it.
+        let resp = lane.agent_under(&blocked, issue(r#"{"title":"c"}"#)).await;
+        assert_eq!(answer_json(resp).await["error"], "blocked_by_policy");
+        assert_eq!(received.lock().unwrap().len(), 2, "each kept call once");
+    }
+
+    /// Looking for a kept call reads the body before it is sent on. Another
+    /// call of the same session loses nothing by that, whatever its size
+    /// and whether or not it says its length.
+    #[tokio::test]
+    async fn another_call_of_a_session_with_a_kept_one_goes_out_whole() {
+        let (upstream, received) = recording_upstream(201, "{}").await;
+        let lane = Lane::to(upstream, TestMeter::default());
+        pending_id(&lane.agent(issue(r#"{"title":"a"}"#)).await);
+
+        for (what, len) in [
+            ("a small body", 2),
+            ("the largest body that is kept", kept::BODY_MAX),
+            ("a body larger than is kept", kept::BODY_MAX + 1),
+        ] {
+            let resp = lane.agent_unasked(streamed_issue(len)).await;
+            assert_eq!(resp.status(), StatusCode::CREATED, "{what}");
+            assert!(
+                !resp.headers().contains_key(response::APPROVAL_ID_HEADER),
+                "{what}"
+            );
+            let sent = received.lock().unwrap().pop().expect("it was sent");
+            assert_eq!(sent.body, vec![b'x'; len], "{what}");
+        }
+        let resp = lane.agent_unasked(issue(r#"{"title":"b"}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let sent = received.lock().unwrap().pop().expect("it was sent");
+        assert_eq!(sent.body, br#"{"title":"b"}"#);
+        // The kept call still waits, untouched.
+        assert_eq!(lane.approvals.list_pending("org_1", "ws_1").await.len(), 1);
+    }
+
+    /// A call that names a waiting call of its session as replaced asks for
+    /// that call's cancel, and is kept whatever came of it. Here the cancel
+    /// cannot be recorded (the stub has no database), so the call it names
+    /// waits on beside it. The header is the gateway's own: it is not part
+    /// of the call. The cancel that is recorded is `kept`'s own test, and
+    /// the whole way is the e2e suite's.
+    #[tokio::test]
+    async fn a_call_whose_replace_cannot_be_recorded_is_kept_beside_the_one_it_names() {
+        let (upstream, _) = recording_upstream(201, "{}").await;
+        let lane = Lane::to(upstream, TestMeter::default());
+        let first = pending_id(&lane.agent(issue(r#"{"title":"a"}"#)).await);
+
+        let mut changed = issue(r#"{"title":"b"}"#);
+        changed.headers_mut().insert(
+            kept::REPLACES_HEADER,
+            hyper::header::HeaderValue::from_str(&first).unwrap(),
+        );
+        let second = pending_id(&lane.agent(changed).await);
+        assert_ne!(first, second);
+
+        let store = &*lane.approvals;
+        match kept::standing(store, "org_1", "ws_1", &first)
+            .await
+            .expect("the store answers")
+        {
+            Some(kept::Standing::Open(card)) => assert_eq!(card.id, first),
+            other => panic!("withdrawn with no record of it: {other:?}"),
+        }
+        let mut listed: Vec<String> = store
+            .list_pending("org_1", "ws_1")
+            .await
+            .into_iter()
+            .map(|card| card.id)
+            .collect();
+        listed.sort();
+        let mut both = vec![first.clone(), second.clone()];
+        both.sort();
+        assert_eq!(listed, both, "both wait for a person");
+        let (call, _) = lane.approved(&second).await;
+        assert!(call
+            .headers
+            .iter()
+            .all(|header| header.name != kept::REPLACES_HEADER));
+    }
+
+    /// A read that was approved and answered is answered from what was kept
+    /// every time it is sent again, whether a rule still asks or not: its
+    /// service sees it once. A tool that reads and then does more, each step
+    /// needing approval, gets past the read on every run.
+    ///
+    /// Its agent has the read sent anew by naming the answered call as
+    /// replaced. That needs no record (the stub has no database): the call
+    /// is then a new one, and waits for a person.
+    #[tokio::test]
+    async fn an_answered_read_is_read_again_until_a_call_replaces_it() {
+        let (upstream, received) = recording_upstream(200, r#"[{"number":1}]"#).await;
+        let lane = Lane::to(upstream, TestMeter::default());
+        let id = pending_id(&lane.agent(issues()).await);
+        lane.approve(&id, &github_oauth_rules()).await;
+
+        for _ in 0..2 {
+            for resp in [
+                lane.agent(issues()).await,
+                lane.agent_unasked(issues()).await,
+            ] {
+                assert_eq!(resp.status(), StatusCode::OK);
+                assert_eq!(resp.headers()[response::APPROVAL_ID_HEADER], id.as_str());
+                assert_eq!(
+                    answer_json(resp).await,
+                    serde_json::json!([{ "number": 1 }])
+                );
+            }
+        }
+        assert_eq!(
+            received.lock().unwrap().len(),
+            1,
+            "a kept read went out again"
+        );
+
+        let mut anew = issues();
+        anew.headers_mut().insert(
+            kept::REPLACES_HEADER,
+            hyper::header::HeaderValue::from_str(&id).unwrap(),
+        );
+        let second = pending_id(&lane.agent(anew).await);
+        assert_ne!(second, id);
+        assert_eq!(received.lock().unwrap().len(), 1, "sent before approval");
+        // The new call is the one a plain send finds now.
+        assert_eq!(pending_id(&lane.agent(issues()).await), second);
+    }
+
+    /// A body of exactly what is kept is kept, however it came in. One byte
+    /// more is held on its connection, and goes out whole when approved.
+    #[tokio::test]
+    async fn a_body_is_kept_up_to_the_cap_and_held_past_it() {
+        pin_test_header_timeout();
+        let (upstream, received) = recording_upstream(201, "{}").await;
+        let lane = Lane::to(upstream, TestMeter::default());
+
+        let id = pending_id(&lane.agent(streamed_issue(kept::BODY_MAX)).await);
+        let (call, _) = lane.approved(&id).await;
+        assert_eq!(call.body.len(), kept::BODY_MAX);
+
+        // Declared or not, a larger one waits on its connection.
+        let declared = issue(too_large_to_keep());
+        let held = [
+            tokio::spawn({
+                let lane = Arc::clone(&lane);
+                async move { lane.agent(declared).await }
+            }),
+            tokio::spawn({
+                let lane = Arc::clone(&lane);
+                async move { lane.agent(streamed_issue(kept::BODY_MAX + 1)).await }
+            }),
+        ];
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let ids = loop {
+            let held: Vec<String> = lane
+                .approvals
+                .list_pending("org_1", "ws_1")
+                .await
+                .into_iter()
+                .filter(|card| card.kept.is_none())
+                .map(|card| card.id)
+                .collect();
+            if held.len() == 2 {
+                break held;
+            }
+            assert!(std::time::Instant::now() < deadline, "not held: {held:?}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert!(received.lock().unwrap().is_empty(), "sent before approval");
+        for id in &ids {
+            approve(&lane.approvals, id).await;
+        }
+        for call in held {
+            let resp = tokio::time::timeout(Duration::from_secs(10), call)
+                .await
+                .expect("the approved call was answered")
+                .expect("task");
+            assert_eq!(resp.status(), StatusCode::CREATED);
+        }
+        let received = received.lock().unwrap().clone();
+        assert_eq!(received.len(), 2);
+        for sent in received {
+            assert_eq!(sent.body, too_large_to_keep(), "the body went out whole");
+        }
+    }
+
+    /// What cannot be kept: a call whose client cannot act on the answer
+    /// and sends again by itself (git, a model call), one whose answer
+    /// holds a secret, and one that declares more than is kept.
+    #[test]
+    fn what_can_be_kept() {
+        // A model provider's key, on a host of the operator's own.
+        let llm_key = [chained_key("key_1", 0)];
+        let kept = |method: &str, host: &str, path: &str, rules: &[inject::InjectionRule]| {
+            can_be_kept(
+                &method.parse().expect("method"),
+                path,
+                host,
+                host,
+                true,
+                rules,
+                &hyper::HeaderMap::new(),
+            )
+        };
+        let issues = "/repos/acme/api/issues";
+        assert!(kept("POST", "api.github.com", issues, &[]));
+        for (method, host, path, rules) in [
+            (
+                "POST",
+                "github.com",
+                "/acme/api.git/git-receive-pack",
+                &[][..],
+            ),
+            (
+                "GET",
+                "github.com",
+                "/acme/api.git/info/refs?service=git-upload-pack",
+                &[],
+            ),
+            (
+                "POST",
+                "github.com",
+                "/acme/api.git/info/lfs/objects/batch",
+                &[],
+            ),
+            ("POST", "api.anthropic.com", "/v1/messages", &[]),
+            ("POST", "llm.internal.example", "/v1/messages", &llm_key),
+            (
+                "GET",
+                "api.github.com",
+                "/repos/acme/api/secret-scanning/alerts",
+                &[],
+            ),
+        ] {
+            assert!(!kept(method, host, path, rules), "{method} {host}{path}");
+        }
+
+        // A declared length decides before a byte of the body is read.
+        let declaring = |len: usize| {
+            let mut headers = hyper::HeaderMap::new();
+            headers.insert(hyper::header::CONTENT_LENGTH, len.into());
+            can_be_kept(
+                &hyper::Method::POST,
+                issues,
+                "api.github.com",
+                "api.github.com",
+                true,
+                &[],
+                &headers,
+            )
+        };
+        assert!(declaring(kept::BODY_MAX));
+        assert!(!declaring(kept::BODY_MAX + 1));
+    }
+
+    /// Only a plain `false` asks for a call not to be kept.
+    #[test]
+    fn only_false_asks_for_a_call_not_to_be_kept() {
+        let asks = |value: &'static str| {
+            let mut headers = hyper::HeaderMap::new();
+            headers.insert(
+                kept::KEEP_HEADER,
+                hyper::header::HeaderValue::from_static(value),
+            );
+            kept::asks_not_to_be_kept(&headers)
+        };
+        assert!(asks("false"));
+        assert!(asks(" False "));
+        assert!(!asks("true"));
+        assert!(!asks(""));
+        assert!(!kept::asks_not_to_be_kept(&hyper::HeaderMap::new()));
+    }
+
+    /// A call whose agent asks for it not to be kept waits on its
+    /// connection. Approved, it goes out without that header, and its
+    /// answer comes back whole, though it is larger than a kept one may be.
+    #[tokio::test]
+    async fn a_call_that_asks_not_to_be_kept_waits_and_gets_its_answer_whole() {
+        pin_test_header_timeout();
+        // Lives as long as the test process: the upstream answers with it.
+        let large: &'static str = Box::leak("x".repeat(kept::BODY_MAX + 1).into_boxed_str());
+        let (upstream, received) = recording_upstream(200, large).await;
+        let lane = Lane::to(upstream, TestMeter::default());
+
+        let mut download = issue(r#"{"export":"all"}"#);
+        download.headers_mut().insert(
+            kept::KEEP_HEADER,
+            hyper::header::HeaderValue::from_static("false"),
+        );
+        let call = tokio::spawn({
+            let lane = Arc::clone(&lane);
+            async move { lane.agent(download).await }
+        });
+        let id = held_approval_id(&lane.approvals).await;
+        let listed = lane.approvals.list_pending("org_1", "ws_1").await;
+        assert!(listed[0].kept.is_none(), "kept against its agent's word");
+        assert!(received.lock().unwrap().is_empty(), "sent before approval");
+
+        approve(&lane.approvals, &id).await;
+        let resp = tokio::time::timeout(Duration::from_secs(10), call)
+            .await
+            .expect("the approved call was answered")
+            .expect("task");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.expect("body").to_bytes();
+        assert_eq!(body.len(), kept::BODY_MAX + 1, "the answer came whole");
+        let received = received.lock().unwrap().clone();
+        assert_eq!(received.len(), 1);
+        assert!(!received[0].headers.contains_key(kept::KEEP_HEADER));
+    }
+
+    /// An organization with no room left in the store keeps no more calls:
+    /// its next one waits on its connection, as a call that cannot be kept
+    /// does, and goes out when a person approves it.
+    #[tokio::test]
+    async fn a_call_its_organization_has_no_room_to_keep_waits_on_its_connection() {
+        pin_test_header_timeout();
+        let (upstream, received) = recording_upstream(201, "{}").await;
+        let lane = Lane::to(upstream, TestMeter::default());
+        for step in [1 << 20, 1 << 10, 1] {
+            while lane.approvals.take_room("org_1", step).await {}
+        }
+
+        let call = tokio::spawn({
+            let lane = Arc::clone(&lane);
+            async move { lane.agent(issue(r#"{"title":"a"}"#)).await }
+        });
+        let id = held_approval_id(&lane.approvals).await;
+        let listed = lane.approvals.list_pending("org_1", "ws_1").await;
+        assert!(listed[0].kept.is_none(), "kept with no room");
+        assert!(received.lock().unwrap().is_empty(), "sent before approval");
+
+        approve(&lane.approvals, &id).await;
+        let resp = tokio::time::timeout(Duration::from_secs(10), call)
+            .await
+            .expect("the approved call was answered")
+            .expect("task");
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert_eq!(received.lock().unwrap().len(), 1);
+    }
+
+    /// Asking for a call not to be kept does not make it a new call. While
+    /// the session has that very call kept, it is answered as the kept one:
+    /// no second card for a person to approve, and nothing sent beside it,
+    /// whether a rule still asks or not.
+    #[tokio::test]
+    async fn a_call_that_asks_not_to_be_kept_is_still_the_one_already_kept() {
+        let (upstream, received) = recording_upstream(201, "{}").await;
+        let lane = Lane::to(upstream, TestMeter::default());
+        let id = pending_id(&lane.agent(issue(r#"{"title":"a"}"#)).await);
+        let unkept = || {
+            let mut again = issue(r#"{"title":"a"}"#);
+            again.headers_mut().insert(
+                kept::KEEP_HEADER,
+                hyper::header::HeaderValue::from_static("false"),
+            );
+            again
+        };
+
+        // A rule still asks: the same id, and still one card.
+        let waits = lane.agent(unkept()).await;
+        assert_eq!(pending_id(&waits), id);
+        assert_eq!(lane.approvals.list_pending("org_1", "ws_1").await.len(), 1);
+        // No rule asks any more: the same id still, and nothing is sent.
+        let waits = lane.agent_unasked(unkept()).await;
+        assert_eq!(pending_id(&waits), id);
+        assert!(received.lock().unwrap().is_empty(), "sent beside its card");
+
+        // A person approves the kept call: it goes out once, and the call
+        // that asked not to be kept reads that answer.
+        lane.approve(&id, &github_oauth_rules()).await;
+        let resp = lane.agent_unasked(unkept()).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert_eq!(resp.headers()[response::APPROVAL_ID_HEADER], id.as_str());
+        assert_eq!(received.lock().unwrap().len(), 1, "sent twice");
+    }
+
+    /// The line every run below says.
+    const COMMAND_LINE: &str = "gh issue create --title a";
+
+    /// One run of [`COMMAND_LINE`], as `onecli exec` says it.
+    fn run_of_the_command(id: &str) -> common::exec_run::ExecRun {
+        use base64::Engine as _;
+        let line = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(COMMAND_LINE);
+        common::exec_run::ExecRun::read(id, &line).expect("a run")
+    }
+
+    /// A call of a command is kept with the command on its card. Approving
+    /// the command sends nothing. The command run again goes through, every
+    /// call of it, and the run after that asks again.
+    #[tokio::test]
+    async fn an_approved_command_lets_one_run_of_it_through() {
+        let (upstream, received) = recording_upstream(201, "{}").await;
+        let lane = Lane::to(upstream, TestMeter::default());
+        let (first, second, third) = (
+            run_of_the_command("run-number-one-1"),
+            run_of_the_command("run-number-two-2"),
+            run_of_the_command("run-number-three"),
+        );
+
+        let id = pending_id(&lane.agent_running(&first, issue(r#"{"title":"a"}"#)).await);
+        let card = lane.approvals.get_pending("org_1", "ws_1", &id).await;
+        let command = card.expect("a card").command.expect("its command");
+        assert_eq!(command.text, COMMAND_LINE);
+        assert_eq!(command.run, first.id);
+
+        lane.approve_command(&id).await;
+        assert!(received.lock().unwrap().is_empty(), "approving sent a call");
+        assert!(lane
+            .approvals
+            .list_pending("org_1", "ws_1")
+            .await
+            .is_empty());
+
+        // The command run again: the call that asked, another change and a
+        // read all go, and no card is made.
+        for req in [
+            issue(r#"{"title":"a"}"#),
+            issue(r#"{"title":"b"}"#),
+            issues(),
+        ] {
+            let resp = lane.agent_running(&second, req).await;
+            assert_eq!(resp.status(), StatusCode::CREATED);
+        }
+        assert_eq!(received.lock().unwrap().len(), 3);
+        assert!(lane
+            .approvals
+            .list_pending("org_1", "ws_1")
+            .await
+            .is_empty());
+
+        // Run once more, it asks again: the approval was for one run.
+        let again = lane.agent_running(&third, issue(r#"{"title":"a"}"#)).await;
+        assert_ne!(pending_id(&again), id);
+        // And the run that had it goes on.
+        let resp = lane.agent_running(&second, issue(r#"{"title":"c"}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert_eq!(received.lock().unwrap().len(), 4);
+    }
+
+    /// A command approved on a read may only read: its first change asks a
+    /// person, with a card of its own.
+    #[tokio::test]
+    async fn a_command_approved_on_a_read_asks_again_for_a_change() {
+        let (upstream, received) = recording_upstream(200, "[]").await;
+        let lane = Lane::to(upstream, TestMeter::default());
+        let (first, second) = (
+            run_of_the_command("run-number-one-1"),
+            run_of_the_command("run-number-two-2"),
+        );
+
+        let id = pending_id(&lane.agent_running(&first, issues()).await);
+        lane.approve_command(&id).await;
+
+        let read = lane.agent_running(&second, issues()).await;
+        assert_eq!(read.status(), StatusCode::OK);
+        let change = lane.agent_running(&second, issue(r#"{"title":"a"}"#)).await;
+        assert_ne!(pending_id(&change), id);
+        assert_eq!(received.lock().unwrap().len(), 1, "a change went out");
+    }
+
+    /// A command may send calls side by side, and one of them can be kept
+    /// just after a person approved the command on another. The command run
+    /// again sends that one too, and its card is gone. The same call of
+    /// another command has no pass: it waits as it did.
+    #[tokio::test]
+    async fn a_call_kept_just_after_its_command_was_approved_does_not_stop_the_next_run() {
+        let (upstream, received) = recording_upstream(201, "{}").await;
+        let lane = Lane::to(upstream, TestMeter::default());
+        let store = &lane.approvals;
+        let first = run_of_the_command("run-number-one-1");
+        let id = pending_id(&lane.agent_running(&first, issue(r#"{"title":"a"}"#)).await);
+        let beside = pending_id(&lane.agent_running(&first, issue(r#"{"title":"b"}"#)).await);
+        let card = store.get_pending("org_1", "ws_1", &beside).await;
+        let sealed = store.kept_call("org_1", "ws_1", &beside).await;
+        lane.approve_command(&id).await;
+        // The approval ended both. The second is stored once more, as a call
+        // that had looked for the pass before there was one is.
+        let late = PendingApproval {
+            id: "late".to_string(),
+            ..card.expect("a card")
+        };
+        store
+            .keep(&late, &sealed.expect("its call"))
+            .await
+            .expect("kept");
+
+        let other_line = {
+            use base64::Engine as _;
+            let line = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("gh issue list");
+            common::exec_run::ExecRun::read("run-of-another-1", &line).expect("a run")
+        };
+        let asked = lane
+            .agent_running(&other_line, issue(r#"{"title":"b"}"#))
+            .await;
+        assert_eq!(pending_id(&asked), "late");
+        assert!(received.lock().unwrap().is_empty());
+
+        let second = run_of_the_command("run-number-two-2");
+        for body in [r#"{"title":"a"}"#, r#"{"title":"b"}"#] {
+            let resp = lane.agent_running(&second, issue(body)).await;
+            assert_eq!(resp.status(), StatusCode::CREATED, "{body}");
+        }
+        assert_eq!(received.lock().unwrap().len(), 2);
+        assert!(store.list_pending("org_1", "ws_1").await.is_empty());
+    }
+
+    /// A clone that waits on its connection, approved with its command, is
+    /// approved for that run: the rest of it goes, and the next run of the
+    /// command asks again. Approved by itself, it lets the rest of the clone
+    /// go for a while, whichever run asks.
+    #[tokio::test]
+    async fn a_held_clone_approved_with_its_command_covers_that_run_only() {
+        pin_test_header_timeout();
+        for whole_command in [true, false] {
+            let (upstream, received) = recording_upstream(200, "refs").await;
+            let lane = Lane::to(upstream, TestMeter::default());
+            let clone = || {
+                Request::builder()
+                    .uri("/acme/api.git/info/refs?service=git-upload-pack")
+                    .header(kept::KEEP_HEADER, "false")
+                    .body(http_body_util::Full::new(Bytes::new()))
+                    .expect("request")
+            };
+            let run = run_of_the_command("run-number-one-1");
+            let call = tokio::spawn({
+                let (lane, run) = (Arc::clone(&lane), run.clone());
+                async move { lane.agent_running(&run, clone()).await }
+            });
+            let id = held_approval_id(&lane.approvals).await;
+            if whole_command {
+                lane.approve_command(&id).await;
+            } else {
+                approve(&lane.approvals, &id).await;
+            }
+            let resp = tokio::time::timeout(Duration::from_secs(10), call)
+                .await
+                .expect("the approved call was answered")
+                .expect("task");
+            assert_eq!(resp.status(), StatusCode::OK);
+            let rest = lane.agent_running(&run, clone()).await;
+            assert_eq!(rest.status(), StatusCode::OK);
+            assert_eq!(received.lock().unwrap().len(), 2);
+
+            let again = run_of_the_command("run-number-two-2");
+            let mut next = clone();
+            next.headers_mut().remove(kept::KEEP_HEADER);
+            let next = lane.agent_running(&again, next).await;
+            if whole_command {
+                assert_ne!(pending_id(&next), id);
+                assert_eq!(received.lock().unwrap().len(), 2);
+            } else {
+                assert_eq!(next.status(), StatusCode::OK);
+            }
+        }
+    }
+
+    /// A call with no command is not let through by another call's
+    /// command, and neither is the same command on a connection that says
+    /// no run.
+    #[tokio::test]
+    async fn an_approved_command_covers_no_call_that_says_no_run() {
+        let (upstream, received) = recording_upstream(201, "{}").await;
+        let lane = Lane::to(upstream, TestMeter::default());
+        let first = run_of_the_command("run-number-one-1");
+
+        let id = pending_id(&lane.agent_running(&first, issue(r#"{"title":"a"}"#)).await);
+        lane.approve_command(&id).await;
+
+        let plain = lane.agent(issue(r#"{"title":"a"}"#)).await;
+        let plain_id = pending_id(&plain);
+        assert_ne!(plain_id, id);
+        let card = lane.approvals.get_pending("org_1", "ws_1", &plain_id).await;
+        assert_eq!(card.expect("a card").command, None);
+        assert!(received.lock().unwrap().is_empty());
+    }
+
+    /// A call of a command that cannot be kept stops at once, as a kept
+    /// call does, with a card that has no call behind it. Sent again while
+    /// it waits, in any run, it is that card's call. Approving the command
+    /// sends nothing, and the command run again sends the call.
+    #[tokio::test]
+    async fn a_call_of_a_command_that_cannot_be_kept_stops_at_once_for_its_command() {
+        let (upstream, received) = recording_upstream(201, "{}").await;
+        let lane = Lane::to(upstream, TestMeter::default());
+        let (first, second) = (
+            run_of_the_command("run-number-one-1"),
+            run_of_the_command("run-number-two-2"),
+        );
+
+        let stopped = lane.agent_running(&first, issue(too_large_to_keep())).await;
+        assert_eq!(stopped.status(), StatusCode::FORBIDDEN);
+        let id = pending_id(&stopped);
+        let told = answer_json(stopped).await;
+        let message = told["message"].as_str().expect("a message");
+        assert!(message.contains("could not keep this call"), "{message}");
+        assert!(message.contains("\"Approve the command\""), "{message}");
+        let card = lane.approvals.get_pending("org_1", "ws_1", &id).await;
+        let card = card.expect("a card");
+        assert!(kept::command_only(&card), "its call is stored");
+        assert_eq!(card.expires_at - card.created_at, approval::kept::KEEP_SECS);
+        // Nothing of the call is stored with it.
+        let stored = lane.approvals.kept_call("org_1", "ws_1", &id).await;
+        assert_eq!(stored.as_deref(), Some(""));
+
+        // The same call, in this run and in the next: the card it has. A
+        // body is not what tells it, since it was never read whole.
+        for run in [&first, &second] {
+            let again = lane.agent_running(run, issue(too_large_to_keep())).await;
+            assert_eq!(pending_id(&again), id);
+        }
+        assert_eq!(lane.approvals.list_pending("org_1", "ws_1").await.len(), 1);
+        assert!(received.lock().unwrap().is_empty(), "sent before approval");
+
+        lane.approve_command(&id).await;
+        assert!(received.lock().unwrap().is_empty(), "approving sent a call");
+        assert!(lane
+            .approvals
+            .list_pending("org_1", "ws_1")
+            .await
+            .is_empty());
+
+        let resp = lane
+            .agent_running(&second, issue(too_large_to_keep()))
+            .await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert_eq!(received.lock().unwrap().len(), 1);
+    }
+
+    /// A call that cannot be kept and belongs to no command has nothing a
+    /// person could approve but the call, so it still waits on its
+    /// connection.
+    #[tokio::test]
+    async fn a_call_that_cannot_be_kept_waits_when_it_has_no_command() {
+        pin_test_header_timeout();
+        let (upstream, received) = recording_upstream(201, "{}").await;
+        let lane = Lane::to(upstream, TestMeter::default());
+
+        let call = tokio::spawn({
+            let lane = Arc::clone(&lane);
+            async move { lane.agent(issue(too_large_to_keep())).await }
+        });
+        let id = held_approval_id(&lane.approvals).await;
+        let card = lane.approvals.get_pending("org_1", "ws_1", &id).await;
+        assert_eq!(card.expect("a card").kept, None);
+
+        approve(&lane.approvals, &id).await;
+        let resp = tokio::time::timeout(Duration::from_secs(10), call)
+            .await
+            .expect("the approved call was answered")
+            .expect("task");
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert_eq!(received.lock().unwrap().len(), 1);
+    }
+
+    /// A call of a command that asks to wait is held, whether or not it
+    /// could be kept. Approving its command lets it go on that connection,
+    /// and the rest of its run goes without waiting.
+    #[tokio::test]
+    async fn a_call_of_a_command_that_asks_to_wait_goes_on_when_its_command_is_approved() {
+        pin_test_header_timeout();
+        let (upstream, received) = recording_upstream(201, "{}").await;
+        let lane = Lane::to(upstream, TestMeter::default());
+        let run = run_of_the_command("run-number-one-1");
+        let waiting = || {
+            let mut req = issue(too_large_to_keep());
+            req.headers_mut().insert(
+                kept::KEEP_HEADER,
+                hyper::header::HeaderValue::from_static("false"),
+            );
+            req
+        };
+
+        let call = tokio::spawn({
+            let (lane, run) = (Arc::clone(&lane), run.clone());
+            async move { lane.agent_running(&run, waiting()).await }
+        });
+        let id = held_approval_id(&lane.approvals).await;
+        let card = lane.approvals.get_pending("org_1", "ws_1", &id).await;
+        assert_eq!(card.expect("a card").kept, None);
+        assert!(received.lock().unwrap().is_empty(), "sent before approval");
+
+        lane.approve_command(&id).await;
+        let resp = tokio::time::timeout(Duration::from_secs(10), call)
+            .await
+            .expect("the approved call was answered")
+            .expect("task");
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        let next = lane.agent_running(&run, waiting()).await;
+        assert_eq!(next.status(), StatusCode::CREATED);
+        assert_eq!(received.lock().unwrap().len(), 2);
+
+        // The approval was for the run that waited: the command run again
+        // asks a person.
+        let again = run_of_the_command("run-number-two-2");
+        let asked = lane.agent_running(&again, issue(r#"{"title":"a"}"#)).await;
+        assert_ne!(pending_id(&asked), id);
+        assert_eq!(received.lock().unwrap().len(), 2);
+    }
+
+    /// A request whose answer carries a secret belongs to no command: a
+    /// person sees that one request, whatever command they approved. It
+    /// waits on its connection, and the pass its run holds does not let it
+    /// out.
+    #[tokio::test]
+    async fn a_request_whose_answer_carries_a_secret_goes_under_no_command() {
+        pin_test_header_timeout();
+        let (upstream, received) = recording_upstream(200, "[]").await;
+        let lane = Lane::to(upstream, TestMeter::default());
+        let (first, second) = (
+            run_of_the_command("run-number-one-1"),
+            run_of_the_command("run-number-two-2"),
+        );
+        let alerts = || {
+            Request::builder()
+                .method("GET")
+                .uri("/repos/acme/api/secret-scanning/alerts")
+                .body(http_body_util::Full::new(Bytes::new()))
+                .expect("request")
+        };
+
+        // The command is approved on an ordinary read, and its next run
+        // takes that pass.
+        let id = pending_id(&lane.agent_running(&first, issues()).await);
+        lane.approve_command(&id).await;
+        let read = lane.agent_running(&second, issues()).await;
+        assert_eq!(read.status(), StatusCode::OK);
+
+        let call = tokio::spawn({
+            let (lane, run) = (Arc::clone(&lane), second.clone());
+            async move { lane.agent_running(&run, alerts()).await }
+        });
+        let held = held_approval_id(&lane.approvals).await;
+        let card = lane.approvals.get_pending("org_1", "ws_1", &held).await;
+        let card = card.expect("a card");
+        assert_eq!(card.command, None);
+        assert_eq!(card.kept, None);
+        assert_eq!(received.lock().unwrap().len(), 1, "a secret was read");
+        call.abort();
+    }
+
+    /// A person denies a call that was not kept: its agent is told so
+    /// once, on the same call sent again, and after that the call asks a
+    /// person anew.
+    #[tokio::test]
+    async fn a_denied_call_that_was_not_kept_is_told_so_once() {
+        let (upstream, received) = recording_upstream(201, "{}").await;
+        let lane = Lane::to(upstream, TestMeter::default());
+        let run = run_of_the_command("run-number-one-1");
+        let send = || lane.agent_running(&run, issue(too_large_to_keep()));
+
+        let id = pending_id(&send().await);
+        let claimed = kept::claim_waiting(&*lane.approvals, "org_1", "ws_1", &id)
+            .await
+            .expect("the call waits");
+        let denied = kept::refuse(
+            &*lane.approvals,
+            &claimed,
+            approval::hold::Rejection::Declined,
+            Some("user_1".to_string()),
+        )
+        .await;
+        assert!(denied);
+
+        let told = send().await;
+        assert_eq!(told.status(), StatusCode::FORBIDDEN);
+        let told = answer_json(told).await;
+        assert_eq!(told["error"], "manual_approval_denied");
+        assert_eq!(told["approval_id"], id.as_str());
+        assert_ne!(pending_id(&send().await), id);
+        assert!(
+            received.lock().unwrap().is_empty(),
+            "a denied call was sent"
+        );
+    }
+
+    /// A call its organization has no room to keep, of a command, stops at
+    /// once for its command too: its card takes far less room than it.
+    #[tokio::test]
+    async fn a_call_of_a_command_with_no_room_to_be_kept_stops_for_its_command() {
+        let (upstream, received) = recording_upstream(201, "{}").await;
+        let lane = Lane::to(upstream, TestMeter::default());
+        // Half a mebibyte is left: room for a card, not for this call.
+        assert!(lane.approvals.take_room("org_1", 1 << 19).await);
+        while lane.approvals.take_room("org_1", 1 << 20).await {}
+        let run = run_of_the_command("run-number-one-1");
+        let body = || vec![b'x'; (1 << 19) + 1];
+
+        let stopped = lane.agent_running(&run, issue(body())).await;
+        let id = pending_id(&stopped);
+        let card = lane.approvals.get_pending("org_1", "ws_1", &id).await;
+        let card = card.expect("a card");
+        assert!(kept::command_only(&card));
+        assert!(received.lock().unwrap().is_empty());
+
+        // It was read whole, so it is told by what a kept call is told by.
+        // Sent again it is that card's call wherever a kept call is looked
+        // for: before the rules are asked, so even once they ask nothing,
+        // and never as a second card once there is room for it.
+        let again = lane.agent_running(&run, issue(body())).await;
+        assert_eq!(pending_id(&again), id);
+        let found_first = lane.agent_unasked(issue(body())).await;
+        assert_eq!(pending_id(&found_first), id);
+        assert_eq!(lane.approvals.list_pending("org_1", "ws_1").await.len(), 1);
+        assert!(received.lock().unwrap().is_empty());
+    }
+
+    /// What `onecli exec` says in a request's own headers is for OneCLI
+    /// only: it is on the card, it never reaches the service, and it does
+    /// not make the call another call.
+    #[tokio::test]
+    async fn the_headers_of_a_run_are_read_and_never_sent() {
+        use base64::Engine as _;
+        let (upstream, received) = recording_upstream(201, "{}").await;
+        let lane = Lane::to(upstream, TestMeter::default());
+        let said = |run: &str, title: &str| {
+            let mut req = issue(format!(r#"{{"title":"{title}"}}"#));
+            let line = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(COMMAND_LINE);
+            for (name, value) in [
+                (common::exec_run::RUN_HEADER, run),
+                (common::exec_run::COMMAND_HEADER, line.as_str()),
+            ] {
+                req.headers_mut()
+                    .insert(name, value.parse().expect("a header value"));
+            }
+            req
+        };
+
+        // The same call in another run is the call already kept.
+        let id = pending_id(&lane.agent(said("run-number-one-1", "a")).await);
+        assert_eq!(
+            pending_id(&lane.agent(said("run-number-two-2", "a")).await),
+            id
+        );
+        let card = lane.approvals.get_pending("org_1", "ws_1", &id).await;
+        let card = card.expect("a card");
+        assert_eq!(card.command.expect("its command").text, COMMAND_LINE);
+        for name in common::exec_run::HEADERS {
+            assert!(!card.headers.contains_key(name), "{name} is on the card");
+        }
+
+        // A call of the run that no rule asks about goes out without them.
+        let resp = lane.agent_unasked(said("run-number-one-1", "b")).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let received = received.lock().unwrap();
+        for name in common::exec_run::HEADERS {
+            assert!(!received[0].headers.contains_key(name), "{name} was sent");
+        }
+    }
+
+    /// What became of an approved call is noted for whoever sent it: one
+    /// that never reached its service may be sent again, one that went out
+    /// and got no answer never is.
+    #[tokio::test]
+    async fn an_approved_call_notes_whether_it_reached_its_service() {
+        pin_test_header_timeout();
+        let (silent, accepts) = silent_upstream();
+        for (upstream, status, sent) in [
+            (
+                closed_upstream(),
+                StatusCode::BAD_GATEWAY,
+                kept::Sent::NeverReached,
+            ),
+            (silent, StatusCode::GATEWAY_TIMEOUT, kept::Sent::NoAnswer),
+        ] {
+            let lane = Lane::to(upstream, TestMeter::default());
+            let id = pending_id(&lane.agent(issue("{}")).await);
+            let (call, approved) = lane.approved(&id).await;
+            let resp = lane
+                .send_approved(&call, &approved, &github_rules_held_for_approval())
+                .await;
+            assert_eq!(resp.status(), status);
+            assert_eq!(approved.sent(), sent);
+            assert!(!approved.logged(), "its row is its sender's to close");
+        }
+        assert_eq!(
+            accepts.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a call with no answer was sent again"
+        );
+    }
+
+    /// A result written before its row is written again until the row is
+    /// there, and no longer than the waits it is given.
+    #[tokio::test(start_paused = true)]
+    async fn a_result_with_no_row_yet_is_written_again_until_its_row_is_there() {
+        let waits = [Duration::from_millis(250), Duration::from_secs(1)];
+        let tries = std::sync::atomic::AtomicUsize::new(0);
+        let on_try = |n: usize| {
+            let tries = &tries;
+            move || {
+                let mine = tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                async move { anyhow::Ok(mine >= n) }
+            }
+        };
+        let tried = || tries.swap(0, std::sync::atomic::Ordering::SeqCst);
+
+        // Its row is there: one write, and no wait.
+        let asked = tokio::time::Instant::now();
+        assert!(written(&waits, on_try(1)).await.unwrap());
+        assert_eq!((tried(), asked.elapsed()), (1, Duration::ZERO));
+
+        // Its row comes after the first wait.
+        let asked = tokio::time::Instant::now();
+        assert!(written(&waits, on_try(2)).await.unwrap());
+        assert_eq!((tried(), asked.elapsed()), (2, waits[0]));
+
+        // No row ever: a try after each wait, and then it gives up.
+        let asked = tokio::time::Instant::now();
+        assert!(!written(&waits, on_try(usize::MAX)).await.unwrap());
+        assert_eq!((tried(), asked.elapsed()), (3, waits[0] + waits[1]));
+
+        // A write that fails is not tried again.
+        let failed = written(&waits, || {
+            tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { Err(anyhow::anyhow!("no database")) }
+        })
+        .await;
+        assert!(failed.is_err());
+        assert_eq!(tried(), 1);
+    }
+
+    /// A lookup that gets no answer in time sends nothing, and says nothing
+    /// of where the call goes: the next lookup may answer. An approved call
+    /// it stops is noted as never having reached its service, so the call
+    /// waits again for a person. It is not ended as a call the gateway
+    /// refuses.
+    #[tokio::test(start_paused = true)]
+    async fn an_approved_call_whose_lookup_gets_no_answer_never_reached_its_service() {
+        let kept_on = Lane::to(closed_upstream(), TestMeter::default());
+        let id = pending_id(&kept_on.agent(issue("{}")).await);
+        let (call, approved) = kept_on.approved(&id).await;
+
+        // Sent where the name's lookup never answers. Behind an environment
+        // proxy the gateway looks the name up itself before it sends.
+        let lane = Lane::at(
+            crate::egress::NEVER_ANSWERS,
+            closed_upstream(),
+            TestMeter::default(),
+        );
+        let _proxy = BehindEnvProxy::enter();
+        let resp = lane
+            .send_approved(&call, &approved, &github_rules_held_for_approval())
+            .await;
+        assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(
+            resp.headers()[response::ERROR_HEADER],
+            response::ERROR_DESTINATION_LOOKUP_TIMEOUT
+        );
+        assert_eq!(approved.sent(), kept::Sent::NeverReached);
+    }
+
     /// A request held for a person's approval is not metered while it waits:
     /// the meter is asked only once it is approved, and told once the
     /// upstream answered. A request nobody approves costs nothing.
     #[tokio::test]
     async fn a_held_call_is_metered_only_after_it_is_approved() {
         pin_test_header_timeout();
-        let upstream = github_upstream(200, "", "{}");
-        let meter = Arc::new(TestMeter::default());
-        let approvals = approval::in_memory();
-        let gateway = metered_gateway_with_approvals(
-            upstream,
-            github_rules_held_for_approval,
-            Arc::clone(&meter),
-            Arc::clone(&approvals),
-        )
-        .await;
-        let call = tokio::spawn(
-            reqwest::Client::new()
-                .post(format!("http://{gateway}/repos/acme/api/issues"))
-                .body("{}")
-                .send(),
-        );
+        let (upstream, _) = recording_upstream(200, "{}").await;
+        let lane = Lane::to(upstream, TestMeter::default());
+        let call = tokio::spawn({
+            let lane = Arc::clone(&lane);
+            async move { lane.agent(issue(too_large_to_keep())).await }
+        });
 
-        let id = held_approval_id(&approvals).await;
-        assert_eq!(meter.seen(), Vec::new(), "metered while it waited");
+        let id = held_approval_id(&lane.approvals).await;
+        assert_eq!(lane.meter.seen(), Vec::new(), "metered while it waited");
 
-        approve(&approvals, &id).await;
+        approve(&lane.approvals, &id).await;
         let response = tokio::time::timeout(Duration::from_secs(10), call)
             .await
             .expect("the approved call was answered")
-            .expect("client task")
-            .expect("gateway responded");
+            .expect("task");
         assert_eq!(response.status(), StatusCode::OK);
-        let seen = meter.seen();
+        let seen = lane.meter.seen();
         assert_eq!(seen.len(), 2, "{seen:?}");
         assert!(matches!(seen[0], Metered::Admit { .. }), "{seen:?}");
         assert!(matches!(seen[1], Metered::Record(_)), "{seen:?}");
@@ -4275,51 +7550,39 @@ pub(crate) mod tests {
     async fn an_approved_call_the_meter_refuses_is_never_sent() {
         pin_test_header_timeout();
         let (upstream, accepts) = silent_upstream();
-        let meter = Arc::new(TestMeter {
-            refuse: true,
-            ..TestMeter::default()
-        });
-        let approvals = approval::in_memory();
-        let gateway = metered_gateway_with_approvals(
+        let lane = Lane::to(
             upstream,
-            github_rules_held_for_approval,
-            Arc::clone(&meter),
-            Arc::clone(&approvals),
-        )
-        .await;
-        let call = tokio::spawn(
-            reqwest::Client::new()
-                .post(format!("http://{gateway}/repos/acme/api/issues"))
-                .body("{}")
-                .send(),
+            TestMeter {
+                refuse: true,
+                ..TestMeter::default()
+            },
         );
+        let call = tokio::spawn({
+            let lane = Arc::clone(&lane);
+            async move { lane.agent(issue(too_large_to_keep())).await }
+        });
 
-        let id = held_approval_id(&approvals).await;
-        assert_eq!(meter.seen(), Vec::new(), "metered while it waited");
+        let id = held_approval_id(&lane.approvals).await;
+        assert_eq!(lane.meter.seen(), Vec::new(), "metered while it waited");
         assert_eq!(
             accepts.load(std::sync::atomic::Ordering::SeqCst),
             0,
             "the upstream was reached while the request waited"
         );
 
-        approve(&approvals, &id).await;
+        approve(&lane.approvals, &id).await;
         let response = tokio::time::timeout(Duration::from_secs(10), call)
             .await
             .expect("the refusal came back without waiting for the upstream")
-            .expect("client task")
-            .expect("gateway responded");
+            .expect("task");
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
-        assert!(response
-            .text()
-            .await
-            .expect("body")
-            .contains("meter_refused"));
+        assert_eq!(answer_json(response).await["error"], "meter_refused");
         assert_eq!(
             accepts.load(std::sync::atomic::Ordering::SeqCst),
             0,
             "a refused call reached the upstream"
         );
-        let seen = meter.seen();
+        let seen = lane.meter.seen();
         assert_eq!(seen.len(), 1, "{seen:?}");
         assert!(matches!(seen[0], Metered::Admit { .. }), "{seen:?}");
     }
@@ -4393,8 +7656,8 @@ pub(crate) mod tests {
                 panic!("status {status}: the second call was not a record: {seen:?}");
             };
             assert_eq!(call.organization_id, "org_1");
-            assert_eq!(call.vault_id.as_deref(), Some("vault_1"));
-            assert_eq!(call.agent_id.as_deref(), Some("agent_1"));
+            assert_eq!(call.vault_id.as_deref(), Some("ws_1"));
+            assert_eq!(call.session_id.as_deref(), Some(SESSION));
             assert_eq!(call.plan, "free");
             assert!(
                 uuid::Uuid::parse_str(&call.request_id).is_ok(),
@@ -4475,5 +7738,372 @@ pub(crate) mod tests {
         let seen = meter.seen();
         assert_eq!(seen.len(), 1, "{seen:?}");
         assert!(matches!(seen[0], Metered::Admit { .. }), "{seen:?}");
+    }
+
+    /// One try a keyed upstream saw: the key it carried, and its body.
+    type Try = (String, Vec<u8>);
+
+    /// An upstream that answers by the `x-api-key` a request carries
+    /// (`answer` gives its status line, extra header lines and body), and
+    /// writes down each try.
+    fn keyed_upstream(
+        answer: fn(&str) -> (u16, &'static str, &'static str),
+    ) -> (std::net::SocketAddr, Arc<std::sync::Mutex<Vec<Try>>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        let tries = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind keyed upstream");
+        let addr = listener.local_addr().expect("local addr");
+        let seen = Arc::clone(&tries);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+                let (mut key, mut length) = (String::new(), 0usize);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    let (name, value) = line.split_once(':').unwrap_or(("", ""));
+                    match name.to_ascii_lowercase().as_str() {
+                        "x-api-key" => key = value.trim().to_string(),
+                        "content-length" => length = value.trim().parse().unwrap_or(0),
+                        _ => {}
+                    }
+                }
+                let mut body = vec![0u8; length];
+                let _ = reader.read_exact(&mut body);
+                let (status, extra_headers, reply) = answer(&key);
+                seen.lock().expect("tries").push((key, body));
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n{extra_headers}content-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                let _ = stream.flush();
+            }
+        });
+        (addr, tries)
+    }
+
+    /// An Anthropic key of a chain, put on as `x-api-key: <id>`. Allowed over
+    /// plain http: the test upstream is plain http.
+    fn chained_key(id: &str, rank: u16) -> inject::InjectionRule {
+        inject::InjectionRule {
+            path_pattern: "*".to_string(),
+            injections: vec![inject::Injection::SetHeader {
+                name: "x-api-key".to_string(),
+                value: id.to_string().into(),
+            }],
+            secret: None,
+            llm: Some(inject::llm_choice::LlmKey {
+                id: id.to_string(),
+                name: id.to_string(),
+                provider: "anthropic".to_string(),
+                rank,
+                subscription: true,
+                unavailable: false,
+                version: 0,
+                deferred: false,
+            }),
+            service: Some(common::service_ref::ServiceRef::secret(id)),
+            allow_plain_http: true,
+        }
+    }
+
+    /// A request that names no key: `sub-a` goes on, `sub-b` may follow.
+    fn chain_rules() -> ResolvedRules {
+        ResolvedRules {
+            injection_rules: vec![chained_key("sub-a", 0)],
+            llm_fallbacks: vec![chained_key("sub-b", 1)],
+            ..permissive_rules()
+        }
+    }
+
+    /// Send one request with a body through the chain, and return what the
+    /// agent got, the tries the upstream saw, and what the meter saw.
+    async fn through_the_chain(
+        answer: fn(&str) -> (u16, &'static str, &'static str),
+    ) -> (u16, String, Vec<Try>, Vec<Metered>) {
+        through_a_changed_chain(chain_rules, chain_rules, answer).await
+    }
+
+    /// [`through_the_chain`] for a request that goes with `rules`, in a
+    /// session that reads as `now` when it is read again.
+    async fn through_a_changed_chain(
+        rules: fn() -> ResolvedRules,
+        now: fn() -> ResolvedRules,
+        answer: fn(&str) -> (u16, &'static str, &'static str),
+    ) -> (u16, String, Vec<Try>, Vec<Metered>) {
+        pin_test_header_timeout();
+        let (upstream, tries) = keyed_upstream(answer);
+        let meter = Arc::new(TestMeter::default());
+        let gateway = changed_gateway(
+            upstream,
+            rules,
+            now,
+            Arc::clone(&meter),
+            approval::in_memory(),
+        )
+        .await;
+        let response = reqwest::Client::new()
+            .post(format!("http://{gateway}/v1/messages"))
+            .body("the conversation")
+            .send()
+            .await
+            .expect("gateway responded");
+        let status = response.status().as_u16();
+        let body = response.text().await.expect("body");
+        let tries = tries.lock().expect("tries").clone();
+        (status, body, tries, meter.seen())
+    }
+
+    fn tried(keys: &[&str]) -> Vec<Try> {
+        keys.iter()
+            .map(|key| (key.to_string(), b"the conversation".to_vec()))
+            .collect()
+    }
+
+    /// A used-up window moves the request to the next key, body and all,
+    /// before the agent sees anything. One call is metered.
+    #[tokio::test]
+    async fn a_refused_key_moves_the_request_to_the_next() {
+        let (status, body, tries, seen) = through_the_chain(|key| match key {
+            "sub-a" => (
+                429,
+                "anthropic-ratelimit-unified-status: rejected\r\n",
+                r#"{"type":"error"}"#,
+            ),
+            _ => (200, "", r#"{"served":"b"}"#),
+        })
+        .await;
+        assert_eq!((status, body.as_str()), (200, r#"{"served":"b"}"#));
+        assert_eq!(tries, tried(&["sub-a", "sub-b"]));
+        let records = seen
+            .iter()
+            .filter(|m| matches!(m, Metered::Record(_)))
+            .count();
+        assert_eq!(records, 1, "{seen:?}");
+    }
+
+    /// What another key would not change goes to the agent as it is.
+    #[tokio::test]
+    async fn an_overloaded_provider_is_not_moved_from() {
+        let (status, _, tries, _) =
+            through_the_chain(|_| (529, "", r#"{"type":"overloaded_error"}"#)).await;
+        assert_eq!(status, 529);
+        assert_eq!(tries, tried(&["sub-a"]));
+    }
+
+    /// Every key refused: the agent gets the last answer, whole.
+    #[tokio::test]
+    async fn the_last_refusal_reaches_the_agent() {
+        let (status, body, tries, _) = through_the_chain(|key| match key {
+            "sub-a" => (401, "", r#"{"refused":"a"}"#),
+            _ => (
+                403,
+                "",
+                r#"{"type":"error","error":{"type":"permission_error"}}"#,
+            ),
+        })
+        .await;
+        assert_eq!(
+            (status, body.as_str()),
+            (
+                403,
+                r#"{"type":"error","error":{"type":"permission_error"}}"#
+            )
+        );
+        assert_eq!(tries, tried(&["sub-a", "sub-b"]));
+    }
+
+    /// `sub-a`'s plan is used up, and `sub-b` serves.
+    fn sub_a_used_up(key: &str) -> (u16, &'static str, &'static str) {
+        match key {
+            "sub-a" => (
+                429,
+                "anthropic-ratelimit-unified-status: rejected\r\n",
+                r#"{"type":"error"}"#,
+            ),
+            _ => (200, "", r#"{"served":"b"}"#),
+        }
+    }
+
+    /// A custom key the request carries beside its LLM key, put on as
+    /// `x-custom`.
+    fn custom_key(id: &str) -> inject::InjectionRule {
+        inject::InjectionRule {
+            path_pattern: "*".to_string(),
+            injections: vec![inject::Injection::SetHeader {
+                name: "x-custom".to_string(),
+                value: id.to_string().into(),
+            }],
+            secret: None,
+            llm: None,
+            service: Some(common::service_ref::ServiceRef::secret(id)),
+            allow_plain_http: true,
+        }
+    }
+
+    /// [`chain_rules`] with the custom key `c1` on the request too.
+    fn chain_rules_with_a_custom_key() -> ResolvedRules {
+        let mut rules = chain_rules();
+        rules.injection_rules.push(custom_key("c1"));
+        rules
+    }
+
+    /// A custom rule of the vault on every call to the test host.
+    fn host_rule(name: &str, action: &str, require_approval: bool) -> db::PolicyRuleV2Row {
+        rule_on("api.github.com", name, action, require_approval)
+    }
+
+    /// A custom rule of the vault on every call to `host`.
+    fn rule_on(
+        host: &str,
+        name: &str,
+        action: &str,
+        require_approval: bool,
+    ) -> db::PolicyRuleV2Row {
+        db::PolicyRuleV2Row {
+            id: name.to_string(),
+            logical_id: name.to_string(),
+            name: name.to_string(),
+            source: "custom".to_string(),
+            priority: 1,
+            is_default: false,
+            action: action.to_string(),
+            rate_limit: None,
+            rate_limit_window: None,
+            require_approval,
+            conditions: None,
+            identities: sqlx::types::Json(Vec::new()),
+            targets: sqlx::types::Json(vec![db::PolicyTargetRow {
+                kind: "network".to_string(),
+                app_provider: None,
+                app_tools: Vec::new(),
+                app_connection_scope: None,
+                app_connection_id: None,
+                secret_id: None,
+                secret_scope: None,
+                host_pattern: Some(host.to_string()),
+                path_pattern: None,
+                method: None,
+            }]),
+        }
+    }
+
+    /// [`chain_rules`] under a block saved while the first key answered.
+    fn chain_rules_blocked() -> ResolvedRules {
+        let mut rules = chain_rules();
+        rules.policy_rules_v2.workspace = vec![host_rule("blocked", "block", false)];
+        rules
+    }
+
+    /// [`chain_rules`] under a rule that asks a person.
+    fn chain_rules_asking() -> ResolvedRules {
+        let mut rules = chain_rules();
+        rules.policy_rules_v2.workspace = vec![host_rule("ask first", "allow", true)];
+        rules
+    }
+
+    /// A custom key taken out of the session while the first key answered
+    /// is not sent again with the next: the request does not move, and the
+    /// agent gets the first key's refusal.
+    #[tokio::test]
+    async fn a_key_taken_out_while_the_first_key_answers_stops_the_move() {
+        let (status, _, tries, _) =
+            through_a_changed_chain(chain_rules_with_a_custom_key, chain_rules, sub_a_used_up)
+                .await;
+        assert_eq!(status, 429);
+        assert_eq!(tries, tried(&["sub-a"]));
+    }
+
+    /// A custom key the session still holds goes on with the next key.
+    #[tokio::test]
+    async fn a_key_still_held_moves_with_the_request() {
+        let (status, _, tries, _) = through_a_changed_chain(
+            chain_rules_with_a_custom_key,
+            chain_rules_with_a_custom_key,
+            sub_a_used_up,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(tries, tried(&["sub-a", "sub-b"]));
+    }
+
+    /// A block saved while the first key answered stops the move, though it
+    /// names no key.
+    #[tokio::test]
+    async fn a_block_saved_while_the_first_key_answers_stops_the_move() {
+        let (status, _, tries, _) =
+            through_a_changed_chain(chain_rules, chain_rules_blocked, sub_a_used_up).await;
+        assert_eq!(status, 429);
+        assert_eq!(tries, tried(&["sub-a"]));
+    }
+
+    /// [`chain_rules`] under a block of the calls whose body says
+    /// "conversation": a rule the first send had none like, so it buffered
+    /// no body to read.
+    fn chain_rules_blocked_by_body() -> ResolvedRules {
+        let mut rules = chain_rules();
+        let mut block = host_rule("no conversations", "block", false);
+        block.conditions = Some(serde_json::json!([
+            {"target": "body", "operator": "contains", "value": "conversation"}
+        ]));
+        rules.policy_rules_v2.workspace = vec![block];
+        rules
+    }
+
+    /// A block that reads the body, saved while the first key answered,
+    /// stops the move: the retry is checked on the whole body it keeps.
+    #[tokio::test]
+    async fn a_body_block_saved_while_the_first_key_answers_stops_the_move() {
+        let (status, _, tries, _) =
+            through_a_changed_chain(chain_rules, chain_rules_blocked_by_body, sub_a_used_up).await;
+        assert_eq!(status, 429);
+        assert_eq!(tries, tried(&["sub-a"]));
+    }
+
+    /// A rule that asks a person, saved while the first key answered, stops
+    /// the move: the agent's next try is held for that person.
+    #[tokio::test]
+    async fn a_question_saved_while_the_first_key_answers_stops_the_move() {
+        let (status, _, tries, _) =
+            through_a_changed_chain(chain_rules, chain_rules_asking, sub_a_used_up).await;
+        assert_eq!(status, 429);
+        assert_eq!(tries, tried(&["sub-a"]));
+    }
+
+    /// A call a person approved moves to the next key under the rule it was
+    /// approved under: the person answered for the call, not for its key.
+    #[tokio::test]
+    async fn an_approved_call_moves_under_the_rule_it_was_approved_under() {
+        pin_test_header_timeout();
+        let (upstream, tries) = keyed_upstream(sub_a_used_up);
+        let approvals = approval::in_memory();
+        let gateway = changed_gateway(
+            upstream,
+            chain_rules_asking,
+            chain_rules_asking,
+            Arc::new(TestMeter::default()),
+            Arc::clone(&approvals),
+        )
+        .await;
+        let call = tokio::spawn(
+            reqwest::Client::new()
+                .post(format!("http://{gateway}/v1/messages"))
+                .body("the conversation")
+                .send(),
+        );
+        let id = held_approval_id(&approvals).await;
+        approve(&approvals, &id).await;
+        let response = tokio::time::timeout(Duration::from_secs(10), call)
+            .await
+            .expect("the approved call was answered")
+            .expect("client task")
+            .expect("gateway responded");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(*tries.lock().expect("tries"), tried(&["sub-a", "sub-b"]));
     }
 }

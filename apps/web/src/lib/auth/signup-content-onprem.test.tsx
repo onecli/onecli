@@ -137,9 +137,7 @@ describe("self-hosted sign-up screen", () => {
     // think they are about to start over.
     renderScreen({ adoptsExistingInstall: true });
     expect(
-      screen.getByText(
-        /existing organization, workspaces, agents and API keys/i,
-      ),
+      screen.getByText(/existing organization, vaults, services and API keys/i),
     ).toBeTruthy();
   });
 
@@ -159,7 +157,7 @@ describe("self-hosted sign-up screen", () => {
       purpose: {
         lockedEmail: "fixed@example.test",
         title: "Finish setting up",
-        subtitle: "For the example workspace.",
+        subtitle: "For the example team.",
       },
     });
 
@@ -170,7 +168,7 @@ describe("self-hosted sign-up screen", () => {
     expect(
       screen.getByRole("heading", { name: "Finish setting up" }),
     ).toBeTruthy();
-    expect(screen.getByText("For the example workspace.")).toBeTruthy();
+    expect(screen.getByText("For the example team.")).toBeTruthy();
     // Drawn in the onboarding frame like every other sign-up, as the
     // page's one main and one heading.
     const mains = screen.getAllByRole("main");

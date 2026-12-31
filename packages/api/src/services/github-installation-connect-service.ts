@@ -7,7 +7,15 @@ import {
   promoteConnectionToOrganization,
   reconnectConnection,
 } from "./connection-service";
+import {
+  AUDIT_ACTIONS,
+  AUDIT_RESOURCES,
+  AUDIT_SOURCE,
+  AUDIT_STATUS,
+  writeAuditRowOrThrow,
+} from "./audit-service";
 import { ServiceError } from "./errors";
+import { getServiceLinkHooks } from "../providers/hooks/service-link-hooks";
 import { appDefaultFor } from "./permission-service";
 import { scopeOwnership, type TenantScope } from "./tenant-scope";
 
@@ -17,8 +25,13 @@ interface ConnectGitHubInstallationInput {
   credentials: Record<string, unknown>;
   options?: Parameters<typeof createConnection>[3];
   reconnectId?: string;
-  /** Only after the callback has authorized the actor as an org admin. */
-  allowPromotion?: boolean;
+  /**
+   * The organization admin at the callback, once it has checked their role.
+   * Only with one may a vault's connection be moved up to the organization:
+   * the move, the vault's link and the audit row that names this person
+   * commit together or not at all.
+   */
+  promotedBy?: { userId: string; userEmail: string };
   beforeCreate?: () => Promise<void>;
 }
 
@@ -27,8 +40,6 @@ type InstallationConnectResult =
   | {
       status: "created" | "reconnected";
       connection: { id: string };
-      /** True only when this committed callback moved a workspace row up. */
-      promoted?: boolean;
     };
 
 const assertIdentity = async (
@@ -120,8 +131,7 @@ export const connectGitHubInstallation = async (
           where: { id: scope.workspaceId, organizationId },
           select: { id: true },
         });
-        if (!workspace)
-          throw new ServiceError("NOT_FOUND", "Workspace not found");
+        if (!workspace) throw new ServiceError("NOT_FOUND", "Vault not found");
       }
 
       // Explicit reconnects cannot bypass org-wide dedupe or change identity.
@@ -186,21 +196,55 @@ export const connectGitHubInstallation = async (
         if (!target)
           throw new ServiceError("NOT_FOUND", "Connection not found");
         await assertIdentity(target, credentials, tx);
-        let promoted = false;
         if (existing && !sameScope) {
-          if (!input.allowPromotion || !existing.workspaceId) {
+          const { promotedBy } = input;
+          if (!promotedBy || !existing.workspaceId) {
             throw new ServiceError(
               "FORBIDDEN",
               "Only an authorized organization callback can promote a connection",
             );
           }
+          const fromVaultId = existing.workspaceId;
           await promoteConnectionToOrganization(
-            existing.workspaceId,
+            fromVaultId,
             organizationId,
             existing.id,
             tx,
           );
-          promoted = true;
+          // The vault it came from must still have it. A build that
+          // cannot record that refuses the move: the throw undoes it.
+          const kept = await getServiceLinkHooks().vaultServiceMovedUp(tx, {
+            organizationId,
+            vaultId: fromVaultId,
+            connectionId: existing.id,
+            userId: promotedBy.userId,
+          });
+          if (!kept) {
+            const vault = await tx.workspace.findFirst({
+              where: { id: fromVaultId, organizationId },
+              select: { name: true },
+            });
+            throw new ServiceError(
+              "CONFLICT",
+              `This GitHub account is already connected in the vault "${vault?.name ?? fromVaultId}". Use it there, or disconnect it there before you connect it for the organization.`,
+            );
+          }
+          // Fail closed: a move that cannot be recorded does not happen.
+          await writeAuditRowOrThrow(tx, {
+            organizationId,
+            userId: promotedBy.userId,
+            userEmail: promotedBy.userEmail,
+            action: AUDIT_ACTIONS.UPDATE,
+            resource: AUDIT_RESOURCES.APP_CONNECTION,
+            status: AUDIT_STATUS.SUCCESS,
+            source: AUDIT_SOURCE.API,
+            metadata: {
+              serviceId: existing.id,
+              provider: "github-app",
+              change: "promoted_to_organization",
+              fromVaultId,
+            },
+          });
         }
         const connection = await reconnectConnection(
           scope,
@@ -209,11 +253,7 @@ export const connectGitHubInstallation = async (
           options,
           tx,
         );
-        return {
-          status: "reconnected",
-          connection,
-          ...(promoted ? { promoted: true } : {}),
-        };
+        return { status: "reconnected", connection };
       }
       await input.beforeCreate?.();
       const connection = await createConnection(

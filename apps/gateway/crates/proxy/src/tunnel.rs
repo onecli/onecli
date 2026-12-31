@@ -11,6 +11,8 @@
 //! What it gives up is per-request visibility. What it keeps:
 //!
 //! - **the token**: no token, no tunnel, the same 407 as every CONNECT;
+//! - **the claim**: an account no person has claimed yet opens no tunnel
+//!   ([`super::unclaimed`]), since a tunnel carries no credential of its own;
 //! - **host-level policy**: a block rule, an approval requirement, a rate
 //!   limit or an app the agent cannot reach on the host refuses the CONNECT
 //!   (there is no later request to hold or answer, so approval is a refusal);
@@ -71,7 +73,7 @@ pub enum Refusal {
     /// (`clippy::result_large_err`).
     Policy(Box<Response<ForwardResponseBody>>),
     /// The destination guard refused the host.
-    Destination { host: String },
+    Destination(egress::DestinationNotAllowed),
     /// The name lookup for the host did not answer in time. Refused, never
     /// dialed: told apart from [`Self::Unreachable`] so the client learns it.
     LookupTimedOut { host: String },
@@ -94,6 +96,13 @@ pub async fn open(
 ) -> Result<TcpStream, Refusal> {
     let (hostname, port) = egress::split_authority(host, 443);
     let start = std::time::Instant::now();
+
+    // A tunnel carries no credential (the `0`), so an unclaimed account
+    // opens none: the CONNECT is refused as its requests on the other lane
+    // are, since there is no TLS here to answer inside.
+    if let Some(resp) = super::unclaimed::refuse(proxy_ctx, host, METHOD, PATH, 0, cache).await {
+        return Err(Refusal::Policy(Box::new(resp)));
+    }
 
     // The reachable-apps gate: a restricted workspace reaches
     // only the providers it was granted, on any lane.
@@ -136,14 +145,14 @@ pub async fn open(
     .await;
 
     let workspace_id = proxy_ctx.workspace_id.as_deref();
-    let agent_id = proxy_ctx.agent_id.as_deref();
+    let session_id = proxy_ctx.session_id.as_deref();
     let refused: Option<(StatusCode, RequestDecision, Response<ForwardResponseBody>)> =
         match decision {
             PolicyDecision::Allow => None,
             PolicyDecision::Blocked { rule_name } => {
                 warn!(host = %hostname, rule = %rule_name, "tunnel BLOCKED by policy rule");
                 let resp =
-                    response::blocked_by_policy(METHOD, PATH, &rule_name, agent_id, workspace_id);
+                    response::blocked_by_policy(METHOD, PATH, &rule_name, session_id, workspace_id);
                 Some((
                     StatusCode::FORBIDDEN,
                     RequestDecision::Blocked { rule_name },
@@ -161,7 +170,7 @@ pub async fn open(
                     RequestDecision::Blocked {
                         rule_name: RULE.to_string(),
                     },
-                    response::blocked_by_policy(METHOD, PATH, RULE, agent_id, workspace_id),
+                    response::blocked_by_policy(METHOD, PATH, RULE, session_id, workspace_id),
                 ))
             }
             PolicyDecision::RateLimited {
@@ -184,7 +193,13 @@ pub async fn open(
                 Some((
                     StatusCode::FORBIDDEN,
                     RequestDecision::BlockedByDefaultPolicy,
-                    response::blocked_by_default_policy(METHOD, PATH, host, agent_id, workspace_id),
+                    response::blocked_by_default_policy(
+                        METHOD,
+                        PATH,
+                        host,
+                        session_id,
+                        workspace_id,
+                    ),
                 ))
             }
         };
@@ -200,12 +215,11 @@ pub async fn open(
         Ok(Ok(stream)) => Ok(stream),
         Ok(Err(e)) => {
             match egress::find_guard_refusal_anyhow(&e) {
-                Some(refusal @ egress::GuardRefusal::NotAllowed(_)) => {
+                Some(egress::GuardRefusal::NotAllowed(refused)) => {
                     warn!(host = %hostname, "egress guard: refused non-public tunnel destination");
+                    let refusal = egress::GuardRefusal::NotAllowed(refused.clone());
                     hooks::record_destination_refused(proxy_ctx, host, METHOD, PATH, &refusal);
-                    return Err(Refusal::Destination {
-                        host: refusal.host().to_string(),
-                    });
+                    return Err(Refusal::Destination(refused));
                 }
                 Some(refusal @ egress::GuardRefusal::LookupTimedOut(_)) => {
                     hooks::record_destination_refused(proxy_ctx, host, METHOD, PATH, &refusal);
@@ -231,8 +245,8 @@ pub async fn open(
 pub fn refusal_response(refusal: Refusal) -> Response<axum::body::Body> {
     match refusal {
         Refusal::Policy(resp) => resp.map(axum::body::Body::new),
-        Refusal::Destination { host } => {
-            let resp: Response<ForwardResponseBody> = response::destination_not_allowed(&host);
+        Refusal::Destination(refused) => {
+            let resp: Response<ForwardResponseBody> = response::destination_not_allowed(&refused);
             resp.map(axum::body::Body::new)
         }
         Refusal::LookupTimedOut { host } => {
@@ -244,8 +258,17 @@ pub fn refusal_response(refusal: Refusal) -> Response<axum::body::Body> {
 }
 
 /// Relay the upgraded client connection and the dialed upstream until both
-/// sides end, one fails, the pipe goes idle, or shutdown is signalled; then
-/// write the tunnel's one row.
+/// sides end, one fails, the pipe goes idle, the session stops, or shutdown
+/// is signalled; then write the tunnel's one row.
+///
+/// A tunnel does not outlive its session. It carries no credential, but it
+/// is the session's way out, and nothing inside it is a request the gateway
+/// could ask about again. So the session is watched for as long as the
+/// tunnel is open ([`crate::connect::open_connection_stopped`]: one watch a
+/// session, which reads when the vault is flushed, at the session's end
+/// date and once a minute). The
+/// bytes are the client's own TLS, so there is nothing to say on the pipe:
+/// both ends are closed.
 ///
 /// Runs under the caller's shutdown guard, and ends itself on the signal: a
 /// tunnel is a pipe with no completion to wait for, so holding the drain to
@@ -259,11 +282,25 @@ pub async fn serve(
     mut upstream: TcpStream,
     proxy_ctx: &ProxyContext,
     host: &str,
+    pool: &sqlx::PgPool,
 ) {
     let start = std::time::Instant::now();
     let mut client = TokioIo::new(upgraded);
     let meter = relay::Meter::default();
     let mut shutdown_signal = shutdown::subscribe();
+    let stopped = async {
+        match (
+            &proxy_ctx.organization_id,
+            &proxy_ctx.workspace_id,
+            &proxy_ctx.session_id,
+        ) {
+            (Some(organization_id), Some(vault_id), Some(session_id)) => {
+                crate::connect::open_connection_stopped(pool, organization_id, vault_id, session_id)
+                    .await
+            }
+            _ => std::future::pending().await,
+        }
+    };
 
     tokio::select! {
         outcome = relay::relay(&mut client, &mut upstream, relay::IDLE_TIMEOUT, &meter) => {
@@ -291,7 +328,20 @@ pub async fn serve(
                 "tunnel cut by shutdown"
             );
         }
+        why = stopped => {
+            warn!(
+                host = %host,
+                reason = ?why,
+                bytes_up = meter.to_server(),
+                bytes_down = meter.to_client(),
+                "tunnel closed: its session stopped"
+            );
+        }
     }
+    // Dropped here, not at the end of the function: the two ends close
+    // before the row is written, whichever arm ended the relay.
+    drop(client);
+    drop(upstream);
 
     // 200 is the status the client got; the latency is the tunnel's whole
     // life, which is what an operator reading the row wants to know.
@@ -362,11 +412,10 @@ mod tests {
         let ctx = ProxyContext {
             workspace_id: Some("ws_1".into()),
             organization_id: Some("org_1".into()),
-            agent_id: Some("agent_1".into()),
-            agent_name: None,
-            agent_identifier: None,
-            agent_token: "test-token".to_string(),
-            vault_id: None,
+            session_id: Some("session_1".into()),
+            session_name: None,
+            session_token: "test-token".to_string(),
+            unclaimed_until_ms: None,
         };
         let cache = cache::in_memory();
         let host = format!("{}:443", egress::NEVER_ANSWERS);
@@ -406,5 +455,52 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON body");
         assert_eq!(body["error"], "destination_lookup_timeout");
         assert_eq!(body["host"], egress::NEVER_ANSWERS);
+    }
+
+    /// An unclaimed account opens no tunnel: the CONNECT is refused with
+    /// `claim_required` before the host is looked up. The host here never
+    /// answers a lookup, so an answer at once means nothing was asked.
+    #[tokio::test(start_paused = true)]
+    async fn an_unclaimed_account_is_refused_the_tunnel_before_any_lookup() {
+        let ctx = ProxyContext {
+            workspace_id: Some("ws_1".into()),
+            organization_id: Some("org_1".into()),
+            session_id: Some("session_1".into()),
+            session_name: None,
+            session_token: "test-token".to_string(),
+            // 22 Dec 2026, 10:00 UTC.
+            unclaimed_until_ms: Some(1_797_933_600_000),
+        };
+        let cache = cache::in_memory();
+        let host = format!("{}:443", egress::NEVER_ANSWERS);
+
+        let asked = tokio::time::Instant::now();
+        let opened = open(
+            &ctx,
+            &host,
+            &db::PolicyV2Rules::default(),
+            &db::ReachableApps::default(),
+            &*cache,
+        )
+        .await;
+        assert_eq!(asked.elapsed(), Duration::ZERO);
+
+        let Err(refusal) = opened else {
+            panic!("an unclaimed account opened a tunnel");
+        };
+        let response = refusal_response(refusal);
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            response.headers()[response::DECISION_HEADER],
+            "claim_required"
+        );
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("collect body")
+            .to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON body");
+        assert_eq!(body["error"], "claim_required");
     }
 }

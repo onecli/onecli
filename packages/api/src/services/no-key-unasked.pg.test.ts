@@ -44,6 +44,12 @@ const makeUser = async (label: string) => {
   return { id, email };
 };
 
+/** The vault a bootstrap made. A bootstrap that made none fails the test. */
+const vaultIdOf = (made: { workspace: { id: string } | null }): string => {
+  if (!made.workspace) throw new Error("the bootstrap made no vault");
+  return made.workspace.id;
+};
+
 /** A person with their own organization and one workspace that has no key. */
 const personWithKeylessWorkspace = async (label: string) => {
   const user = await makeUser(label);
@@ -51,7 +57,7 @@ const personWithKeylessWorkspace = async (label: string) => {
   return {
     user,
     organizationId: made.organization.id,
-    workspaceId: made.workspace.id,
+    workspaceId: vaultIdOf(made),
   };
 };
 

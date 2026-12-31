@@ -76,6 +76,15 @@ export interface AccessCheck {
     role: OrgRole | null,
     vaultIds: readonly string[],
   ): Promise<ReadonlySet<string>>;
+  /**
+   * Which of these people may use one vault: the answer `canUseVault`
+   * gives each of them, read for all of them at once. Optional: a check
+   * without it is asked `canUseVault` a person at a time.
+   */
+  usersWhoCanUseVault?(
+    vault: WorkspaceRef,
+    userIds: readonly string[],
+  ): Promise<ReadonlySet<string>>;
 }
 
 /**
@@ -83,32 +92,6 @@ export interface AccessCheck {
  * empty `in` list: Prisma sends it as a condition that is never true.
  */
 export const NO_VAULT: Prisma.WorkspaceWhereInput = { id: { in: [] } };
-
-/**
- * The vaults a person's own standing can reach at all: every vault that is
- * no one's personal vault, and their own personal vault. Another person's
- * personal vault is outside it whatever the standing, an admin's and an
- * owner's included. The wrappers below add it to every check's answer, so
- * no check can reach past it.
- */
-export const notAnotherPersonsVault = (
-  userId: string,
-): Prisma.WorkspaceWhereInput => ({
-  OR: [{ personalUserId: null }, { personalUserId: userId }],
-});
-
-/**
- * The person a vault belongs to, when it is a personal vault. `null` for
- * every other vault, and for an id that is no vault (the check then
- * answers as it would).
- */
-const personalOwnerOf = async (vaultId: string): Promise<string | null> =>
-  (
-    await db.workspace.findUnique({
-      where: { id: vaultId },
-      select: { personalUserId: true },
-    })
-  )?.personalUserId ?? null;
 
 /** The three vault answers, as a check must give them. */
 type VaultAnswers = Required<
@@ -191,6 +174,18 @@ export const ownerOfOwnOrganization: AccessCheck = {
   },
   // Fails safe: the details stay hidden from everyone.
   seesOrgRules: async () => false,
+  // `canUseVault` for many people: the active members among them.
+  usersWhoCanUseVault: async (vault, userIds) => {
+    const members = await db.organizationMember.findMany({
+      where: {
+        organizationId: vault.organizationId,
+        userId: { in: [...userIds] },
+        status: { not: "suspended" },
+      },
+      select: { userId: true },
+    });
+    return new Set(members.map((member) => member.userId));
+  },
   // Its vault answers are those of standing alone: an active member is the
   // owner and reaches every vault of their organization, and anyone else
   // reaches none (`vaultAnswersByStanding`).
@@ -220,17 +215,42 @@ export const roleOf = (
   organizationId: string,
 ): Promise<OrgRole | null> => getAccessCheck().roleOf(userId, organizationId);
 
-/**
- * Whether the person may use a vault. Another person's personal vault is
- * refused here, before the check is asked: only its person uses it.
- */
-export const canUseVault = async (
+/** Whether the person may use a vault. The build's check decides. */
+export const canUseVault = (
   userId: string,
   vault: WorkspaceRef,
-): Promise<boolean> => {
-  const person = await personalOwnerOf(vault.id);
-  if (person !== null && person !== userId) return false;
-  return getAccessCheck().canUseVault(userId, vault);
+): Promise<boolean> => getAccessCheck().canUseVault(userId, vault);
+
+/** People asked at once, where a check answers one person at a time. */
+const PEOPLE_AT_ONCE = 5;
+
+/**
+ * Which of these people may use a vault. One read where the build's check
+ * answers for many people at once, else `canUseVault` for each, a few at a
+ * time. Only people who were asked about come back, whatever the check
+ * answers.
+ */
+export const usersWhoCanUseVault = async (
+  vault: WorkspaceRef,
+  userIds: readonly string[],
+): Promise<ReadonlySet<string>> => {
+  if (userIds.length === 0) return new Set();
+  const check = getAccessCheck();
+  if (check.usersWhoCanUseVault) {
+    const usable = await check.usersWhoCanUseVault(vault, userIds);
+    return new Set(userIds.filter((userId) => usable.has(userId)));
+  }
+  const usable = new Set<string>();
+  for (let at = 0; at < userIds.length; at += PEOPLE_AT_ONCE) {
+    const some = userIds.slice(at, at + PEOPLE_AT_ONCE);
+    const can = await Promise.all(
+      some.map((userId) => check.canUseVault(userId, vault)),
+    );
+    some.forEach((userId, index) => {
+      if (can[index]) usable.add(userId);
+    });
+  }
+  return usable;
 };
 
 /** An owner of the organization who is not this person, or `null`. */
@@ -248,9 +268,7 @@ export const seesOrgRules = (
 
 /**
  * The `where` for the vaults of one organization the person may use. The
- * organization is added here as well, so no check can widen a list past it,
- * and so is `notAnotherPersonsVault`, so no list shows another person's
- * personal vault.
+ * organization is added here as well, so no check can widen a list past it.
  */
 export const usableVaultsWhere = (
   userId: string,
@@ -259,7 +277,6 @@ export const usableVaultsWhere = (
 ): Prisma.WorkspaceWhereInput => ({
   AND: [
     { organizationId },
-    notAnotherPersonsVault(userId),
     role === null
       ? NO_VAULT
       : vaultAnswersOf(getAccessCheck()).usableVaultsWhere(
@@ -272,21 +289,17 @@ export const usableVaultsWhere = (
 
 /**
  * Whether the person may manage a vault (rename it, delete it, change who
- * may use it). Nobody manages a personal vault, its own person included: it
- * is never renamed, deleted by hand or shared.
+ * may use it).
  */
-export const canManageVault = async (
+export const canManageVault = (
   userId: string,
   vault: WorkspaceRef,
-): Promise<boolean> => {
-  if ((await personalOwnerOf(vault.id)) !== null) return false;
-  return vaultAnswersOf(getAccessCheck()).canManageVault(userId, vault);
-};
+): Promise<boolean> =>
+  vaultAnswersOf(getAccessCheck()).canManageVault(userId, vault);
 
 /**
  * Which of these vaults the person may manage. Only ids that were asked
- * about come back, whatever the check answers, and never a personal vault
- * (`canManageVault`).
+ * about come back, whatever the check answers.
  */
 export const vaultsManagedBy = async (
   userId: string,
@@ -294,17 +307,12 @@ export const vaultsManagedBy = async (
   vaultIds: readonly string[],
 ): Promise<ReadonlySet<string>> => {
   if (vaultIds.length === 0) return new Set();
-  const [managed, personal] = await Promise.all([
-    vaultAnswersOf(getAccessCheck()).vaultsManagedBy(userId, role, vaultIds),
-    db.workspace.findMany({
-      where: { id: { in: [...vaultIds] }, personalUserId: { not: null } },
-      select: { id: true },
-    }),
-  ]);
-  const personalIds = new Set(personal.map((v) => v.id));
-  return new Set(
-    vaultIds.filter((id) => managed.has(id) && !personalIds.has(id)),
+  const managed = await vaultAnswersOf(getAccessCheck()).vaultsManagedBy(
+    userId,
+    role,
+    vaultIds,
   );
+  return new Set(vaultIds.filter((id) => managed.has(id)));
 };
 
 /**

@@ -18,11 +18,12 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::server::{ClientHello, ResolvesServerCert};
-use rustls::sign::CertifiedKey;
-use rustls::ServerConfig;
-use tracing::{error, info};
+use rustls::sign::{CertifiedKey, SigningKey};
+use rustls::{ServerConfig, SignatureScheme};
+use time::OffsetDateTime;
+use tracing::{error, info, warn};
 
 use crate::AppProtocol;
 
@@ -33,6 +34,14 @@ pub const KEY_SETTING: &str = "GATEWAY_TLS_KEY_FILE";
 
 /// How often the files are read again for a changed pair.
 pub const RELOAD_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How often the days left on the certificate are logged.
+const REPORT_INTERVAL: Duration = Duration::from_secs(24 * 3600);
+
+/// Under this many days left, a renewal is late: ACME clients renew with a
+/// third of the certificate's life left, which is 15 days of the 47 a public
+/// certificate may last from 2029.
+const RENEWAL_LATE_DAYS: i64 = 10;
 
 /// Where the pair comes from, read from the two settings. `None` when
 /// neither is set (no TLS hop: the port works as it always has).
@@ -49,6 +58,31 @@ pub fn paths_from(cert: Option<&str>, key: Option<&str>) -> Result<Option<(PathB
             bail!("{KEY_SETTING} is set but {CERT_SETTING} is not: set both or neither")
         }
     }
+}
+
+/// One signature scheme of each kind of key the gateway serves: RSA, ECDSA on
+/// P-256 and P-384, and Ed25519.
+const SERVED_KEY_KINDS: &[SignatureScheme] = &[
+    SignatureScheme::RSA_PSS_SHA256,
+    SignatureScheme::ECDSA_NISTP256_SHA256,
+    SignatureScheme::ECDSA_NISTP384_SHA384,
+    SignatureScheme::ED25519,
+];
+
+/// The key as a signer, when it is of a kind the gateway serves.
+///
+/// The provider also loads ECDSA P-521 and ML-DSA keys, which many TLS
+/// clients cannot verify. A gateway on one would start, answer its health
+/// check, and then fail those agents at the handshake, so the key is refused
+/// here and the gateway does not start on it.
+fn signing_key(der: &PrivateKeyDer<'_>) -> Result<Arc<dyn SigningKey>> {
+    const REFUSED: &str = "the key file's key is of a kind the gateway does not take \
+                           (it takes RSA, ECDSA on P-256 or P-384, and Ed25519)";
+    let key = rustls::crypto::aws_lc_rs::sign::any_supported_type(der).context(REFUSED)?;
+    if key.choose_scheme(SERVED_KEY_KINDS).is_none() {
+        bail!(REFUSED);
+    }
+    Ok(key)
 }
 
 /// One loaded pair, and the raw bytes it came from (to tell a change).
@@ -68,9 +102,7 @@ fn parse_pair(cert_pem: &[u8], key_pem: &[u8]) -> Result<Arc<CertifiedKey>> {
     let key_der = rustls_pemfile::private_key(&mut &key_pem[..])
         .context("reading the key file")?
         .context("the key file holds no private key")?;
-    let signing = rustls::crypto::ring::sign::any_supported_type(&key_der)
-        .context("the key file's key is of a kind the gateway does not take")?;
-    let certified = CertifiedKey::new(chain, signing);
+    let certified = CertifiedKey::new(chain, signing_key(&key_der)?);
     certified
         .keys_match()
         .context("the key does not belong to the certificate")?;
@@ -149,6 +181,7 @@ impl PublicCert {
                 *self.current.write().unwrap_or_else(|p| p.into_inner()) = Loaded { key, source };
                 self.good();
                 info!("TLS certificate reloaded");
+                self.report_days_left();
                 Reload::Replaced
             }
             Err(e) => {
@@ -215,18 +248,42 @@ impl PublicCert {
         Arc::new(config)
     }
 
-    /// Read the files again every [`RELOAD_INTERVAL`], for as long as the
-    /// process runs.
+    /// Whole days until the certificate served right now ends, negative once
+    /// it has.
+    fn days_left(&self) -> Result<i64> {
+        let key = self.current();
+        let leaf = key.cert.first().context("no certificate is served")?;
+        Ok((crate::not_after(leaf)? - OffsetDateTime::now_utc()).whole_days())
+    }
+
+    /// Log how long the certificate lasts: a warning once a renewal is late.
+    fn report_days_left(&self) {
+        match self.days_left() {
+            Ok(days_left) if days_left < RENEWAL_LATE_DAYS => {
+                warn!(days_left, "the TLS certificate is about to end; renew it");
+            }
+            Ok(days_left) => info!(days_left, "TLS certificate"),
+            Err(e) => warn!(error = %e, "could not read when the TLS certificate ends"),
+        }
+    }
+
+    /// Read the files again every [`RELOAD_INTERVAL`], and report the days
+    /// left every [`REPORT_INTERVAL`], for as long as the process runs.
     pub fn watch(self: &Arc<Self>) {
         let this = Arc::clone(self);
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(RELOAD_INTERVAL);
+            let mut report = tokio::time::interval(REPORT_INTERVAL);
             tick.tick().await;
             loop {
-                tick.tick().await;
-                let this = Arc::clone(&this);
-                // File reads off the async threads.
-                let _ = tokio::task::spawn_blocking(move || this.reload()).await;
+                tokio::select! {
+                    _ = report.tick() => this.report_days_left(),
+                    _ = tick.tick() => {
+                        let this = Arc::clone(&this);
+                        // File reads off the async threads.
+                        let _ = tokio::task::spawn_blocking(move || this.reload()).await;
+                    }
+                }
             }
         });
     }
@@ -251,7 +308,24 @@ impl ResolvesServerCert for Resolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aws_lc_rs::encoding::{AsDer, Pkcs8V1Der};
+    use aws_lc_rs::rsa::{KeyPair as RsaKeyPair, KeySize};
+    use aws_lc_rs::signature::{
+        EcdsaKeyPair, EcdsaSigningAlgorithm, Ed25519KeyPair, PqdsaKeyPair,
+        ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P384_SHA384_ASN1_SIGNING,
+        ECDSA_P521_SHA512_ASN1_SIGNING, ML_DSA_65_SIGNING,
+    };
     use rcgen::{CertificateParams, KeyPair};
+
+    /// PKCS#8 bytes as the key loader takes them.
+    fn pkcs8(der: &[u8]) -> PrivateKeyDer<'static> {
+        PrivateKeyDer::Pkcs8(der.to_vec().into())
+    }
+
+    fn ecdsa(alg: &'static EcdsaSigningAlgorithm) -> PrivateKeyDer<'static> {
+        let key = EcdsaKeyPair::generate(alg).unwrap();
+        pkcs8(key.to_pkcs8v1().unwrap().as_ref())
+    }
 
     fn pem_pair(names: &[&str]) -> (String, String) {
         let key = KeyPair::generate().unwrap();
@@ -272,6 +346,25 @@ mod tests {
 
     fn serial(cert: &PublicCert) -> Vec<u8> {
         cert.current().cert[0].as_ref().to_vec()
+    }
+
+    #[test]
+    fn counts_the_days_left_on_the_pair_it_serves() {
+        let ending_in = |days: i64| {
+            let key = KeyPair::generate().unwrap();
+            let mut params = CertificateParams::new(vec!["gw.test".to_string()]).unwrap();
+            // Half a day more, so the count does not turn over mid-test.
+            params.not_after = OffsetDateTime::now_utc() + time::Duration::hours(days * 24 + 12);
+            (params.self_signed(&key).unwrap().pem(), key.serialize_pem())
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (c, k) = write(dir.path(), &ending_in(47));
+        let cert = PublicCert::load(&c, &k).unwrap();
+        assert_eq!(cert.days_left().unwrap(), 47);
+
+        write(dir.path(), &ending_in(3));
+        assert_eq!(cert.reload(), Reload::Replaced);
+        assert_eq!(cert.days_left().unwrap(), 3);
     }
 
     #[test]
@@ -311,6 +404,40 @@ mod tests {
         let empty = dir.path().join("empty.pem");
         std::fs::write(&empty, "").unwrap();
         assert!(PublicCert::load(&empty, &k).is_err());
+    }
+
+    #[test]
+    fn serves_rsa_p256_p384_and_ed25519_keys_and_no_other_kind_the_provider_loads() {
+        let rsa = RsaKeyPair::generate(KeySize::Rsa2048).unwrap();
+        let rsa: Pkcs8V1Der<'_> = rsa.as_der().unwrap();
+        let ed25519 = Ed25519KeyPair::generate().unwrap();
+        let served = [
+            ("RSA", pkcs8(rsa.as_ref())),
+            ("P-256", ecdsa(&ECDSA_P256_SHA256_ASN1_SIGNING)),
+            ("P-384", ecdsa(&ECDSA_P384_SHA384_ASN1_SIGNING)),
+            ("Ed25519", pkcs8(ed25519.to_pkcs8v1().unwrap().as_ref())),
+        ];
+        for (kind, key) in &served {
+            assert!(signing_key(key).is_ok(), "{kind}");
+        }
+
+        let ml_dsa = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap();
+        let refused = [
+            ("P-521", ecdsa(&ECDSA_P521_SHA512_ASN1_SIGNING)),
+            ("ML-DSA-65", pkcs8(ml_dsa.to_pkcs8v1().unwrap().as_ref())),
+        ];
+        for (kind, key) in &refused {
+            // The provider loads it, so the refusal is the gateway's own.
+            assert!(
+                rustls::crypto::aws_lc_rs::sign::any_supported_type(key).is_ok(),
+                "{kind}"
+            );
+            let err = signing_key(key).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("does not take"),
+                "{kind}: {err:#}"
+            );
+        }
     }
 
     #[test]

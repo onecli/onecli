@@ -125,6 +125,19 @@ impl Drop for Registration {
     }
 }
 
+/// Stop what a backend is running, for the gateway itself: the statement of
+/// a connection whose agent session stopped. The same request a client's
+/// own cancel becomes, to the same server, with the key only the gateway
+/// holds. Best effort, as the protocol's cancel is: the server answers
+/// nothing.
+pub async fn cancel_backend(target: &DbTarget, key: &CancelKey) -> anyhow::Result<()> {
+    send(&Upstream {
+        target: target.clone(),
+        key: key.clone(),
+    })
+    .await
+}
+
 /// Send the real key to the server over a fresh guarded connection. A cancel
 /// request carries no credentials and a server accepts it in the clear, as
 /// libpq sends it.

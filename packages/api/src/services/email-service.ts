@@ -12,13 +12,14 @@ import { getSelfUrl } from "../providers";
  * return: that is `null` for four different reasons — no key, a blocked
  * recipient, a suppressed duplicate, and a Resend error — so it cannot tell
  * "this deployment does not do email" apart from "that one message did not go".
+ * (`deliverEmail` tells the last three apart.)
  *
  * Callers use this to stop promising a delivery that was never attempted, and
  * to hide affordances (a password-reset link) that would go nowhere.
  */
 export const isEmailConfigured = (): boolean => Boolean(RESEND_API_KEY.trim());
 
-interface SendEmailOptions {
+export interface SendEmailOptions {
   from: string;
   replyTo: string;
   to: string;
@@ -35,10 +36,34 @@ interface SendEmailOptions {
    *  headers (one click, or a scanner following it, would block the inbox
    *  for good) and skips the bad-email check (one bounce must not stop it). */
   internal?: boolean;
+  /** Resend sends one mail per key and answers a repeat within 24 hours as
+   *  it did the first, so a caller may safely try again. At most 256
+   *  characters. */
+  idempotencyKey?: string;
 }
 
 /**
- * Send an email via Resend with bad-email and duplicate checks.
+ * What became of a mail. `sent`: Resend took it. `skipped`: it was not to
+ * go (no key, a blocked recipient, a duplicate). `failed`: it did not go,
+ * and `retryable` says whether the same mail could go later (Resend's rate
+ * limit, a quota, an outage) or never will (it refused the message).
+ */
+export type EmailDelivery =
+  | { status: "sent"; resendId: string | null }
+  | { status: "skipped" }
+  | { status: "failed"; retryable: boolean };
+
+/** Too many calls or a quota (429), or Resend's own trouble (5xx). A
+ *  repeat that arrived while the first was still being sent (409,
+ *  `concurrent_idempotent_requests`) may ask again too. */
+const isRetryable = (status: number, body: string): boolean =>
+  status === 429 ||
+  status >= 500 ||
+  (status === 409 && body.includes("concurrent_idempotent_requests"));
+
+/**
+ * Send an email via Resend with bad-email and duplicate checks, and say
+ * what became of it.
  *
  * 1. Checks `email_suppressions` — skips bounced/complained addresses
  *    (not for `internal` mail).
@@ -48,14 +73,15 @@ interface SendEmailOptions {
  * 4. Logs a synthetic "email.sent" row into `email_events` so future
  *    duplicate checks and the webhook table stay consistent.
  *
- * Returns the Resend message ID on success, or null if skipped/failed.
+ * No log line names the recipient: `email_events` holds the address, and
+ * each line has the id that finds it there.
  */
-export const sendEmail = async (
+export const deliverEmail = async (
   opts: SendEmailOptions,
-): Promise<string | null> => {
+): Promise<EmailDelivery> => {
   if (!RESEND_API_KEY) {
     logger.warn("RESEND_API_KEY not set, skipping email");
-    return null;
+    return { status: "skipped" };
   }
 
   const {
@@ -69,6 +95,7 @@ export const sendEmail = async (
     scheduledAt,
     skipDuplicateCheck,
     internal = false,
+    idempotencyKey,
   } = opts;
 
   // 1. Skip bad emails (bounced / complained)
@@ -79,8 +106,11 @@ export const sendEmail = async (
         select: { id: true },
       });
   if (bad) {
-    logger.info({ email: to, subject }, "skipping email — bad email");
-    return null;
+    logger.info(
+      { suppressionId: bad.id, subject },
+      "skipping email — bad email",
+    );
+    return { status: "skipped" };
   }
 
   // 2. Duplicate check — same recipient + subject already sent
@@ -93,8 +123,11 @@ export const sendEmail = async (
       select: { id: true },
     });
     if (duplicate) {
-      logger.info({ email: to, subject }, "skipping email — already sent");
-      return null;
+      logger.info(
+        { emailEventId: duplicate.id, subject },
+        "skipping email — already sent",
+      );
+      return { status: "skipped" };
     }
   }
 
@@ -125,17 +158,25 @@ export const sendEmail = async (
     headers: {
       Authorization: `Bearer ${RESEND_API_KEY}`,
       "Content-Type": "application/json",
+      ...(idempotencyKey && { "Idempotency-Key": idempotencyKey }),
     },
     body: JSON.stringify(payload),
   });
 
   if (!res.ok) {
     const errBody = await res.text();
+    const retryable = isRetryable(res.status, errBody);
     logger.error(
-      { status: res.status, body: errBody, email: to, subject },
+      {
+        status: res.status,
+        // Resend may quote the address it refused.
+        body: errBody.replaceAll(to, "[recipient]"),
+        subject,
+        retryable,
+      },
       "email send failed",
     );
-    return null;
+    return { status: "failed", retryable };
   }
 
   const data = (await res.json()) as { id?: string };
@@ -157,10 +198,19 @@ export const sendEmail = async (
         },
       },
     });
-    logger.info({ email: to, subject, resendId, eventType }, "email queued");
+    logger.info({ subject, resendId, eventType }, "email queued");
   }
 
-  return resendId;
+  return { status: "sent", resendId };
+};
+
+/** `deliverEmail` for a caller that only asks whether the mail went: its
+ *  Resend message ID, or null when it was skipped or failed. */
+export const sendEmail = async (
+  opts: SendEmailOptions,
+): Promise<string | null> => {
+  const delivery = await deliverEmail(opts);
+  return delivery.status === "sent" ? delivery.resendId : null;
 };
 
 export const buildUnsubscribeUrl = (email: string): string | null => {

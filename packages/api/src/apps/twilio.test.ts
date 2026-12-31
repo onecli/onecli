@@ -2,7 +2,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { twilio, normalizeTwilioRegion } from "./twilio";
 import { twilioPermissions } from "./app-permissions/twilio";
 import { pathMatches } from "../lib/path-match";
-import { defaultConnectionGrant } from "../services/grants-compile";
 
 const exchange =
   twilio.connectionMethod.type === "credentials_import"
@@ -281,9 +280,8 @@ describe("twilio permission catalog", () => {
 
   // Twilio answers the Account resource with the Auth Token (the
   // subaccounts' too, on the list). Matching no tool keeps those requests on
-  // the grant's catch-all rows, which Twilio's default grant holds for
-  // approval (it does not opt into allowing other reads), so a read-only
-  // grant never hands an agent the master credential.
+  // the service's own level, so allowing the read tools alone never hands
+  // an agent the master credential.
   it("keeps the credential-returning Account resource out of every tool", () => {
     const accountPaths = [`${A}.json`, "/2010-04-01/Accounts.json"];
     for (const host of [
@@ -300,11 +298,6 @@ describe("twilio permission catalog", () => {
         }
       }
     }
-    expect(defaultConnectionGrant("twilio")).toMatchObject({
-      access: "custom",
-      otherReads: "ask",
-      otherWrites: "ask",
-    });
   });
 
   // Approving a verification passes it without its code: a write of its own,

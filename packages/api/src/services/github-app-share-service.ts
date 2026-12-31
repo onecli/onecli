@@ -4,8 +4,6 @@ import { scopedOwner } from "../lib/ciphertext-owners";
 import type { CiphertextOwner } from "../lib/crypto-types";
 import { ServiceError } from "./errors";
 import { scopeOwnership, type TenantScope } from "./tenant-scope";
-import { promoteConnectionToOrganization } from "./connection-service";
-import { lockGitHubInstallation } from "./github-installation-connect-service";
 import {
   GitHubInstallationError,
   listGitHubInstallationRepos,
@@ -62,7 +60,7 @@ export interface SharedInstallation {
    *  org-level one a workspace inherits). */
   connectedHere: number;
   /** Those connections' ids, this scope's own first, then org-level ones.
-   * An agent page turns one on for the agent instead of building another. */
+   * A caller uses one of these instead of building another. */
   connectedHereIds: string[];
 }
 
@@ -290,68 +288,6 @@ const installationRepos = async (key: GitHubAppCredentials) => {
     logger.warn({ err }, "github app: repo listing");
     throw installationRefusal(err);
   }
-};
-
-/**
- * Share an installation connected in a workspace with the whole organization:
- * the connection itself moves up (same id, key, repos, agent access), so every
- * workspace inherits ONE org-level connection instead of holding copies. An
- * installation already at the org level already reaches every workspace.
- */
-export const shareInstallationWithOrganization = async (args: {
-  caller: ShareCaller;
-  sourceConnectionId: string;
-}) => {
-  const { caller } = args;
-  await assertCanShare(caller);
-  const shared = await db.$transaction(
-    async (tx) => {
-      const candidate = await tx.appConnection.findFirst({
-        where: {
-          deletedAt: null,
-          ...orgConnectionsWhere(caller.organizationId),
-          id: args.sourceConnectionId,
-          sourceConnectionId: null,
-        },
-        select: { metadata: true },
-      });
-      const installationId = metaString(
-        candidate?.metadata ?? null,
-        "installationId",
-      );
-      if (!installationId)
-        throw new ServiceError("NOT_FOUND", "Installation not found");
-      await lockGitHubInstallation(tx, caller.organizationId, installationId);
-      const row = await tx.appConnection.findFirst({
-        where: {
-          deletedAt: null,
-          ...orgConnectionsWhere(caller.organizationId),
-          id: args.sourceConnectionId,
-          sourceConnectionId: null,
-          metadata: { path: ["installationId"], equals: installationId },
-        },
-        select: { id: true, scope: true, workspaceId: true },
-      });
-      if (!row) throw new ServiceError("NOT_FOUND", "Installation not found");
-      if (row.scope === "organization" || !row.workspaceId) {
-        throw new ServiceError(
-          "CONFLICT",
-          "This GitHub account is already shared with every workspace. Turn it on for an agent from the agent's Connections.",
-        );
-      }
-      return promoteConnectionToOrganization(
-        row.workspaceId,
-        caller.organizationId,
-        row.id,
-        tx,
-      );
-    },
-    {
-      isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
-      timeout: 30_000,
-    },
-  );
-  return shared;
 };
 
 // ── One connection's repositories: see, refresh, and change ─────────────────

@@ -40,7 +40,6 @@ const FREE_ORG_CREDENTIAL_FILES = [
   // Connection-native repository grants are free, unlike per-agent policies.
   "packages/api/src/routes/github-app-share.ts",
   "packages/api/src/services/github-app-share-service.ts",
-  "apps/web/src/hooks/use-github-app-share.ts",
   // Org OAuth + credential-resolution cores (also the shared interceptor
   // implementations boot-injected into the oauthOrg/orgAppConfig slots)
   "packages/api/src/apps/oauth-org.ts",

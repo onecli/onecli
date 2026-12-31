@@ -16,8 +16,6 @@ vi.mock("@/lib/api/v2-org-rules", async (real) => ({
   ...rulesApi,
 }));
 
-const gateway = vi.hoisted(() => ({ invalidateGatewayCache: vi.fn() }));
-vi.mock("@/lib/api/cache", () => gateway);
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 
 const { useCreateOrgRule, useDeleteOrgRule, useOrgRules, useUpdateOrgRule } =
@@ -118,21 +116,17 @@ describe("the rule writes", () => {
     remove: useDeleteOrgRule(),
   });
 
-  it.each(writes)(
-    "$name sweeps the rules and leaves the flush to the API",
-    async ({ run, api }) => {
-      api.mockResolvedValue(RULE);
-      const { invalidate, wrapper } = setup();
-      const { result } = renderHook(useAll, { wrapper });
-      await act(async () => {
-        await run(result.current);
-      });
-      expect(invalidate).toHaveBeenCalledWith({
-        queryKey: orgRuleKeys.root(),
-      });
-      expect(gateway.invalidateGatewayCache).not.toHaveBeenCalled();
-    },
-  );
+  it.each(writes)("$name sweeps the rules", async ({ run, api }) => {
+    api.mockResolvedValue(RULE);
+    const { invalidate, wrapper } = setup();
+    const { result } = renderHook(useAll, { wrapper });
+    await act(async () => {
+      await run(result.current);
+    });
+    expect(invalidate).toHaveBeenCalledWith({
+      queryKey: orgRuleKeys.root(),
+    });
+  });
 
   it.each(writes)("$name refused: nothing is swept", async ({ run, api }) => {
     api.mockRejectedValue(new Error("down"));
@@ -142,7 +136,6 @@ describe("the rule writes", () => {
       await run(result.current).catch(() => undefined);
     });
     expect(invalidate).not.toHaveBeenCalled();
-    expect(gateway.invalidateGatewayCache).not.toHaveBeenCalled();
   });
 
   it("sends the create with the key it was given", async () => {

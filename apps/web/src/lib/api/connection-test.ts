@@ -4,7 +4,7 @@ import { getGatewayApiUrl } from "@/lib/gateway-url";
 import { ConnectionTestError } from "./connection-test-error";
 
 export type ConnectionTestScope =
-  | { kind: "workspace"; workspaceId: string | undefined }
+  | { kind: "vault"; vaultId: string | undefined }
   | { kind: "organization"; organizationId: string | undefined };
 
 const responseSchema = z.object({
@@ -29,20 +29,19 @@ const requestConnectionTest = async (
   { connectionId, scope }: ConnectionTestRequest,
   signal: AbortSignal,
 ): Promise<ConnectionTestResponse> => {
-  const scopeId =
-    scope.kind === "workspace" ? scope.workspaceId : scope.organizationId;
+  const scopeId = scope.kind === "vault" ? scope.vaultId : scope.organizationId;
   if (!scopeId?.trim())
     throw new Error("An explicit connection scope is required.");
   if (!connectionId.trim()) throw new Error("A saved connection is required.");
   const { headers, credentials } = await getGatewayFetchOptions();
   signal.throwIfAborted();
-  // The popup has no /w or /org URL. Its explicit scope must override the
+  // The popup's address names no organization and no vault. Its explicit scope must override the
   // ambient auth helper, and an org check must never inherit a workspace.
   const scopedHeaders = new Headers(headers);
   scopedHeaders.delete("X-Workspace-Id");
   scopedHeaders.delete("X-Organization-Id");
   scopedHeaders.set(
-    scope.kind === "workspace" ? "X-Workspace-Id" : "X-Organization-Id",
+    scope.kind === "vault" ? "X-Workspace-Id" : "X-Organization-Id",
     scopeId,
   );
   const response = await fetch(

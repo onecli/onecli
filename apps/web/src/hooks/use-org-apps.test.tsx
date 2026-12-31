@@ -26,11 +26,6 @@ const api = vi.hoisted(() => ({
 }));
 vi.mock("@/lib/api/v2-org-apps", () => api);
 
-const gateway = vi.hoisted(() => ({
-  invalidateGatewayCache: vi.fn<() => Promise<void>>(),
-}));
-vi.mock("@/lib/api/cache", () => gateway);
-
 const { useOrgApp, useOrgApps, useRemoveOrgApp, useSaveOrgApp } =
   await import("./use-org-apps");
 const { V2ApiError } = await import("@/lib/api/v2-client");
@@ -56,7 +51,7 @@ const app = (provider: string): OrgApp => ({
   enabled: true,
   settings: { clientId: "Iv1.abc" },
   hasClientSecret: true,
-  dependents: { orgConnections: 1, workspaceConnections: 2 },
+  dependents: { orgConnections: 1, vaultConnections: 2 },
 });
 
 const PLANTED = "planted-client-secret-0123456789";
@@ -129,7 +124,6 @@ const expectOthersFresh = (client: QueryClient) => {
 
 afterEach(() => {
   for (const fn of Object.values(api)) fn.mockReset();
-  gateway.invalidateGatewayCache.mockReset();
   vi.mocked(toast.success).mockClear();
   vi.mocked(toast.error).mockClear();
 });
@@ -247,16 +241,6 @@ describe("useSaveOrgApp", () => {
     expectOthersFresh(client);
   });
 
-  it("does not call the gateway: the API tells it", async () => {
-    api.save.mockResolvedValue(app("github"));
-    const { wrapper } = setup();
-    const { result } = renderHook(() => useSaveOrgApp("github"), { wrapper });
-    await act(async () => {
-      await result.current.mutateAsync(TYPED);
-    });
-    expect(gateway.invalidateGatewayCache).not.toHaveBeenCalled();
-  });
-
   // The no-value test: what was typed is the mutation's variable. Once the
   // form lets go of the finished call, the client holds it nowhere.
   it("keeps the typed secret nowhere once the call is let go", async () => {
@@ -303,7 +287,6 @@ describe("useSaveOrgApp", () => {
     expect(toast.success).not.toHaveBeenCalled();
     expect(toast.error).not.toHaveBeenCalled();
     expectAppsStale(client, false);
-    expect(gateway.invalidateGatewayCache).not.toHaveBeenCalled();
   });
 });
 
@@ -322,10 +305,9 @@ describe("useRemoveOrgApp", () => {
     expect(toast.success).toHaveBeenCalledWith("OAuth app removed");
     expectAppsStale(client, true);
     expectOthersFresh(client);
-    expect(gateway.invalidateGatewayCache).not.toHaveBeenCalled();
   });
 
-  it("on a refusal: no toast, nothing stale, the gateway not called", async () => {
+  it("on a refusal: no toast, nothing stale", async () => {
     api.remove.mockRejectedValue(refusal(404));
     const { client, wrapper } = setup();
     seed(client);
@@ -339,6 +321,5 @@ describe("useRemoveOrgApp", () => {
     expect(toast.success).not.toHaveBeenCalled();
     expect(toast.error).not.toHaveBeenCalled();
     expectAppsStale(client, false);
-    expect(gateway.invalidateGatewayCache).not.toHaveBeenCalled();
   });
 });

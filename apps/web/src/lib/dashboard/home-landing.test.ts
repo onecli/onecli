@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 /**
- * Where "go to this org" ends: the org's 3.0 overview, with no read of its
+ * Where "go to this org" ends: the org's overview, with no read of its
  * own. The overview asks `/v2/me` and turns a non-member away, so a foreign
  * org id gets the same address as any other.
  */

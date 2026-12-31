@@ -6,14 +6,13 @@ import {
   listConnections,
   listConnectionsByProvider,
   deleteConnection,
-  promoteConnectionToOrganization,
   updateConnectionLabel,
 } from "../services/connection-service";
 import { roleAtLeast, roleOf } from "../providers/access-check";
 import {
   withAudit,
   AUDIT_ACTIONS,
-  AUDIT_SERVICES,
+  AUDIT_RESOURCES,
   AUDIT_SOURCE,
 } from "../services/audit-service";
 import { removeAllBlocklistRules } from "../services/app-blocklist-service";
@@ -70,10 +69,13 @@ export const disconnectOwnedConnection = async (
       userId: auth.userId,
       userEmail: auth.userEmail,
       action: AUDIT_ACTIONS.DISCONNECT,
-      service: AUDIT_SERVICES.APP_CONNECTION,
+      resource: AUDIT_RESOURCES.APP_CONNECTION,
       source: AUDIT_SOURCE.API,
       metadata: isOrg
-        ? { connectionId, scope: "organization" }
+        ? {
+            connectionId,
+            scope: "organization",
+          }
         : { connectionId },
     }),
   );
@@ -96,8 +98,7 @@ export const disconnectOwnedConnection = async (
 
 /**
  * The answer when a non-admin asks to change an organization connection's
- * plain-http setting through a workspace route (403, the promote route's
- * shape).
+ * plain-http setting through a workspace route (403).
  */
 const PLAIN_HTTP_ORG_ADMIN_ONLY = {
   error: {
@@ -152,7 +153,7 @@ const renameOwnedConnection = async (
       userId: auth.userId,
       userEmail: auth.userEmail,
       action: AUDIT_ACTIONS.UPDATE,
-      service: AUDIT_SERVICES.APP_CONNECTION,
+      resource: AUDIT_RESOURCES.APP_CONNECTION,
       source: AUDIT_SOURCE.API,
       metadata: isOrg
         ? { connectionId, scope: "organization", ...plainHttp }
@@ -213,49 +214,6 @@ export const connectionRoutes = () => {
 
   // ── PATCH /connections/:connectionId ── rename / plain-http setting ───
   app.patch("/:connectionId", patchOwnedConnection);
-
-  // ── POST /connections/:connectionId/promote ── move up to the org ──────
-  // Org admins only: an org connection is visible to every workspace.
-  app.post("/:connectionId/promote", async (c) => {
-    const auth = c.get("auth");
-    const workspaceId = requireWorkspaceId(auth);
-    const role = await roleOf(auth.userId, auth.organizationId);
-    if (!roleAtLeast(role, "admin")) {
-      return c.json(
-        {
-          error: {
-            code: "FORBIDDEN",
-            message: "Only organization admins can share a connection",
-          },
-        },
-        403,
-      );
-    }
-    const connectionId = c.req.param("connectionId");
-    const updated = await withAudit(
-      () =>
-        promoteConnectionToOrganization(
-          workspaceId,
-          auth.organizationId,
-          connectionId,
-        ),
-      () => ({
-        organizationId: auth.organizationId,
-        workspaceId,
-        userId: auth.userId,
-        userEmail: auth.userEmail,
-        action: AUDIT_ACTIONS.UPDATE,
-        service: AUDIT_SERVICES.APP_CONNECTION,
-        source: AUDIT_SOURCE.API,
-        metadata: {
-          connectionId,
-          change: "promoted_to_organization",
-          fromWorkspaceId: workspaceId,
-        },
-      }),
-    );
-    return c.json(updated);
-  });
 
   // ── DELETE /connections/:connectionId ── disconnect ────────────────────
   app.delete("/:connectionId", async (c) => {

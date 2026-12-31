@@ -142,11 +142,11 @@ export interface AlwaysAllowCandidate {
   path: string;
   /** The card's title (the gateway's `summary.action`), when known. */
   title?: string | null;
-  /** The connection grant's catalog tool the request hit, named by the
-   * gateway when a grant row that asks for it held the request. This is
+  /** The app service's catalog tool the request hit, named by the
+   * gateway when a permission row that asks for it held the request. This is
    * the permission an Always allow click flips to allowed; without one
    * there is nothing to flip, and the button is not offered. */
-  grantTool?: { connectionId: string; toolId: string } | null;
+  alwaysAllowTool?: { serviceId: string; toolId: string } | null;
 }
 
 /**
@@ -184,7 +184,7 @@ export const reachesSomeone = (c: AlwaysAllowCandidate): boolean => {
 
 /**
  * Whether a card for these requests offers "Always allow": every request on
- * it must name a grant tool to flip (the dialog's "Needs approval" row for
+ * it must name a tool to move (the dialog's "Needs approval" row for
  * that action becomes "Allowed"), and none may reach another person.
  * Admin-ness is the server's check, not this one's.
  */
@@ -192,4 +192,4 @@ export const offersAlwaysAllow = (
   requests: readonly AlwaysAllowCandidate[],
 ): boolean =>
   requests.length > 0 &&
-  requests.every((r) => !!r.grantTool?.toolId && !reachesSomeone(r));
+  requests.every((r) => !!r.alwaysAllowTool?.toolId && !reachesSomeone(r));

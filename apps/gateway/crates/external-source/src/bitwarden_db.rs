@@ -1,4 +1,4 @@
-//! DB-backed `IdentityProvider` and `ConnectionStore` for the Bitwarden external source.
+//! DB-backed `IdentityProvider` and `ConnectionStore` for the Bitwarden secret manager.
 //!
 //! Instead of files, identity keypair and connection/transport state are stored in
 //! the `VaultConnection.connectionData` JSON column (scoped to `provider = "bitwarden"`).
@@ -26,6 +26,28 @@ use crypto::{owners, CiphertextOwner, CryptoService};
 /// writes as a re-pair from elsewhere. `None` until the session has written
 /// or read its row (a pairing that has not persisted yet).
 pub(super) type SharedGeneration = Arc<std::sync::Mutex<Option<ExternalSourceGeneration>>>;
+
+/// Where a session's write-throughs go. A pairing that is not proven yet
+/// holds them in memory, so the vault's current connection is untouched
+/// until the new one works; once committed they go to the row.
+pub(super) enum Persist {
+    /// Write to the vault's row, at the session's generation only.
+    Row,
+    /// Keep the latest data in memory, for the commit to write.
+    Held(Option<BitwardenConnectionData>),
+}
+
+/// A session's [`Persist`], shared with its connection store. The commit
+/// holds the lock while it writes, so no write-through slips in between.
+pub(super) type SharedPersist = Arc<tokio::sync::Mutex<Persist>>;
+
+/// What a store shares with its session: the row generation it moves and
+/// where its writes go.
+#[derive(Clone)]
+pub(super) struct SessionLink {
+    pub(super) generation: SharedGeneration,
+    pub(super) persist: SharedPersist,
+}
 
 // ── BitwardenIdentityProvider ───────────────────────────────────────────
 
@@ -92,20 +114,20 @@ pub struct BitwardenConnectionStore {
     connection: Option<ConnectionInfo>,
     /// The owner the connection data is sealed for.
     owner: ExternalSourceOwner,
-    /// The owning session's generation, advanced by every write-through.
-    generation: SharedGeneration,
+    /// The owning session's generation and write target.
+    link: SessionLink,
 }
 
 impl BitwardenConnectionStore {
     /// Create a new store, loading existing connection from DB if present.
-    pub fn new(
+    pub(crate) fn new(
         pool: PgPool,
         workspace_id: String,
         key_data: Option<Vec<u8>>,
         crypto: Arc<CryptoService>,
         connection_data: Option<&BitwardenConnectionData>,
         owner: ExternalSourceOwner,
-        generation: SharedGeneration,
+        link: SessionLink,
     ) -> Self {
         let connection = connection_data.and_then(|cd| {
             let fingerprint = parse_fingerprint(cd.fingerprint.as_deref()?)?;
@@ -131,13 +153,19 @@ impl BitwardenConnectionStore {
             crypto,
             connection,
             owner,
-            generation,
+            link,
         }
     }
 
-    /// Persist the current connection data to DB (encrypted), and record the
-    /// row's new generation on the owning session.
+    /// Persist the current connection data: held in memory while the
+    /// pairing is not proven, else written to the row (encrypted) if the row
+    /// is still the session's own, recording its new generation.
     async fn write_through(&self, cd: &BitwardenConnectionData) {
+        let mut persist = self.link.persist.lock().await;
+        if let Persist::Held(held) = &mut *persist {
+            *held = Some(cd.clone());
+            return;
+        }
         let json = match encrypt_connection_data(&self.crypto, cd, &self.owner).await {
             Ok(v) => v,
             Err(e) => {
@@ -145,19 +173,30 @@ impl BitwardenConnectionStore {
                 return;
             }
         };
-
-        match db::update_external_source_data(&self.pool, &self.workspace_id, "bitwarden", &json)
-            .await
+        let Some(expected) = self.link.generation.lock().ok().and_then(|g| *g) else {
+            warn!("bitwarden: write-through skipped, the session has no row");
+            return;
+        };
+        match db::update_external_source_data(
+            &self.pool,
+            &self.workspace_id,
+            "bitwarden",
+            &json,
+            expected,
+        )
+        .await
         {
             Ok(Some(generation)) => {
-                if let Ok(mut current) = self.generation.lock() {
+                if let Ok(mut current) = self.link.generation.lock() {
                     *current = Some(generation);
                 }
             }
-            // The connection was disconnected while this write was in flight.
-            // The session keeps its old generation, so its next use sees the
-            // row gone and drops it.
-            Ok(None) => warn!("bitwarden: write-through found no connection row"),
+            // The row was replaced by a newer pairing or removed by a
+            // disconnect while this session ran: its write must not land.
+            // The session keeps its old generation, so its next use drops it.
+            Ok(None) => {
+                warn!("bitwarden: write-through superseded, the row is no longer this session's")
+            }
             Err(e) => warn!(error = %e, "failed to write-through vault connection data"),
         }
     }
@@ -284,8 +323,11 @@ mod tests {
         sqlx::PgPool::connect_lazy("postgres://fake").expect("lazy pool")
     }
 
-    fn no_generation() -> SharedGeneration {
-        Arc::new(std::sync::Mutex::new(None))
+    fn row_link() -> SessionLink {
+        SessionLink {
+            generation: Arc::new(std::sync::Mutex::new(None)),
+            persist: Arc::new(tokio::sync::Mutex::new(Persist::Row)),
+        }
     }
 
     fn test_owner() -> ExternalSourceOwner {
@@ -351,7 +393,7 @@ mod tests {
             test_crypto(),
             None,
             test_owner(),
-            no_generation(),
+            row_link(),
         );
         assert!(store.connection.is_none());
     }
@@ -371,7 +413,7 @@ mod tests {
             test_crypto(),
             Some(&cd),
             test_owner(),
-            no_generation(),
+            row_link(),
         );
 
         let conn = store.connection.as_ref().expect("should have connection");
@@ -392,7 +434,7 @@ mod tests {
             test_crypto(),
             Some(&cd),
             test_owner(),
-            no_generation(),
+            row_link(),
         );
         assert!(store.connection.is_none());
     }
@@ -407,7 +449,7 @@ mod tests {
             test_crypto(),
             None,
             test_owner(),
-            no_generation(),
+            row_link(),
         );
 
         let info = ConnectionInfo {

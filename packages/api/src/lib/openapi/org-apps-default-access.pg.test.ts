@@ -233,25 +233,18 @@ describe.skipIf(!PROOF_URL)(
       }
     });
 
-    it("an agent's credential does not read the list, even beside a signed-in owner", async () => {
+    it("an agent session's token does not read the list, even beside a signed-in owner", async () => {
       const { makeCredential } = await import("../credentials.js");
       const ambient = { [AMBIENT]: OWNER, "x-organization-id": ORG };
       // The owner's own sign-in reads the list this way.
       expect((await saved(ambient)).providers).toEqual([OURS]);
-      // An agent's credential beside it is judged on its own, and refused.
+      // An agent session's token beside it is judged on its own, and refused.
       const beside = await request({
         ...ambient,
-        authorization: `Bearer ${makeCredential("agent").token}`,
+        authorization: `Bearer ${makeCredential("agentSession").token}`,
       });
       expect(beside.status).toBe(401);
       expect(await beside.text()).not.toContain("configured");
-      // The older shape of an agent's token, on its own, is no sign-in.
-      const older = await request({
-        authorization: `Bearer aoc_${made("agent-token")}`,
-        "x-organization-id": ORG,
-      });
-      expect(older.status).toBe(401);
-      expect(await older.text()).not.toContain("configured");
     });
 
     it("a suspended member does not read the list", async () => {

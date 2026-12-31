@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
   allGroupTools,
-  defaultOtherReads,
   toAppPermissionDefinitionSummary,
   toolFactory,
   wildcardCoversGroup,
@@ -130,14 +129,6 @@ describe("toAppPermissionDefinitionSummary", () => {
         unlistedReads: "allow",
       }).unlistedReads,
     ).toBe("allow");
-  });
-});
-
-describe("defaultOtherReads", () => {
-  it("allows other reads only for a catalog that opted in", () => {
-    expect(defaultOtherReads({ unlistedReads: "allow" })).toBe("allow");
-    expect(defaultOtherReads({})).toBe("ask");
-    expect(defaultOtherReads(undefined)).toBe("ask");
   });
 });
 

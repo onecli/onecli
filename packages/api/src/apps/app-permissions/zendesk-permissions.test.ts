@@ -1,9 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { zendeskPermissions } from "./zendesk";
 import { hostMatches, pathMatches } from "../../lib/path-match";
-import { compileConnectionStack } from "../../services/grants-compile";
 import { evaluateNew } from "../../services/policy-translation/evaluator";
-import type { NewRule } from "../../services/policy-translation/types";
+import { permissionStack } from "../../testing/permission-stack";
 
 const toolsFor = (method: string, path: string, host = "acme.zendesk.com") =>
   zendeskPermissions.groups
@@ -114,46 +113,23 @@ describe("Zendesk permission catalog", () => {
     expect(toolsFor("GET", "/api/v2/oauth/tokens.json")).toEqual([]);
   });
 
-  it("allow-first compiled grants cannot bypass the spam block via ordinary updates", () => {
-    const rules: NewRule[] = compileConnectionStack(
-      "Zendesk grant",
-      "zendesk",
+  it("a ticket update that is allowed cannot pass the spam block, whatever the service's own level", () => {
+    const rules = permissionStack(
       {
-        access: "custom",
-        allow: ["update_ticket"],
-        ask: [],
-        // Even permissive catch-alls must not override an explicitly blocked tool.
-        otherReads: "allow",
-        otherWrites: "allow",
+        // Even a service on allow must not override a tool set to never.
+        service: "allow",
+        tools: [
+          { tool: "update_ticket", level: "allow" },
+          { tool: "mark_ticket_spam", level: "never" },
+        ],
       },
-    ).map((rule, priority) => ({
-      scope: "workspace",
-      priority,
-      isDefault: false,
-      source: "grant",
-      name: rule.name,
-      identities: [{ type: "profile", id: "profile-1" }],
-      targets: [
-        {
-          kind: "connection",
-          connectionId: "conn-1",
-          provider: "zendesk",
-          tools: rule.tools,
-          method: rule.method ?? null,
-        },
-      ],
-      action: rule.action,
-      requireApproval: rule.requireApproval,
-      rateLimit: null,
-      rateLimitWindow: null,
-      conditions: null,
-    }));
+      { profileId: "profile-1", connectionId: "conn-1", provider: "zendesk" },
+    );
     const decision = (path: string) =>
       evaluateNew(rules, {
         host: "acme.zendesk.com",
         path,
         method: "PUT",
-        agentId: "agent-1",
         profileId: "profile-1",
         hasInjections: true,
         isLlmHost: false,

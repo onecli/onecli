@@ -3,13 +3,13 @@ import { QueryClient } from "@tanstack/react-query";
 import { describe, expect, it } from "vitest";
 import { rowFromCachedLists } from "./row-from-cached-lists";
 
-const LISTS = ["v2", "items", "list"] as const;
+const LISTS = ["v2", "services", "list"] as const;
 
 const withPages = () => {
   const client = new QueryClient();
   client.setQueryData([...LISTS, "v1", null], {
     data: [
-      { id: "i1", name: "First" },
+      { id: "svc-1", name: "First" },
       { id: "i2", name: "Second" },
     ],
     nextCursor: "c2",
@@ -24,8 +24,8 @@ const withPages = () => {
     pageParams: [null],
   });
   // Another family of keys altogether: never searched.
-  client.setQueryData(["v2", "agents", "list"], {
-    data: [{ id: "a1", name: "Agent" }],
+  client.setQueryData(["v2", "agent-sessions", "list"], {
+    data: [{ id: "sess-1", name: "Session" }],
     nextCursor: null,
   });
   return client;
@@ -47,7 +47,7 @@ describe("rowFromCachedLists", () => {
   it("finds nothing for an id no list holds, or under another key", () => {
     const client = withPages();
     expect(rowFromCachedLists(client, LISTS, "nope")).toBeUndefined();
-    expect(rowFromCachedLists(client, LISTS, "a1")).toBeUndefined();
+    expect(rowFromCachedLists(client, LISTS, "sess-1")).toBeUndefined();
   });
 
   it("skips data that is not a page of rows", () => {

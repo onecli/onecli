@@ -5,8 +5,8 @@ import { throughProxy } from "../src/proxy.js";
 import { scenario, type Cx } from "../src/scenario.js";
 
 /**
- * The request log names every item a request carried, by id, and the
- * credential that made it. Read back from `request_logs` after the gateway
+ * The request log names every service a request carried, by id, and the
+ * agent session that made it. Read back from `request_logs` after the gateway
  * flushed (a clean exit drains the telemetry channel).
  *
  * The drop counter and the 50 ms wait are proven in Rust
@@ -20,19 +20,19 @@ const rowsOf = async (cx: Cx) =>
   cx.db.prisma.$queryRawUnsafe<
     Array<{
       host: string;
-      item_ids: string[];
-      credential_id: string | null;
+      service_ids: string[];
+      agent_session_id: string | null;
       vault_id: string;
       decision: string | null;
-      /** `item_ids = '{}'` in SQL: true only for an empty, non-NULL array. */
-      items_empty: boolean | null;
+      /** `service_ids = '{}'` in SQL: true only for an empty, non-NULL array. */
+      services_empty: boolean | null;
       whole: string;
     }>
   >(
-    `SELECT host, item_ids, credential_id, vault_id, decision,
-            item_ids = '{}' AS items_empty, to_jsonb(r)::text AS whole
+    `SELECT host, service_ids, agent_session_id, vault_id, decision,
+            service_ids = '{}' AS services_empty, to_jsonb(r)::text AS whole
        FROM request_logs r WHERE vault_id = $1 ORDER BY created_at`,
-    cx.ids.workspace,
+    cx.ids.vault,
   );
 
 describe("injection audit", () => {
@@ -41,7 +41,7 @@ describe("injection audit", () => {
     async (cx) => {
       const upstream = await cx.upstream();
       await cx.seed({
-        grantAll: true,
+        permitAll: true,
         secrets: [
           { hostPattern: "127.0.0.1", headerName: "x-test-key", value: SECRET },
         ],
@@ -64,12 +64,12 @@ describe("injection audit", () => {
         });
         const secretRes = await throughProxy(gw.origin, {
           url: upstream.url("/v1/models"),
-          token: cx.ids.agentToken,
+          token: cx.ids.sessionToken,
         });
         expect(secretRes.status).toBe(200);
         const appRes = await throughProxy(gw.origin, {
           url: "http://api.heyreach.io/api/public/auth/CheckApiKey",
-          token: cx.ids.agentToken,
+          token: cx.ids.sessionToken,
           timeoutMs: 30_000,
         });
         expect(appRes.status).toBe(200);
@@ -90,63 +90,66 @@ describe("injection audit", () => {
       ]);
       const [secretRow, appRow] = rows;
       expect(secretRow).toMatchObject({
-        item_ids: [`${cx.ids.workspace}-sec-0`],
-        credential_id: cx.ids.agent,
-        vault_id: cx.ids.workspace,
+        service_ids: [`${cx.ids.vault}-sec-0`],
+        agent_session_id: cx.ids.session,
+        vault_id: cx.ids.vault,
         decision: "allowed",
       });
       expect(appRow).toMatchObject({
-        item_ids: [`${cx.ids.workspace}-conn-0`],
-        credential_id: cx.ids.agent,
-        vault_id: cx.ids.workspace,
+        service_ids: [`${cx.ids.vault}-conn-0`],
+        agent_session_id: cx.ids.session,
+        vault_id: cx.ids.vault,
         decision: "allowed",
       });
-      // No column and no extra_data key holds a value or the agent token.
+      // No column and no extra_data key holds a value or the session token.
       for (const row of rows) {
-        for (const needle of [SECRET, APP_KEY, cx.ids.agentToken]) {
+        for (const needle of [SECRET, APP_KEY, cx.ids.sessionToken]) {
           expect(row.whole).not.toContain(needle);
         }
       }
     },
   );
 
-  scenario("a blocked request records the decision and no item", async (cx) => {
-    const upstream = await cx.upstream();
-    await cx.seed({
-      grantAll: true,
-      secrets: [
-        { hostPattern: "127.0.0.1", headerName: "x-test-key", value: SECRET },
-      ],
-      rules: [
-        {
-          name: "block-local",
-          action: "block",
-          targets: [{ hostPattern: "127.0.0.1" }],
-        },
-      ],
-    });
-    const gw = await cx.startGateway();
-    const res = await throughProxy(gw.origin, {
-      url: upstream.url("/v1/models"),
-      token: cx.ids.agentToken,
-    });
-    expect(res.status).toBe(403);
-    expect((await gw.terminate()).code).toBe(0);
+  scenario(
+    "a blocked request records the decision and no service",
+    async (cx) => {
+      const upstream = await cx.upstream();
+      await cx.seed({
+        permitAll: true,
+        secrets: [
+          { hostPattern: "127.0.0.1", headerName: "x-test-key", value: SECRET },
+        ],
+        rules: [
+          {
+            name: "block-local",
+            action: "block",
+            targets: [{ hostPattern: "127.0.0.1" }],
+          },
+        ],
+      });
+      const gw = await cx.startGateway();
+      const res = await throughProxy(gw.origin, {
+        url: upstream.url("/v1/models"),
+        token: cx.ids.sessionToken,
+      });
+      expect(res.status).toBe(403);
+      expect((await gw.terminate()).code).toBe(0);
 
-    const rows = await rowsOf(cx);
-    expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({
-      item_ids: [],
-      credential_id: cx.ids.agent,
-      decision: "blocked",
-    });
-    // Postgres says empty, not NULL (NULL = '{}' would be NULL here).
-    expect(rows[0]?.items_empty).toBe(true);
-    expect(rows[0]?.whole).not.toContain(SECRET);
-    expect(rows[0]?.whole).not.toContain(cx.ids.agentToken);
-    // Nothing reached the upstream: the block came first.
-    expect(upstream.requests()).toHaveLength(0);
-  });
+      const rows = await rowsOf(cx);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({
+        service_ids: [],
+        agent_session_id: cx.ids.session,
+        decision: "blocked",
+      });
+      // Postgres says empty, not NULL (NULL = '{}' would be NULL here).
+      expect(rows[0]?.services_empty).toBe(true);
+      expect(rows[0]?.whole).not.toContain(SECRET);
+      expect(rows[0]?.whole).not.toContain(cx.ids.sessionToken);
+      // Nothing reached the upstream: the block came first.
+      expect(upstream.requests()).toHaveLength(0);
+    },
+  );
 
   const lastUsedOf = async (cx: Cx, id: string) => {
     const [row] = await cx.db.prisma.$queryRawUnsafe<
@@ -155,65 +158,68 @@ describe("injection audit", () => {
     return row?.last_used_at ?? null;
   };
 
-  scenario("an item's last use is written once within the hour", async (cx) => {
-    const upstream = await cx.upstream();
-    await cx.seed({
-      grantAll: true,
-      secrets: [
-        { hostPattern: "127.0.0.1", headerName: "x-test-key", value: SECRET },
-      ],
-    });
-    const id = `${cx.ids.workspace}-sec-0`;
-    expect(await lastUsedOf(cx, id)).toBeNull();
-
-    const first = await cx.startGateway();
-    const res = await throughProxy(first.origin, {
-      url: upstream.url("/v1/models"),
-      token: cx.ids.agentToken,
-    });
-    expect(res.status).toBe(200);
-    expect((await first.terminate()).code).toBe(0);
-    const stamped = await lastUsedOf(cx, id);
-    expect(stamped).not.toBeNull();
-
-    // A second use within the hour, one that really injected, writes
-    // nothing new.
-    const second = await cx.startGateway();
-    const again = await throughProxy(second.origin, {
-      url: upstream.url("/v1/models"),
-      token: cx.ids.agentToken,
-    });
-    expect(again.status).toBe(200);
-    const seen = await upstream.waitForRequests(2);
-    expect(seen[1]?.header("x-test-key")).toBe(SECRET);
-    expect((await second.terminate()).code).toBe(0);
-    expect(await lastUsedOf(cx, id)).toEqual(stamped);
-  });
-
   scenario(
-    "a turned-off item is not injected, and the request goes out without it",
+    "a service's last use is written once within the hour",
     async (cx) => {
       const upstream = await cx.upstream();
       await cx.seed({
-        grantAll: true,
+        permitAll: true,
+        secrets: [
+          { hostPattern: "127.0.0.1", headerName: "x-test-key", value: SECRET },
+        ],
+      });
+      const id = `${cx.ids.vault}-sec-0`;
+      expect(await lastUsedOf(cx, id)).toBeNull();
+
+      const first = await cx.startGateway();
+      const res = await throughProxy(first.origin, {
+        url: upstream.url("/v1/models"),
+        token: cx.ids.sessionToken,
+      });
+      expect(res.status).toBe(200);
+      expect((await first.terminate()).code).toBe(0);
+      const stamped = await lastUsedOf(cx, id);
+      expect(stamped).not.toBeNull();
+
+      // A second use within the hour, one that really injected, writes
+      // nothing new.
+      const second = await cx.startGateway();
+      const again = await throughProxy(second.origin, {
+        url: upstream.url("/v1/models"),
+        token: cx.ids.sessionToken,
+      });
+      expect(again.status).toBe(200);
+      const seen = await upstream.waitForRequests(2);
+      expect(seen[1]?.header("x-test-key")).toBe(SECRET);
+      expect((await second.terminate()).code).toBe(0);
+      expect(await lastUsedOf(cx, id)).toEqual(stamped);
+    },
+  );
+
+  scenario(
+    "a turned-off service is not injected, and the request goes out without it",
+    async (cx) => {
+      const upstream = await cx.upstream();
+      await cx.seed({
+        permitAll: true,
         secrets: [
           { hostPattern: "127.0.0.1", headerName: "x-test-key", value: SECRET },
         ],
       });
       await cx.db.prisma.$executeRawUnsafe(
         `UPDATE secrets SET enabled = false WHERE id = $1`,
-        `${cx.ids.workspace}-sec-0`,
+        `${cx.ids.vault}-sec-0`,
       );
       const gw = await cx.startGateway();
       const res = await throughProxy(gw.origin, {
         url: upstream.url("/v1/models"),
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
       });
       expect(res.status).toBe(200);
       const [seen] = await upstream.waitForRequests(1);
       expect(seen?.header("x-test-key")).toBeUndefined();
       expect((await gw.terminate()).code).toBe(0);
-      expect(await lastUsedOf(cx, `${cx.ids.workspace}-sec-0`)).toBeNull();
+      expect(await lastUsedOf(cx, `${cx.ids.vault}-sec-0`)).toBeNull();
     },
   );
 });

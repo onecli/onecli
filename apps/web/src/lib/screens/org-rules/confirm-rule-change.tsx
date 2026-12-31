@@ -45,7 +45,7 @@ export const changeWords = (
           }
         : {
             title: `Switch off ${name}?`,
-            body: `It stops applying to ${covers} from each agent's next request. Each item's permission still decides.`,
+            body: `It stops applying to ${covers} from each agent's next request. Each service's permission still decides.`,
             action: "Switch off",
             busy: "Switching off…",
           };

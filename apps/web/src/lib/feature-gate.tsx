@@ -9,145 +9,94 @@ import {
   type ReactNode,
 } from "react";
 import dynamic from "next/dynamic";
-import {
-  BUILD_FEATURE_LABELS,
-  isBuildFeature,
-} from "@onecli/api/lib/build-feature-labels";
-import {
-  buildFeatureLabels,
-  isFeatureAbovePlan,
-  useOrgUsage,
-} from "@private/plans";
-import { useInstance } from "@/hooks/use-instance";
+import { isFeatureAbovePlan, lockWords, useOrgUsage } from "@private/plans";
 
 // Loaded lazily and only rendered once a locked feature was actually hit, so
-// the checkout UI (Stripe graph) stays out of every dashboard page's chunk.
+// the checkout UI stays out of every dashboard page's chunk.
 const UpgradeDialog = dynamic(
   () => import("@private/plans").then((m) => m.FeatureUpgradeDialog),
   { ssr: false },
 );
 
-// Same lazy treatment for the dialog of a build that lacks the feature.
-const AvailableOnCloudDialog = dynamic(
-  () =>
-    import("@/lib/components/available-on-cloud-dialog").then(
-      (m) => m.AvailableOnCloudDialog,
-    ),
-  { ssr: false },
-);
-
-export interface FeatureGate {
-  /** Whether `feature` is locked for this org/instance (drives the upfront lock UI). */
-  isLocked: (feature: string) => boolean;
-  /**
-   * Call when the user selects a gated feature. If locked, opens the matching
-   * dialog (the hosted upgrade where it applies, the "Available on OneCLI
-   * Cloud" dialog in a build without the feature) and returns `true`, so the
-   * caller aborts the selection. Returns `false` when the caller should proceed.
-   */
-  guard: (feature: string) => boolean;
+/**
+ * What a lock says, in the words of the build that locks. Shared screens
+ * draw these and never word a lock themselves: a build without plans
+ * never locks, so its words never show.
+ */
+export interface LockWords {
+  /** After a locked Settings tab's name, for screen readers. */
+  tab: string;
+  /** Under a rule's limit switch, when no limit can be set. */
+  limitLocked: string;
+  /** Under a rule's limit switch, when the rule keeps a limit it cannot change. */
+  limitKept: string;
+  /** The control that opens the upgrade dialog. */
+  seeOptions: string;
 }
 
-/** The build's own labels first, then the shared table. */
-const lockLabel = (feature: string): string | undefined => {
-  if (Object.hasOwn(buildFeatureLabels, feature))
-    return buildFeatureLabels[feature];
-  if (isBuildFeature(feature)) return BUILD_FEATURE_LABELS[feature];
-  return undefined;
+export interface FeatureGate {
+  /** Whether the organization's plan lacks `feature` (drives the upfront lock). */
+  isLocked: (feature: string) => boolean;
+  /**
+   * Call when the user picks a gated control. If it is locked, opens the
+   * upgrade dialog for it and returns `true`, so the caller stops there.
+   * Returns `false` when the caller should go on.
+   */
+  guard: (feature: string) => boolean;
+  /** What a lock says. */
+  words: LockWords;
+}
+
+const OPEN_GATE: FeatureGate = {
+  isLocked: () => false,
+  guard: () => false,
+  words: lockWords,
 };
 
-const NOOP_GATE: FeatureGate = { isLocked: () => false, guard: () => false };
-
-const FeatureGateContext = createContext<FeatureGate>(NOOP_GATE);
+const FeatureGateContext = createContext<FeatureGate>(OPEN_GATE);
 
 /**
- * Provides the feature gate to the dashboard and renders the single shared
- * lock dialog. Mounted once (see the dashboard layout) so consumers call
- * `useFeatureGate()` and never wire their own dialog.
+ * Gives the screens of one organization its feature gate and renders the
+ * one upgrade dialog they share. Mounted once, by the organization layout
+ * (`o/[orgId]/layout.tsx`), so a control calls `useFeatureGate()` and never
+ * wires a dialog of its own.
  *
- * Two locks compose, and each disarms itself off its own turf:
- * - TIER lock (hosted): the usage read never fetches where no tiers run,
- *   so `plan` stays null on self-host and nothing plan-locks.
- * - BUILD lock (a build without the private features, which is the
- *   open-source build): `/v1/instance` reports `entitled: false` there, and
- *   `true` in every build that has them, so nothing locks there. The
- *   open-source build does reach this lock: its shared screens (a
- *   workspace's Share action, the rule editor's people picker) ask it
- *   before opening a control whose routes that build does not have.
- *
- * While either source is still loading (null) its lock is OFF, so nobody
- * is falsely gated; the server stays the source of
- * truth.
+ * The lock follows the organization's plan, the same answer the server
+ * enforces. Where there are no plans (a self-hosted build) the usage read
+ * never runs, so nothing locks. While the plan is still loading nothing
+ * locks either, so nobody is gated on a guess: the server stays the source
+ * of truth.
  */
 export const FeatureGateProvider = ({ children }: { children: ReactNode }) => {
-  const usage = useOrgUsage();
-  const plan = usage?.plan ?? null;
-  const instance = useInstance();
-
+  const plan = useOrgUsage()?.plan ?? null;
   const [open, setOpen] = useState(false);
-  const [feature, setFeature] = useState<
-    | { kind: "plan"; feature: string }
-    | { kind: "build"; feature: string; label: string }
-    | null
-  >(null);
+  const [feature, setFeature] = useState<string | null>(null);
 
-  const planLocked = useCallback(
+  const isLocked = useCallback(
     (f: string) => isFeatureAbovePlan(f, plan),
     [plan],
   );
 
-  const buildLocked = useCallback(
-    (f: string) =>
-      lockLabel(f) !== undefined && instance !== null && !instance.entitled,
-    [instance],
-  );
-
-  const isLocked = useCallback(
-    (f: string) => planLocked(f) || buildLocked(f),
-    [planLocked, buildLocked],
-  );
-
   const guard = useCallback(
     (f: string) => {
-      // planLocked() implies a feature the plan refuses; buildLocked() a
-      // key of the build feature table.
-      if (planLocked(f)) {
-        setFeature({ kind: "plan", feature: f });
-        setOpen(true);
-        return true;
-      }
-      const label = lockLabel(f);
-      if (label !== undefined && buildLocked(f)) {
-        setFeature({ kind: "build", feature: f, label });
-        setOpen(true);
-        return true;
-      }
-      return false;
+      if (!isLocked(f)) return false;
+      setFeature(f);
+      setOpen(true);
+      return true;
     },
-    [planLocked, buildLocked],
+    [isLocked],
   );
 
   const gate = useMemo<FeatureGate>(
-    () => ({ isLocked, guard }),
+    () => ({ isLocked, guard, words: lockWords }),
     [isLocked, guard],
   );
 
   return (
     <FeatureGateContext.Provider value={gate}>
       {children}
-      {feature?.kind === "plan" && (
-        <UpgradeDialog
-          open={open}
-          onOpenChange={setOpen}
-          feature={feature.feature}
-        />
-      )}
-      {feature?.kind === "build" && (
-        <AvailableOnCloudDialog
-          open={open}
-          onOpenChange={setOpen}
-          title={feature.label}
-        />
+      {feature !== null && (
+        <UpgradeDialog open={open} onOpenChange={setOpen} feature={feature} />
       )}
     </FeatureGateContext.Provider>
   );

@@ -1,6 +1,7 @@
 import { PermissionControl } from "./permission-control";
 import { GalleryBlock } from "./gallery-block";
 import { StateCell } from "./state-cell";
+import { SAMPLE_GROUPS } from "./tools-data";
 import { WhatAgentsMayDo } from "./what-agents-may-do";
 
 const MIXED_GROUP = [
@@ -20,6 +21,11 @@ const MIXED_GROUP = [
     ],
   },
 ];
+
+const ALL_NEVER = SAMPLE_GROUPS.map((group) => ({
+  ...group,
+  tools: group.tools.map((tool) => ({ ...tool, level: "never" as const })),
+}));
 
 const REQUESTS_ONLY = [
   {
@@ -66,8 +72,8 @@ export const PermissionBlock = () => (
         error="Could not save. Your changes are still here. Try again."
       />
     </StateCell>
-    <StateCell state="item switched off" wide>
-      <WhatAgentsMayDo vault="Engineering" enabled={false} />
+    <StateCell state="service switched off" wide>
+      <WhatAgentsMayDo vault="Engineering" groups={ALL_NEVER} />
     </StateCell>
     <StateCell state="read-only" wide>
       <WhatAgentsMayDo vault="Engineering" readOnly />

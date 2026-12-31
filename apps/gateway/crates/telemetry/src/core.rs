@@ -7,7 +7,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 // Re-exported: crates that build events need it without depending on `common`.
-pub use common::item_ref::ItemRef;
+pub use common::service_ref::ServiceRef;
 use tokio::sync::{mpsc, watch};
 
 pub const FLUSH_INTERVAL_SECS: u64 = 5;
@@ -31,7 +31,7 @@ const DROP_WARN_INTERVAL: Duration = Duration::from_secs(60);
 pub const DESTINATION_GUARD_RULE_NAME: &str = "Non-public destination";
 
 /// What a [`RequestDecision::CleartextRefused`] row is attributed to in the
-/// "Blocked by" slot: fixed behavior, naming no item.
+/// "Blocked by" slot: fixed behavior, naming no service.
 pub const CLEARTEXT_GUARD_RULE_NAME: &str = "Plain HTTP";
 
 pub enum RequestDecision {
@@ -66,11 +66,18 @@ pub enum RequestDecision {
         /// The user who approved the request.
         approved_by: Option<String>,
     },
+    /// The call's agent took it back while it was kept: it cancelled it, or
+    /// replaced it with another. Nothing was sent, and no person decided.
+    ApprovalCancelled {
+        approval_id: String,
+        triggered_at: String,
+        resolved_at: String,
+    },
     BlockedByDefaultPolicy,
     /// The upstream refused an uncredentialed request and the gateway
-    /// answered with its own guidance (`app_not_connected`,
-    /// `access_restricted`, `credential_not_found`, `credential_unavailable`,
-    /// `connection_host_mismatch`). Its own variant — not `Allowed` — so the
+    /// answered with its own guidance (`no_service`, `not_in_session`,
+    /// `credential_unavailable`,
+    /// `service_host_mismatch`). Its own variant, not `Allowed`, so the
     /// request log keeps the row: an un-injected Allowed event is dropped by
     /// design, which made these failures invisible in the activity feed.
     /// `error` is the guidance error code the agent received.
@@ -114,7 +121,8 @@ impl RequestDecision {
             Self::RateLimited { .. } => "rate_limited",
             Self::ApprovalPending { .. }
             | Self::ApprovalDenied { .. }
-            | Self::ApprovalApproved { .. } => "approval",
+            | Self::ApprovalApproved { .. }
+            | Self::ApprovalCancelled { .. } => "approval",
         }
     }
 }
@@ -122,8 +130,8 @@ impl RequestDecision {
 pub struct RequestEvent {
     pub org_id: String,
     pub workspace_id: String,
-    pub agent_id: String,
-    pub agent_name: String,
+    pub session_id: String,
+    pub session_name: String,
     pub method: String,
     pub host: String,
     pub path: String,
@@ -138,25 +146,17 @@ pub struct RequestEvent {
     pub existing_log_id: Option<String>,
     pub log_id: Option<String>,
     /// The v2 policy rule that decided this request (rule- or default-decided).
-    /// `None` for plain allows and whenever the legacy path decided.
+    /// `None` for plain allows.
     pub matched_rule: Option<policy::MatchedRule>,
     /// A database statement this row is about, literals already replaced by
     /// placeholders (`dbproxy`). Recorded in the request log's `extra_data`
     /// only; never sent to analytics. `None` on every HTTP row.
     pub statement: Option<String>,
-    /// The items whose values this request carried: the refs of the rules
+    /// The services whose values this request carried: the refs of the rules
     /// that applied, deduplicated, in order. Ids only, copied out of the
     /// rules: an event never holds a rule (or a value).
-    pub item_refs: Vec<ItemRef>,
-    /// The agent credential that made the request: the agent id until agent
-    /// credentials carry their own id. Never the token.
-    pub credential_id: Option<String>,
-    /// The vault the agent draws from: set for an agent on its vault's
-    /// profile, `None` for one with no profile row. Not a `request_logs`
-    /// column: that table's `vault_id` is the request's own vault, on
-    /// every row.
-    pub vault_id: Option<String>,
-    /// A granted secret for the host could not be produced, so the request
+    pub service_refs: Vec<ServiceRef>,
+    /// A selected secret for the host could not be produced, so the request
     /// went out without it (`extra_data.credential_unavailable`). Never says
     /// which secret or why.
     pub credential_unavailable: bool,
@@ -168,8 +168,8 @@ pub struct RequestEvent {
 pub struct RequestMeta {
     pub org_id: String,
     pub workspace_id: String,
-    pub agent_id: String,
-    pub agent_name: String,
+    pub session_id: String,
+    pub session_name: String,
     pub method: String,
     pub host: String,
     pub path: String,
@@ -187,12 +187,8 @@ pub struct RequestMeta {
     pub matched_rule: Option<policy::MatchedRule>,
     /// See [`RequestEvent::statement`].
     pub statement: Option<String>,
-    /// See [`RequestEvent::item_refs`].
-    pub item_refs: Vec<ItemRef>,
-    /// See [`RequestEvent::credential_id`].
-    pub credential_id: Option<String>,
-    /// See [`RequestEvent::vault_id`].
-    pub vault_id: Option<String>,
+    /// See [`RequestEvent::service_refs`].
+    pub service_refs: Vec<ServiceRef>,
     /// See [`RequestEvent::credential_unavailable`].
     pub credential_unavailable: bool,
 }
@@ -203,8 +199,8 @@ impl RequestMeta {
         RequestEvent {
             org_id: self.org_id,
             workspace_id: self.workspace_id,
-            agent_id: self.agent_id,
-            agent_name: self.agent_name,
+            session_id: self.session_id,
+            session_name: self.session_name,
             method: self.method,
             host: self.host,
             path: self.path,
@@ -220,9 +216,7 @@ impl RequestMeta {
             log_id: None,
             matched_rule: self.matched_rule,
             statement: self.statement,
-            item_refs: self.item_refs,
-            credential_id: self.credential_id,
-            vault_id: self.vault_id,
+            service_refs: self.service_refs,
             credential_unavailable: self.credential_unavailable,
         }
     }
@@ -299,13 +293,47 @@ impl Default for DropCounter {
 
 pub static DROPS: DropCounter = DropCounter::new();
 
+tokio::task_local! {
+    /// The row of the call being sent ([`as_row`]).
+    static OWN_ROW: String;
+}
+
+/// Run `send`: the gateway's own send of a call that has its row in the
+/// request log already, `log_id`, opened when the call was kept for a
+/// person's approval.
+///
+/// While it runs, [`on_request`] writes that row and no other. A call is
+/// refused on its way by many hands (a rule, the destination guard, a
+/// credential not allowed over clear text), and each records its refusal as
+/// it does for any request: a second row for the one call, counted twice.
+/// Here that row is not written. Whoever sends the call closes its own row
+/// with the refusal.
+///
+/// It holds for what `send` awaits, not for a task it spawns.
+pub async fn as_row<F: std::future::Future>(log_id: String, send: F) -> F::Output {
+    OWN_ROW.scope(log_id, send).await
+}
+
+/// Whether `event` would be a second row for a call that has one
+/// ([`as_row`]).
+fn is_second_row(event: &RequestEvent) -> bool {
+    OWN_ROW
+        .try_with(|own| event.existing_log_id.as_deref() != Some(own.as_str()))
+        .unwrap_or(false)
+}
+
 /// Record a request event, without ever blocking the caller.
 ///
 /// A full channel drops a non-injected event at once. An injected event gets
 /// [`INJECTED_EVENT_WAIT`] more on a spawned task: the callers are sync code
 /// on tokio worker threads, which must never block, and a spawned send
 /// leaves the request itself undelayed. Every drop is counted ([`DROPS`]).
+///
+/// The send of a call that has a row writes no other ([`as_row`]).
 pub fn on_request(mut event: RequestEvent) {
+    if is_second_row(&event) {
+        return;
+    }
     if let Some(tx) = SENDER.get() {
         // A path can carry raw UTF-8, so cut on a character boundary.
         let cut = event.path.floor_char_boundary(MAX_PATH_LEN);
@@ -449,7 +477,7 @@ pub async fn shutdown(deadline: std::time::Duration) {
 pub struct BatchColumns {
     pub ids: Vec<String>,
     pub workspace_ids: Vec<String>,
-    pub agent_ids: Vec<String>,
+    pub session_ids: Vec<String>,
     pub methods: Vec<String>,
     pub hosts: Vec<String>,
     pub paths: Vec<String>,
@@ -460,21 +488,20 @@ pub struct BatchColumns {
     pub matched_rule_logical_ids: Vec<Option<String>>,
     /// One `{id,id}` Postgres array literal per row (UNNEST cannot bind a
     /// `text[][]` of ragged rows, so each row's array travels as text).
-    pub item_ids: Vec<String>,
-    pub credential_ids: Vec<Option<String>>,
+    pub service_ids: Vec<String>,
     pub decisions: Vec<String>,
 }
 
 /// A Postgres array literal of `ids`, each element quoted and escaped.
 #[must_use]
-pub fn pg_text_array(ids: &[ItemRef]) -> String {
+pub fn pg_text_array(ids: &[ServiceRef]) -> String {
     let mut out = String::from("{");
-    for (i, item) in ids.iter().enumerate() {
+    for (i, service) in ids.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
         out.push('"');
-        for c in item.id.chars() {
+        for c in service.id.chars() {
             if c == '"' || c == '\\' {
                 out.push('\\');
             }
@@ -497,7 +524,7 @@ pub fn extract_columns(events: &[&RequestEvent]) -> BatchColumns {
             })
             .collect(),
         workspace_ids: events.iter().map(|e| e.workspace_id.clone()).collect(),
-        agent_ids: events.iter().map(|e| e.agent_id.clone()).collect(),
+        session_ids: events.iter().map(|e| e.session_id.clone()).collect(),
         methods: events.iter().map(|e| e.method.clone()).collect(),
         hosts: events.iter().map(|e| e.host.clone()).collect(),
         paths: events.iter().map(|e| e.path.clone()).collect(),
@@ -509,8 +536,10 @@ pub fn extract_columns(events: &[&RequestEvent]) -> BatchColumns {
             .iter()
             .map(|e| e.matched_rule.as_ref().map(|m| m.logical_id.clone()))
             .collect(),
-        item_ids: events.iter().map(|e| pg_text_array(&e.item_refs)).collect(),
-        credential_ids: events.iter().map(|e| e.credential_id.clone()).collect(),
+        service_ids: events
+            .iter()
+            .map(|e| pg_text_array(&e.service_refs))
+            .collect(),
         decisions: events
             .iter()
             .map(|e| e.decision.column().to_string())
@@ -522,12 +551,38 @@ pub fn extract_columns(events: &[&RequestEvent]) -> BatchColumns {
 mod tests {
     use super::*;
 
+    /// The send of a call that has a row writes that row and no other: not
+    /// a new one, and not another call's. Outside such a send every row is
+    /// written.
+    #[tokio::test]
+    async fn the_send_of_a_call_that_has_a_row_writes_no_other() {
+        let naming = |row: Option<&str>| RequestEvent {
+            existing_log_id: row.map(str::to_string),
+            ..base_event()
+        };
+        let (new, own, other) = (naming(None), naming(Some("row-1")), naming(Some("row-2")));
+
+        for event in [&new, &own, &other] {
+            assert!(!is_second_row(event), "no call is being sent here");
+        }
+        as_row("row-1".to_string(), async {
+            assert!(is_second_row(&new), "a new row");
+            assert!(is_second_row(&other), "another call's row");
+            assert!(!is_second_row(&own), "its own row");
+            // What the send awaits is the send.
+            tokio::task::yield_now().await;
+            assert!(is_second_row(&new), "after a wait");
+        })
+        .await;
+        assert!(!is_second_row(&new), "the send is over");
+    }
+
     fn base_event() -> RequestEvent {
         RequestEvent {
             org_id: "org1".into(),
             workspace_id: "p1".into(),
-            agent_id: "a1".into(),
-            agent_name: "test".into(),
+            session_id: "session_1".into(),
+            session_name: "test".into(),
             method: "POST".into(),
             host: "api.anthropic.com".into(),
             path: "/v1/messages".into(),
@@ -543,9 +598,7 @@ mod tests {
             log_id: None,
             matched_rule: None,
             statement: None,
-            item_refs: Vec::new(),
-            credential_id: None,
-            vault_id: None,
+            service_refs: Vec::new(),
             credential_unavailable: false,
         }
     }
@@ -731,6 +784,14 @@ mod tests {
                 },
                 "approval",
             ),
+            (
+                RequestDecision::ApprovalCancelled {
+                    approval_id: approval(),
+                    triggered_at: approval(),
+                    resolved_at: approval(),
+                },
+                "approval",
+            ),
         ];
         for (decision, word) in cases {
             assert_eq!(decision.column(), word);
@@ -738,23 +799,25 @@ mod tests {
     }
 
     #[test]
-    fn the_columns_carry_ids_credential_and_decision() {
+    fn the_columns_carry_ids_session_and_decision() {
         let mut ev = base_event();
-        ev.item_refs = vec![ItemRef::secret("s1"), ItemRef::app_connection("c1")];
-        ev.credential_id = Some("a1".into());
+        ev.service_refs = vec![ServiceRef::secret("s1"), ServiceRef::app_connection("c1")];
         ev.decision = RequestDecision::Blocked {
             rule_name: "r".into(),
         };
         let plain = base_event();
         let c = extract_columns(&[&ev, &plain]);
-        assert_eq!(c.item_ids, vec![r#"{"s1","c1"}"#, "{}"]);
-        assert_eq!(c.credential_ids, vec![Some("a1".to_string()), None]);
+        assert_eq!(c.service_ids, vec![r#"{"s1","c1"}"#, "{}"]);
+        assert_eq!(
+            c.session_ids,
+            vec!["session_1".to_string(), "session_1".to_string()]
+        );
         assert_eq!(c.decisions, vec!["blocked", "allowed"]);
     }
 
     #[test]
     fn an_array_literal_escapes_quotes_and_backslashes() {
-        let ids = [ItemRef::secret(r#"a"b\c"#), ItemRef::secret("d,e")];
+        let ids = [ServiceRef::secret(r#"a"b\c"#), ServiceRef::secret("d,e")];
         assert_eq!(pg_text_array(&ids), r#"{"a\"b\\c","d,e"}"#);
     }
 }

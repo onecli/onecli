@@ -26,7 +26,7 @@
 //!
 //! One set of destinations no allowlist opens: the gateway's OWN data stores
 //! (its Postgres and Redis, `OwnStores`). An operator who allows a private
-//! range to reach an internal service would otherwise also hand every agent
+//! range to reach an internal service would otherwise also hand every session
 //! the gateway's database, which holds every tenant's encrypted credentials.
 
 use std::fmt;
@@ -76,15 +76,26 @@ pub enum Restricted {
 #[derive(Debug, Clone)]
 pub struct DestinationNotAllowed {
     pub host: String,
+    /// It is one of the gateway's own data stores, which no setting opens.
+    /// Otherwise a private or reserved address, which [`ALLOW_ENV`] can open.
+    pub own_store: bool,
 }
 
 impl fmt::Display for DestinationNotAllowed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "destination {} is not a public address (allow it with {ALLOW_ENV})",
-            self.host
-        )
+        if self.own_store {
+            write!(
+                f,
+                "destination {} is one of this gateway's own data stores, which no setting opens",
+                self.host
+            )
+        } else {
+            write!(
+                f,
+                "destination {} is not a public address (allow it with {ALLOW_ENV})",
+                self.host
+            )
+        }
     }
 }
 
@@ -640,6 +651,7 @@ pub fn check_url(policy: &EgressPolicy, url: &str) -> Result<(), DestinationNotA
     } else {
         Err(DestinationNotAllowed {
             host: host.to_string(),
+            own_store: false,
         })
     }
 }
@@ -741,7 +753,15 @@ pub async fn resolve_checked(
         .collect();
     if permitted.is_empty() && !resolved.is_empty() {
         warn!(host = %bare, "egress guard: refused non-public destination");
-        return Err(ResolveError::Refused(DestinationNotAllowed { host: bare }));
+        // Named as an own store only when nothing but that kept it out: an
+        // operator who allows the address still cannot open it.
+        let own_store = resolved
+            .iter()
+            .any(|a| a.port() != 0 && is_own_store(*a) && policy.permits(&bare, a.ip()));
+        return Err(ResolveError::Refused(DestinationNotAllowed {
+            host: bare,
+            own_store,
+        }));
     }
     Ok(permitted)
 }
@@ -1244,7 +1264,20 @@ mod tests {
         let refused = resolve_checked(&allow_all, "127.0.0.1", 55_432)
             .await
             .unwrap_err();
-        assert!(matches!(refused, ResolveError::Refused(_)), "{refused}");
+        assert!(
+            matches!(&refused, ResolveError::Refused(r) if r.own_store),
+            "refused as an own store, which no setting opens: {refused}"
+        );
+        // Where the policy refuses the address anyway, the setting is what
+        // would open it, so that is what the refusal names.
+        let (allow_none, _) = EgressPolicy::parse("");
+        let private = resolve_checked(&allow_none, "127.0.0.1", 55_432)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&private, ResolveError::Refused(r) if !r.own_store),
+            "{private}"
+        );
         assert!(!resolve_checked(&allow_all, "127.0.0.1", 55_433)
             .await
             .unwrap()

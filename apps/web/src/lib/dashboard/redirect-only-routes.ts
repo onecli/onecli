@@ -1,6 +1,6 @@
 /**
  * The dashboard URLs that are only redirects now: every old address of a
- * page that moved to a 3.0 screen. Their page renders
+ * page that moved. Their page renders
  * nothing; the server answers with the new address.
  *
  * Next streams that answer to the browser inside the page, so it is applied
@@ -17,19 +17,20 @@
 export const REDIRECT_ONLY_ROUTES = [
   // Settings is its first tab, General.
   "/o/*/settings",
+  // Activity is Usage's second tab: a vault's old Activity address opens
+  // it, kept to that vault.
+  "/o/*/v/*/activity",
+  // A service opens in a panel over its vault's Services: its old address
+  // opens that, on the tab a link named.
+  "/o/*/v/*/services/*",
+  // A session opens in a panel over its vault's list: its old address
+  // opens that, with the request a link named.
+  "/o/*/v/*/sessions/*",
   // The account's audit log is gone: an old link opens the account.
   "/account/audit-logs",
 ] as const;
 
 const SEGMENT = "[^/]+";
-
-/**
- * Every old workspace address, at any depth. One page answers them all
- * (`w/[workspaceId]/[...rest]`): it draws only a skeleton while it asks
- * `/v2` where the vault lives, then sends the browser to the 3.0 screen.
- * A client page, so the route-tree check above cannot see it forward.
- */
-const OLD_WORKSPACE = /^\/w\/[^/]+(?:\/.*)?$/;
 
 /**
  * The org index (`/org`): a client page too, drawing a spinner while it
@@ -53,13 +54,11 @@ const PATTERN =
 /** Whether `pathname` is one of the dashboard's old addresses, a page that
  *  only forwards to its new one. */
 export const isRedirectOnlyPath = (pathname: string): boolean =>
-  (PATTERN?.test(pathname) ?? false) ||
-  OLD_WORKSPACE.test(pathname) ||
-  ORG_INDEX.test(pathname);
+  (PATTERN?.test(pathname) ?? false) || ORG_INDEX.test(pathname);
 
 /**
  * The account's addresses (`lib/account/account-page`, every page under
- * `/account`): the person's profile, a page in the 3.0 shell.
+ * `/account`): the person's profile, a page in the shell.
  */
 export const isAccountPath = (pathname: string): boolean =>
   /^\/account(?:\/|$)/.test(pathname);

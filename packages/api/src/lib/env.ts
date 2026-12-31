@@ -63,13 +63,9 @@ export const getApiInternalUrl = (): string =>
 
 // ── Auth & Encryption ───────────────────────────────────────────────────
 
-/**
- * Signs self-hosted session cookies (better-auth), and is the HMAC key the
- * gateway verifies them with. Required on a self-hosted deployment — without
- * it nobody can sign in. Unset on cloud, which authenticates with the hosted
- * sign-in.
- */
-export const BETTER_AUTH_SECRET = process.env.BETTER_AUTH_SECRET ?? "";
+// The session-signing secret (BETTER_AUTH_SECRET, or AUTH_SECRET) is not read
+// here: `sessionSecret()` in ./session-secret reads it at call time, by the
+// rule the gateway checks session cookies with.
 
 // UNSUBSCRIBE_TOKEN_SECRET is deliberately NOT exported here: the
 // unsubscribe-token service reads it at call time and FAILS CLOSED when

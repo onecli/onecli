@@ -1,7 +1,7 @@
 import { describe, expect, vi } from "vitest";
 
 import { decideApproval, waitForApproval } from "../src/control.js";
-import { startHeldRequest } from "../src/proxy.js";
+import { keepRequest } from "../src/proxy.js";
 import { scenario } from "../src/scenario.js";
 
 /**
@@ -67,31 +67,23 @@ describe("old keys, stored as their hash", () => {
       expect(asWorkspace.status).toBe(200);
       // `/me` answers the person's id: the key is still that person's.
       expect(await asWorkspace.text()).toBe(cx.ids.user);
-      const asOrganization = await me(
-        gw.origin,
-        organizationKey,
-        cx.ids.workspace,
-      );
+      const asOrganization = await me(gw.origin, organizationKey, cx.ids.vault);
       expect(asOrganization.status).toBe(200);
       expect(await asOrganization.text()).toBe(cx.ids.user);
 
       // A second workspace of the same organization, for the fence below.
-      const other = `${cx.ids.workspace}-other`;
+      const other = `${cx.ids.vault}-other`;
       await cx.db.prisma.workspace.create({
         data: { id: other, name: other, organizationId: cx.ids.org },
       });
 
       // It decides a held call, recorded in its person's name.
-      const held = await startHeldRequest(
-        gw.origin,
-        {
-          method: "POST",
-          url: upstream.url("/v1/send"),
-          token: cx.ids.agentToken,
-          body: "{}",
-        },
-        300,
-      );
+      const kept = await keepRequest(gw.origin, {
+        method: "POST",
+        url: upstream.url("/v1/send"),
+        token: cx.ids.sessionToken,
+        body: "{}",
+      });
       const approval = await waitForApproval(gw, workspaceKey);
 
       // The workspace key reaches the workspace it reached before and no
@@ -111,7 +103,7 @@ describe("old keys, stored as their hash", () => {
       };
       expect(await listed(workspaceKey, other)).toContain(approval.id);
       expect(await listed(organizationKey, other)).not.toContain(approval.id);
-      expect(await listed(organizationKey, cx.ids.workspace)).toContain(
+      expect(await listed(organizationKey, cx.ids.vault)).toContain(
         approval.id,
       );
       const decided = await decideApproval(
@@ -121,7 +113,7 @@ describe("old keys, stored as their hash", () => {
         "approve",
       );
       expect(decided.status).toBe(200);
-      expect((await held.response).status).toBe(200);
+      expect((await kept.collect()).status).toBe(200);
       await vi.waitFor(
         async () => {
           const rows = await cx.db.prisma.requestLog.findMany({
@@ -156,9 +148,9 @@ describe("old keys, stored as their hash", () => {
       const organizationKey = cx.ids.orgApiKey;
       const gw = await cx.startGateway();
       expect((await me(gw.origin, workspaceKey)).status).toBe(200);
-      expect(
-        (await me(gw.origin, organizationKey, cx.ids.workspace)).status,
-      ).toBe(200);
+      expect((await me(gw.origin, organizationKey, cx.ids.vault)).status).toBe(
+        200,
+      );
 
       // A gateway with no pepper cannot hash, and nothing holds the key
       // itself: there is no other way in.
@@ -167,7 +159,7 @@ describe("old keys, stored as their hash", () => {
       });
       expect((await me(noPepper.origin, workspaceKey)).status).toBe(401);
       expect(
-        (await me(noPepper.origin, organizationKey, cx.ids.workspace)).status,
+        (await me(noPepper.origin, organizationKey, cx.ids.vault)).status,
       ).toBe(401);
 
       // A key that differs in its last character matches no row.
@@ -186,9 +178,9 @@ describe("old keys, stored as their hash", () => {
         data: { status: "suspended" },
       });
       expect((await me(gw.origin, workspaceKey)).status).toBe(401);
-      expect(
-        (await me(gw.origin, organizationKey, cx.ids.workspace)).status,
-      ).toBe(401);
+      expect((await me(gw.origin, organizationKey, cx.ids.vault)).status).toBe(
+        401,
+      );
       await cx.db.prisma.organizationMember.updateMany({
         where: membership,
         data: { status: "active" },
@@ -199,7 +191,7 @@ describe("old keys, stored as their hash", () => {
       // in the key's own organization. Pointed at one of another
       // organization, the key is refused, and put back it works again.
       const outside = `${cx.ids.org}-outside`;
-      const outsideWorkspace = `${cx.ids.workspace}-outside`;
+      const outsideWorkspace = `${cx.ids.vault}-outside`;
       await cx.db.prisma.organization.create({
         data: { id: outside, name: outside, slug: outside },
       });
@@ -210,7 +202,7 @@ describe("old keys, stored as their hash", () => {
           organizationId: outside,
         },
       });
-      const workspaceRowId = `${cx.ids.workspace}-key`;
+      const workspaceRowId = `${cx.ids.vault}-key`;
       await cx.db.prisma.managingKey.update({
         where: { id: workspaceRowId },
         data: { legacyWorkspaceId: outsideWorkspace },
@@ -218,7 +210,7 @@ describe("old keys, stored as their hash", () => {
       expect((await me(gw.origin, workspaceKey)).status).toBe(401);
       await cx.db.prisma.managingKey.update({
         where: { id: workspaceRowId },
-        data: { legacyWorkspaceId: cx.ids.workspace },
+        data: { legacyWorkspaceId: cx.ids.vault },
       });
       expect((await me(gw.origin, workspaceKey)).status).toBe(200);
 
@@ -246,9 +238,9 @@ describe("old keys, stored as their hash", () => {
         data: { revokedAt: new Date() },
       });
       expect((await me(gw.origin, workspaceKey)).status).toBe(401);
-      expect(
-        (await me(gw.origin, organizationKey, cx.ids.workspace)).status,
-      ).toBe(200);
+      expect((await me(gw.origin, organizationKey, cx.ids.vault)).status).toBe(
+        200,
+      );
     },
   );
 });

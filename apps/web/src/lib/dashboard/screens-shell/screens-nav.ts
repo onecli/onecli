@@ -1,24 +1,35 @@
 import {
   Bot,
   ChartColumn,
+  IdCard,
+  KeyRound,
   LayoutGrid,
-  Lock,
+  LockKeyhole,
   type LucideIcon,
 } from "lucide-react";
 import {
   isScreensPath,
+  orgHomePath,
   SCREENS_PATH_RE,
   screenPath,
-  type ScreenPage,
+  screensVaultPage,
+  vaultPath,
+  type VaultPage,
 } from "@/lib/navigation";
 
 /**
- * The 3.0 sidebar's page rows. A vault and an item sit under Vaults. An
- * agent sits under Agents, which lists every vault's agents. Activity has
- * no row of its own: pages link to it (the "Requests today" tile, "All
- * activity"), and it lights the Usage row.
+ * The sidebar's rows. The first five are the open vault's pages: a session
+ * sits under Agent sessions, a service under Services, a machine under
+ * Access. Usage is the organization's, and the one organization row every
+ * build draws. Activity is a tab of Usage.
  */
-export type ScreensNavId = "overview" | "vaults" | "agents" | "usage";
+export type ScreensNavId =
+  | "overview"
+  | "services"
+  | "secret-managers"
+  | "access"
+  | "sessions"
+  | "usage";
 
 export interface ScreensNavRow {
   id: ScreensNavId;
@@ -27,55 +38,62 @@ export interface ScreensNavRow {
   href: string;
 }
 
-const ROWS: readonly {
-  id: ScreensNavId;
+const VAULT_ROWS: readonly {
+  id: Exclude<ScreensNavId, "usage">;
   title: string;
   icon: LucideIcon;
-  page: ScreenPage;
-  /** Matches what follows `/o/<orgId>` on the pages this row owns. */
-  owns: RegExp;
+  page: VaultPage;
 }[] = [
-  { id: "overview", title: "Overview", icon: LayoutGrid, page: "", owns: /^$/ },
+  { id: "overview", title: "Overview", icon: LayoutGrid, page: "" },
+  { id: "sessions", title: "Agent sessions", icon: Bot, page: "sessions" },
+  { id: "services", title: "Services", icon: KeyRound, page: "services" },
   {
-    id: "vaults",
-    title: "Vaults",
-    icon: Lock,
-    page: "vaults",
-    owns: /^\/(?:vaults|v|i)(?:\/|$)/,
+    id: "secret-managers",
+    title: "Secret managers",
+    icon: LockKeyhole,
+    page: "secret-managers",
   },
-  {
-    id: "agents",
-    title: "Agents",
-    icon: Bot,
-    page: "agents",
-    owns: /^\/(?:agents|a)(?:\/|$)/,
-  },
-  {
-    id: "usage",
-    title: "Usage",
-    icon: ChartColumn,
-    page: "usage",
-    owns: /^\/(?:usage|activity)(?:\/|$)/,
-  },
+  { id: "access", title: "Access", icon: IdCard, page: "access" },
 ];
 
-/** The rows' ids, in order: for a picture of the rows before they draw. */
-export const SCREENS_NAV_IDS: readonly ScreensNavId[] = ROWS.map(
+/** The vault rows' ids, in order: for a picture of the rows before they
+ *  draw. */
+export const SCREENS_NAV_IDS: readonly ScreensNavId[] = VAULT_ROWS.map(
   (row) => row.id,
 );
 
-/** The rows for one organization, in order. */
-export const screensNavRows = (orgId: string): ScreensNavRow[] =>
-  ROWS.map(({ id, title, icon, page }) => ({
+/**
+ * The open vault's rows, in order. With no vault known yet (a first visit
+ * that landed on an organization page), each leads to `/o/<orgId>`, which
+ * forwards to a vault.
+ */
+export const screensNavRows = (
+  orgId: string,
+  vaultId: string | null,
+): ScreensNavRow[] =>
+  VAULT_ROWS.map(({ id, title, icon, page }) => ({
     id,
     title,
     icon,
-    href: screenPath(orgId, page),
+    href:
+      vaultId === null ? orgHomePath(orgId) : vaultPath(orgId, vaultId, page),
   }));
 
-/** The row that owns `pathname`, or null (settings, or not a 3.0 screen). */
+/** The organization's Usage row. */
+export const usageNavRow = (orgId: string): ScreensNavRow => ({
+  id: "usage",
+  title: "Usage",
+  icon: ChartColumn,
+  href: screenPath(orgId, "usage"),
+});
+
+/** The row that owns `pathname`, or null (All vaults, settings, or not a
+ *  dashboard screen). */
 export const activeScreensNavId = (pathname: string): ScreensNavId | null => {
   if (!isScreensPath(pathname)) return null;
-  const rest = pathname.replace(SCREENS_PATH_RE, "").replace(/\/+$/, "");
-  return ROWS.find((row) => row.owns.test(rest))?.id ?? null;
+  const page = screensVaultPage(pathname);
+  if (page !== null)
+    return VAULT_ROWS.find((row) => row.page === page)?.id ?? null;
+  const rest = pathname.replace(SCREENS_PATH_RE, "");
+  return /^\/usage(?:\/|$)/.test(rest) ? "usage" : null;
 };

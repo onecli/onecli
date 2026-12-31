@@ -1,10 +1,14 @@
-import type { ActivityResult, ActivityRow } from "@/lib/api/v2-activity";
+import {
+  ACTIVITY_SEARCH_MAX,
+  type ActivityResult,
+  type ActivityRow,
+} from "@/lib/api/v2-activity";
 import type { App } from "@/lib/api/v2-apps";
 import {
   isLlmProvider,
   LLM_PROVIDERS,
   type LlmProvider,
-} from "@/lib/screens/add-item/add-item-words";
+} from "@/lib/screens/add-service/add-service-words";
 import { dayLabel } from "@/lib/screens/usage/day-series";
 
 const MINUTE_MS = 60_000;
@@ -31,8 +35,66 @@ export const RESULT_WORDS: Record<ActivityResult, string> = {
 export const resultWords = (result: ActivityRow["result"]): string =>
   result === null ? "Not recorded" : RESULT_WORDS[result];
 
+/** How a request held for a person ended. */
+export type ApprovalOutcome = NonNullable<ActivityRow["approval"]>;
+
+const APPROVAL_WORDS: Record<ApprovalOutcome, string> = {
+  approved: "Approved",
+  denied: "Denied",
+  expired: "Ran out",
+  cancelled: "Cancelled",
+};
+
+/**
+ * What happened to a request, as the log and a request's details say it. A
+ * held request says how it ended (approved, denied, ran out, or cancelled
+ * by its agent). One still waiting, and one whose end is not known, says
+ * it asked. Every other result reads as `resultWords`. Who answered is
+ * `answererWords`.
+ */
+export const outcomeWords = ({
+  result,
+  approval,
+}: Pick<ActivityRow, "result" | "approval">): string =>
+  result === "approval" && approval !== null
+    ? APPROVAL_WORDS[approval]
+    : resultWords(result);
+
+/**
+ * Who approved or denied a held request: "Dana Levi", or "Dana Levi (left)"
+ * once they are no longer an active member. A person who was removed, or
+ * whose account is gone, has no name to give.
+ */
+export const answererWords = ({
+  person,
+  left,
+}: NonNullable<ActivityRow["answeredBy"]>): string =>
+  person === null ? "A former member" : `${person}${left ? " (left)" : ""}`;
+
 /** A result where the gateway stepped in: blocked, held or rate limited. */
 export type SteppedInResult = Exclude<ActivityResult, "allowed">;
+
+/** A row the gateway stepped in on, as its badge reads it. */
+export interface SteppedInOutcome {
+  result: SteppedInResult;
+  approval: ActivityRow["approval"];
+}
+
+/**
+ * The colour of an outcome's badge: `allow` for a held request a person
+ * approved, `never` for a blocked one and a denied one, `ask` for the rest
+ * (rate limited, ran out, cancelled, still waiting or not known).
+ */
+export const outcomeVariant = ({
+  result,
+  approval,
+}: SteppedInOutcome): "allow" | "ask" | "never" => {
+  if (result === "blocked") return "never";
+  if (result !== "approval") return "ask";
+  if (approval === "approved") return "allow";
+  if (approval === "denied") return "never";
+  return "ask";
+};
 
 /** Whether the gateway did more than pass the request. An allowed row, and
  *  an older row with no result, did not. */
@@ -51,16 +113,31 @@ export const requestWords = ({
 /** How many characters of an id stand in for a name that is not known. */
 const SHORT_ID_LENGTH = 8;
 
-/** An id's short form, for a vault, agent or item whose name is not known. */
+/** An id's short form, for a vault, agent or service whose name is not known. */
 export const shortId = (id: string): string =>
   id.length > SHORT_ID_LENGTH ? `${id.slice(0, SHORT_ID_LENGTH)}…` : id;
 
+/**
+ * The names more than one of `names` has. A session's name is a label, so
+ * two sessions can share one (every `onecli run` of an agent on one
+ * machine): a list tells those apart by the start of their ids.
+ */
+export const repeatedNames = (names: Iterable<string>): ReadonlySet<string> => {
+  const seen = new Set<string>();
+  const repeated = new Set<string>();
+  for (const name of names) {
+    if (seen.has(name)) repeated.add(name);
+    else seen.add(name);
+  }
+  return repeated;
+};
+
 /** The agent's name, or its short id when the agent was removed since. */
-export const agentWords = ({
-  agentName,
-  agentId,
-}: Pick<ActivityRow, "agentName" | "agentId">): string =>
-  agentName ?? `Removed agent ${shortId(agentId)}`;
+export const sessionWords = ({
+  sessionName,
+  sessionId,
+}: Pick<ActivityRow, "sessionName" | "sessionId">): string =>
+  sessionName ?? `Removed session ${shortId(sessionId)}`;
 
 export interface ProviderWords {
   name: string;
@@ -69,7 +146,7 @@ export interface ProviderWords {
 }
 
 /** The LLM providers' own domains, for a request the gateway names by
- *  host. Their names and marks are the Add item dialog's. */
+ *  host. Their names and marks are the Add service dialog's. */
 const LLM_DOMAINS: Record<string, LlmProvider> = {
   "anthropic.com": "anthropic",
   "openai.com": "openai",
@@ -174,3 +251,18 @@ export const rangeLabel = (from: string | null, to: string | null): string => {
   const last = dayLabel(to.slice(0, 10));
   return first === last ? first : `${first} to ${last}`;
 };
+
+/** `?q=` as the log asks for it: trimmed, and no longer than the API
+ *  takes. */
+export const activitySearchFrom = (raw: string | null): string =>
+  (raw ?? "").trim().slice(0, ACTIVITY_SEARCH_MAX);
+
+/** "1 request waiting on you", "3 requests waiting on you". */
+export const waitingTitle = (count: number): string =>
+  `${count} ${count === 1 ? "request" : "requests"} waiting on you`;
+
+/** "Always allow Send message", or the plain words when the tool has no
+ *  name to give (the service's permissions could not be read, or do not
+ *  list it). */
+export const alwaysAllowLabel = (toolName: string | undefined): string =>
+  toolName ? `Always allow ${toolName}` : "Always allow this tool";

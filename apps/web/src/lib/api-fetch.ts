@@ -24,10 +24,6 @@ export const getAuthToken = async (): Promise<string | undefined> => {
   return getSessionToken();
 };
 
-/** The `/w/<id>` workspace of the screen on display (`committedApiScope`). */
-export const getWorkspaceId = (): string | undefined =>
-  committedApiScope().workspaceId;
-
 /** The organization of the screen on display (`committedApiScope`). */
 export const getOrganizationId = (): string | undefined =>
   committedApiScope().organizationId;
@@ -37,7 +33,6 @@ export const apiFetch = async (
   options?: RequestInit,
 ): Promise<Response> => {
   const token = await getAuthToken();
-  const workspaceId = getWorkspaceId();
   const organizationId = getOrganizationId();
 
   return fetch(`${API_ORIGIN}${path}`, {
@@ -50,7 +45,6 @@ export const apiFetch = async (
     headers: {
       "Content-Type": "application/json",
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      ...(workspaceId ? { "X-Workspace-Id": workspaceId } : {}),
       ...(organizationId ? { "X-Organization-Id": organizationId } : {}),
       ...(options?.headers as Record<string, string> | undefined),
     },
@@ -74,7 +68,6 @@ export const apiUpload = async (
   },
 ): Promise<Response> => {
   const token = await getAuthToken();
-  const workspaceId = getWorkspaceId();
   const organizationId = getOrganizationId();
 
   return fetch(`${API_ORIGIN}${path}`, {
@@ -86,7 +79,6 @@ export const apiUpload = async (
     headers: {
       "Content-Type": options.contentType || "application/octet-stream",
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      ...(workspaceId ? { "X-Workspace-Id": workspaceId } : {}),
       ...(organizationId ? { "X-Organization-Id": organizationId } : {}),
       ...options.headers,
     },

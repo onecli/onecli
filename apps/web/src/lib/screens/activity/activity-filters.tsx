@@ -13,17 +13,14 @@ import {
   RESULT_WORDS,
   TIME_SPANS,
   TIME_SPAN_ORDER,
-  shortId,
   timeSpanFrom,
   type TimeSpan,
 } from "./activity-words";
-
-/** The select value that means "no filter". Not an id the API makes. */
-export const ALL = "all";
+import { ALL, NamedFilter } from "./named-filter";
 
 export interface ActivityFiltersValue {
-  vault: string | null;
-  agent: string | null;
+  /** The Vault filter's pick. Only where the log is over every vault. */
+  vault?: string | null;
   result: ActivityResult | null;
   time: TimeSpan;
 }
@@ -31,10 +28,9 @@ export interface ActivityFiltersValue {
 export interface ActivityFiltersProps {
   value: ActivityFiltersValue;
   onChange: (next: Partial<ActivityFiltersValue>) => void;
-  /** The first vaults, for the Vault filter. Null hides it (a vault tab). */
-  vaults: Named[] | null;
-  /** The first agents, for the Agent filter. Null hides it (an agent tab). */
-  agents: Named[] | null;
+  /** The vaults, for the Vault filter. Left out or null: no such filter
+   *  (a log that is one vault's). */
+  vaults?: Named[] | null;
   /** How the Time filter names a range of days from a link: "26 Nov". */
   rangeLabel?: string;
 }
@@ -42,18 +38,12 @@ export interface ActivityFiltersProps {
 const isResult = (value: string): value is ActivityResult =>
   ACTIVITY_RESULTS.some((result) => result === value);
 
-/** A picked id that is not in the first page still shows, by its short id. */
-export const withPicked = (list: Named[], picked: string | null): Named[] =>
-  picked && !list.some(({ id }) => id === picked)
-    ? [...list, { id: picked, name: shortId(picked) }]
-    : list;
-
-/** Vault, agent, result and time, for the request log. */
+/** Vault, result and time, for the request log. A session is found by
+ *  the log's search, not picked from a list. */
 export const ActivityFilters = ({
   value,
   onChange,
-  vaults,
-  agents,
+  vaults = null,
   rangeLabel = TIME_SPANS.range.label,
 }: ActivityFiltersProps) => (
   <div
@@ -62,44 +52,14 @@ export const ActivityFilters = ({
     aria-label="Filters"
   >
     {vaults ? (
-      <Select
-        value={value.vault ?? ALL}
-        onValueChange={(next) =>
-          onChange({ vault: next === ALL ? null : next })
-        }
-      >
-        <SelectTrigger className="w-44" aria-label="Vault">
-          <SelectValue />
-        </SelectTrigger>
-        <SelectContent>
-          <SelectItem value={ALL}>All vaults</SelectItem>
-          {withPicked(vaults, value.vault).map(({ id, name }) => (
-            <SelectItem key={id} value={id}>
-              {name}
-            </SelectItem>
-          ))}
-        </SelectContent>
-      </Select>
-    ) : null}
-    {agents ? (
-      <Select
-        value={value.agent ?? ALL}
-        onValueChange={(next) =>
-          onChange({ agent: next === ALL ? null : next })
-        }
-      >
-        <SelectTrigger className="w-44" aria-label="Agent">
-          <SelectValue />
-        </SelectTrigger>
-        <SelectContent>
-          <SelectItem value={ALL}>All agents</SelectItem>
-          {withPicked(agents, value.agent).map(({ id, name }) => (
-            <SelectItem key={id} value={id}>
-              {name}
-            </SelectItem>
-          ))}
-        </SelectContent>
-      </Select>
+      <NamedFilter
+        label="Vault"
+        allLabel="All vaults"
+        className="w-40"
+        items={vaults}
+        value={value.vault ?? null}
+        onChange={(vault) => onChange({ vault })}
+      />
     ) : null}
     <Select
       value={value.result ?? ALL}

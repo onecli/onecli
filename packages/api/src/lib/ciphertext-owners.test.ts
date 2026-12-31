@@ -19,7 +19,7 @@ describe("ciphertext owner names", () => {
       appConnection: { table: "app_connections", column: "credentials" },
       appConfig: { table: "app_configs", column: "credentials" },
       cliAuthSession: { table: "cli_auth_sessions", column: "key_ciphertext" },
-      itemVersion: { table: "item_versions", column: "encrypted_value" },
+      serviceVersion: { table: "item_versions", column: "encrypted_value" },
     });
   });
 

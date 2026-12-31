@@ -3,7 +3,7 @@ export interface AuthUser {
   email: string;
   name?: string;
   // Active workspace id, returned by /v1/auth/session. Used by client-side
-  // redirects to land on /w/[workspaceId] (its first agent).
+  // redirects to land on the vault (`/v/<id>`).
   workspaceId?: string;
   // Whether the auth provider proved ownership of `email` (e.g. a verified
   // email claim). Optional — adapters that don't know leave it unset.
@@ -15,6 +15,8 @@ export interface AuthUser {
   // multi-linked profiles carry every provider here while federatedProvider
   // only sees the first. Empty/unset for native sign-ins.
   identityProviders?: string[];
+  // When the person signed in (the ID token's auth_time); unset when unknown.
+  authenticatedAt?: Date | null;
 }
 
 export type EmailOtpStep = "CONFIRM_SIGN_UP" | "CONFIRM_SIGN_IN" | "DONE";

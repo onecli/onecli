@@ -16,25 +16,32 @@ import { v2Route } from "./route";
  * key is refused.
  */
 
-const serviceRow = (row: AuditRow): boolean => row.actorKind !== "user";
-
 export const auditEntrySchema = z
   .object({
     id: z.string(),
     createdAt: z.string(),
     action: z.string(),
-    service: z.string(),
+    resource: z.string(),
     status: z.string(),
     source: z.string(),
-    actorKind: z.enum(["user", "service"]).openapi({
+    actorKind: z.enum(["user", "system", "identity"]).openapi({
       description:
-        "user: a person acted. service: the platform acted on its own, named by serviceActor.",
+        "user: a person acted. system: the platform acted on its own, named by systemActor. identity: an identity acted, named by identity.",
     }),
-    serviceActor: z.string().nullable(),
+    systemActor: z.string().nullable(),
     actor: z
       .object({ userId: z.string(), email: z.string() })
       .nullable()
-      .openapi({ description: "The person who acted. null on a service row." }),
+      .openapi({
+        description: "The person who acted. null unless actorKind is user.",
+      }),
+    identity: z
+      .object({ id: z.string(), name: z.string() })
+      .nullable()
+      .openapi({
+        description:
+          "The identity that acted. null unless actorKind is identity.",
+      }),
     vaultId: z.string().nullable(),
     metadata: z.unknown().openapi({
       description: "What the action was about: ids and names, never a value.",
@@ -46,7 +53,7 @@ const isoDate = z.iso.datetime({ offset: true });
 
 export const auditQuerySchema = pageQuerySchema.extend({
   action: z.string().min(1).max(64).optional(),
-  service: z.string().min(1).max(64).optional(),
+  resource: z.string().min(1).max(64).optional(),
   actor: z.string().min(1).max(128).optional().openapi({
     description: "Only the actions of this person (their user id).",
   }),
@@ -72,18 +79,47 @@ export const withoutValues = (input: unknown): unknown => {
   );
 };
 
-// A service row's user columns only anchor a foreign key: the person they
-// name did not act, so neither the id nor the email goes out.
+/** The name shown for an identity whose row is gone with its owner. */
+const REMOVED_IDENTITY_NAME = "Removed identity";
+
+type Actor = Pick<
+  z.infer<typeof auditEntrySchema>,
+  "actorKind" | "systemActor" | "actor" | "identity"
+>;
+
+// Exactly one actor goes out. A person is named only on a person's row: a
+// system row written before system rows named nobody still carries an
+// owner who did not act.
+const actorOf = (row: AuditRow): Actor => {
+  const none = { systemActor: null, actor: null, identity: null };
+  if (row.actorKind === "identity" && row.identityId) {
+    return {
+      ...none,
+      actorKind: "identity",
+      identity: {
+        id: row.identityId,
+        name: row.identityName ?? REMOVED_IDENTITY_NAME,
+      },
+    };
+  }
+  if (row.actorKind === "user" && row.userId && row.userEmail) {
+    return {
+      ...none,
+      actorKind: "user",
+      actor: { userId: row.userId, email: row.userEmail },
+    };
+  }
+  return { ...none, actorKind: "system", systemActor: row.systemActor };
+};
+
 const toWire = (row: AuditRow): z.infer<typeof auditEntrySchema> => ({
   id: row.id,
   createdAt: row.createdAt.toISOString(),
   action: row.action,
-  service: row.service,
+  resource: row.resource,
   status: row.status,
   source: row.source,
-  actorKind: serviceRow(row) ? "service" : "user",
-  serviceActor: serviceRow(row) ? row.serviceActor : null,
-  actor: serviceRow(row) ? null : { userId: row.userId, email: row.userEmail },
+  ...actorOf(row),
   vaultId: row.workspaceId,
   metadata: withoutValues(row.metadata),
 });
@@ -123,7 +159,7 @@ export const registerAuditRoutes = (app: OpenAPIHono<ApiEnv>) => {
       filters: {
         who: seesAll ? "*" : auth.userId,
         action: query.action,
-        service: query.service,
+        resource: query.resource,
         actor: query.actor,
         since: query.since,
         until: query.until,
@@ -137,7 +173,7 @@ export const registerAuditRoutes = (app: OpenAPIHono<ApiEnv>) => {
       },
       {
         action: query.action,
-        service: query.service,
+        resource: query.resource,
         actor: query.actor,
         since: query.since ? new Date(query.since) : undefined,
         until: query.until ? new Date(query.until) : undefined,

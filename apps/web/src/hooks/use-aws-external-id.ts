@@ -8,7 +8,7 @@ import { useQueryKeys } from "@/hooks/use-query-keys";
  * The organization's AWS `sts:ExternalId`, for the AWS Role connect screen.
  *
  * The scope is passed in rather than inferred: this runs in the connect popup,
- * whose pathname carries no `/w/<id>` or `/org/<id>` for `apiFetch` to read —
+ * whose pathname carries no `/o/<id>` or `/org/<id>` for `apiFetch` to read:
  * the ids live in the query string (see `lib/api/aws-external-id.ts`).
  *
  * Stable for the life of the org once minted, so it is cached indefinitely —
@@ -17,7 +17,7 @@ import { useQueryKeys } from "@/hooks/use-query-keys";
  * a spinner that never resolves.
  */
 export const useAwsExternalId = (scope?: {
-  workspaceId?: string;
+  vaultId?: string;
   orgId?: string;
 }) => {
   const queryKeys = useQueryKeys();

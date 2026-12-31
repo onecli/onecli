@@ -9,7 +9,7 @@ import { describe, expect, it } from "vitest";
  * and then tells the build a vault was made, in the caller's transaction. A create
  * anywhere else would make a
  * vault the build never hears about, so it would miss the default
- * permissions of every item open to all vaults.
+ * permissions of every service open to all vaults.
  *
  * This reads the source as text and counts every way a workspace row can
  * be written. It does not strip comments: a comment that spells out a
@@ -32,27 +32,8 @@ const ROOTS = [
 
 const THE_ONE = "packages/api/src/services/access-profile-service.ts";
 
-/**
- * The one other file that may create a workspace row, and how many times.
- *
- * The data move (`createVault` in `services/vault-move/apply.ts`, on the
- * data move's branch) makes the extra vaults of a workspace it splits. It
- * writes the vault with its access profile but does not tell the build.
- * The reason: it runs before the organization is on the new model, and can
- * run again for an organization it skipped. It writes no item that is open
- * to all vaults. The sharing rows of the split workspace are copied onto
- * the new vault by the move's own hook.
- *
- * One case this leaves open: an organization moved by a later run, when
- * one of its items is by then open to all vaults. A vault that run makes
- * by a split would miss its default permissions. Its agents would get
- * less than they should, never more. The data move's commit that lifts
- * its refusals calls `createVaultInTx` instead, and this entry goes with
- * that commit.
- */
-const EXCEPTIONS: Record<string, number> = {
-  "packages/api/src/services/vault-move/apply.ts": 1,
-};
+/** Other files that may create a workspace row, and how many times. None. */
+const EXCEPTIONS: Record<string, number> = {};
 
 /** Each way to write a vault row: client calls, nested writes, SQL (the
  * table's name today, and the one it had before the rename). */

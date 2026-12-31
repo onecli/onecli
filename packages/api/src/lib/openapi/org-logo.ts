@@ -8,7 +8,7 @@ import {
 } from "../../services/organization-logo-service";
 import {
   AUDIT_ACTIONS,
-  AUDIT_SERVICES,
+  AUDIT_RESOURCES,
   AUDIT_SOURCE,
   withAuditTx,
 } from "../../services/audit-service";
@@ -109,7 +109,7 @@ export const registerOrgLogoRoutes = (app: OpenAPIHono<ApiEnv>) => {
         userId: auth.userId,
         userEmail: auth.userEmail,
         action: AUDIT_ACTIONS.UPDATE,
-        service: AUDIT_SERVICES.ORGANIZATION,
+        resource: AUDIT_RESOURCES.ORGANIZATION,
         source: AUDIT_SOURCE.API,
         // Ids only: never the image, nor the key that serves it.
         metadata: { organizationId: auth.organizationId, field: "logo" },
@@ -127,7 +127,7 @@ export const registerOrgLogoRoutes = (app: OpenAPIHono<ApiEnv>) => {
         userId: auth.userId,
         userEmail: auth.userEmail,
         action: AUDIT_ACTIONS.DELETE,
-        service: AUDIT_SERVICES.ORGANIZATION,
+        resource: AUDIT_RESOURCES.ORGANIZATION,
         source: AUDIT_SOURCE.API,
         metadata: { organizationId: auth.organizationId, field: "logo" },
       }),

@@ -9,6 +9,8 @@ import type { CiphertextOwner } from "../lib/crypto-types";
 import { scopeWhere, scopeCreate, scopeOwnership } from "./tenant-scope";
 import {
   BOUND_HOST_METADATA_KEY,
+  WHOLE_KEY_ID_METADATA_KEY,
+  asRecord,
   deriveBoundHost,
   extractLabel,
   reconnectLabel,
@@ -18,7 +20,7 @@ import {
   appDefaultFor,
   withVaultPolicyTx,
   writeAppDefaultInTx,
-  writeItemPermissionsInTx,
+  writeServicePermissionsInTx,
   type VaultAppDefault,
 } from "./permission-service";
 
@@ -56,10 +58,10 @@ const CONNECTION_SELECT = {
   // Set when the provider refused the refresh token: the dashboard flags the
   // account "Needs reconnect" (cleared by `reconnectConnection`).
   reauthRequiredAt: true,
-  // Set on a connection built on another's grant (a shared GitHub App
+  // Set on a connection that copies another connection (a shared GitHub App
   // installation): the dashboard names where it comes from.
   sourceConnectionId: true,
-} as const;
+} as const satisfies Prisma.AppConnectionSelect;
 
 /**
  * A listed connection plus the requested permissions its grant lacks (the
@@ -78,6 +80,44 @@ const withMissingPermissions = <
     connection.scopes,
   ),
 });
+
+/**
+ * Whether a connection of this scope holds the key with this public id (an
+ * AWS access key id), read from its stored credentials. For a connect that
+ * must know whether a new key is the one a connection already holds, when
+ * the connection's metadata keeps only a masked id (`connection-display`).
+ *
+ * Only the answer leaves: nothing of the credentials is returned or logged.
+ * A connection that cannot be read is not the same key, so a connect never
+ * replaces one it could not check.
+ */
+export const connectionHoldsKeyId = async (
+  scope: TenantScope,
+  connectionId: string,
+  wholeKeyId: string,
+): Promise<boolean> => {
+  const row = await db.appConnection.findFirst({
+    where: { ...scopeOwnership(scope, connectionId), deletedAt: null },
+    select: {
+      id: true,
+      credentials: true,
+      organizationId: true,
+      workspaceId: true,
+    },
+  });
+  if (!row?.credentials) return false;
+  try {
+    const owner = await scopedOwner("appConnection", row, row.id);
+    const stored: unknown = JSON.parse(
+      await getCrypto().decrypt(row.credentials, owner),
+    );
+    // An app that records a key id stores the key under the same field
+    // name in its credentials as in its metadata (its form's field name).
+    return asRecord(stored)?.[WHOLE_KEY_ID_METADATA_KEY] === wholeKeyId;
+  } catch {
+    return false;
+  }
+};
 
 export const listConnections = async (scope: TenantScope) => {
   const rows = await db.appConnection.findMany({
@@ -210,7 +250,7 @@ export const createConnection = async (
   if (!appDefault) return db.appConnection.create(row);
   return withVaultPolicyTx(vaultId, userId, async (tx) => {
     const created = await tx.appConnection.create(row);
-    await writeItemPermissionsInTx(
+    await writeServicePermissionsInTx(
       tx,
       appDefault.organizationId,
       vaultId,
@@ -363,7 +403,7 @@ export const reconnectConnection = async (
         // New credentials supersede the ones the provider refused. Also right for
         // a bare token persist: it only happens after a successful refresh.
         reauthRequiredAt: null,
-        // New credentials: the item was rotated now.
+        // New credentials: the service was rotated now.
         rotatedAt: new Date(),
         // An explicit label wins; otherwise `reconnectLabel` keeps a user's
         // rename and lets a provider-derived name follow the account.
@@ -446,12 +486,18 @@ export const updateConnectionLabel = async (
 };
 
 /**
- * Move a workspace connection up to the organization, in place: the same row
- * (same id, credentials, agent grants and policy targets) becomes org-scoped,
- * so every workspace in the org sees it and this workspace's agents keep the
- * access they had. Caller must have checked org-admin and flushes the gateway
- * (the route's `withAudit`). A shared GitHub App connection is refused: it is
- * a narrowed copy of an installation the org can already share directly.
+ * Moves a vault's connection up to the organization, in place: the same row
+ * (same id and credentials) becomes the organization's.
+ *
+ * It moves the row and nothing else. An organization's service reaches a
+ * vault only when the build says the vault has it, so the caller must, in
+ * the same transaction, record that the vault it came from still has it
+ * (`vaultServiceMovedUp` of the service link hooks) or undo the move.
+ * Without that the vault's agent sessions lose the connection, and in a
+ * build with no sharing no vault can use it again. The one caller is the
+ * organization's GitHub callback (`connectGitHubInstallation`), which has
+ * checked the admin role, audits and flushes the gateway. A legacy copy of
+ * an installation is refused.
  */
 export const promoteConnectionToOrganization = async (
   workspaceId: string,
@@ -547,8 +593,8 @@ export const deleteConnection = async (
       throw new ServiceError("NOT_FOUND", "Connection not found");
     const organizationId = await detachCopies(tx, connection);
     if (connection.scope === "organization") {
-      // An organization connection (deprecated) has no restore, so it goes
-      // at once.
+      // An organization connection (a shared service, where the build has
+      // them) has no restore, so it goes at once.
       await tx.appConnection.delete({ where: { id: connection.id } });
     } else {
       // Soft: the row leaves every read and stays restorable until the

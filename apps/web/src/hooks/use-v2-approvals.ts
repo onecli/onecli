@@ -9,6 +9,8 @@ import {
   type V2Approval,
   type V2ApprovalDecision,
 } from "@/lib/api/v2-approvals";
+import { approvalRefusalWords } from "@/lib/screens/activity/approval-refusal";
+import { COMMAND_APPROVED } from "@/lib/screens/activity/command-words";
 import { requestIdOf, retryUnlessRefused } from "@/lib/screens/refusals";
 
 /** How often the waiting box looks again. The bell long-polls on its own. */
@@ -47,9 +49,22 @@ export const useV2ApprovalsCount = (enabled: boolean) => {
   });
 };
 
+/** What the toast says after an answer went through. */
+const DONE: Record<V2ApprovalDecision, string> = {
+  approve: "Approved.",
+  deny: "Denied.",
+  always_allow: "Approved. This tool is now always allowed.",
+  // Never the command itself: it may hold private text.
+  approve_command: `${COMMAND_APPROVED}.`,
+};
+
 /**
- * Approve or deny one waiting request. Both the box's list and the bell's
- * are read again afterwards, so the two never disagree about what waits.
+ * Approve or deny one waiting request, always allow its tool, or approve
+ * the command it came from. Both the
+ * box's list and the bell's are read again afterwards, so the two never
+ * disagree about what waits. Always allow also changes a service's
+ * permission, so every permission and every service list (whose rows count
+ * tools by level) is read again too.
  */
 export const useDecideV2Approval = () => {
   const queryKeys = useQueryKeys();
@@ -63,20 +78,27 @@ export const useDecideV2Approval = () => {
       decision: V2ApprovalDecision;
     }) => decide(approval, decision),
     onSuccess: (_answer, { decision }) => {
-      toast.success(decision === "approve" ? "Approved." : "Denied.");
+      toast.success(DONE[decision]);
     },
-    onError: (error) => {
+    onError: (error, { decision }) => {
       const id = requestIdOf(error);
       toast.error(
-        "Could not answer the request. It may have been answered already.",
+        approvalRefusalWords(error, decision),
         id ? { description: `Request id ${id}` } : undefined,
       );
     },
-    onSettled: () =>
+    onSettled: (_answer, _error, { decision }) =>
       Promise.all([
         qc.invalidateQueries({ queryKey: queryKeys.v2.approvals.root() }),
-        qc.invalidateQueries({ queryKey: queryKeys.approvals.all() }),
         qc.invalidateQueries({ queryKey: queryKeys.v2.activity.root() }),
+        ...(decision === "always_allow"
+          ? [
+              qc.invalidateQueries({
+                queryKey: queryKeys.v2.permissions.root(),
+              }),
+              qc.invalidateQueries({ queryKey: queryKeys.v2.services.root() }),
+            ]
+          : []),
       ]),
   });
 };

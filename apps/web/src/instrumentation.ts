@@ -22,7 +22,7 @@ export async function register() {
     // `@/lib/init/server` alone (sole importer: lib/server/resolve-user.ts)
     // left renders whose module graph never touched that file with EMPTY
     // seams: on an entitled self-host the access check slot read as empty
-    // and `canUseVault` silently denied the workspace's own
+    // and `canUseVault` silently denied the vault's own
     // owner, bouncing the browser to /org on a fresh install's first open.
     const { ensureEditionDefaults } = await import("@onecli/api");
     const { apiHooks } = await import("@private/server");

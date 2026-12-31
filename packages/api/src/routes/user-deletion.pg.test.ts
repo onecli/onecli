@@ -7,9 +7,9 @@ import { proofDatabaseUrl } from "../testing/pg-proof.js";
  *
  * The mocked suites prove the plan and the ordering. What only real rows can
  * prove is the foreign-key path: `users` has RESTRICT children (`audit_logs`,
- * `invitations.invited_by_user_id`, `vaults.personal_user_id`), and the whole
+ * `invitations.invited_by_user_id`), and the whole
  * point of the feature is to make `DELETE /v1/user` reachable for a user who
- * used the product — an admin who sent an invitation, say — not just for a
+ * used the product (an admin who sent an invitation, say), not just for a
  * pristine row. A teardown that forgets one of those children looks perfect
  * in a mock and dies on the constraint in production.
  *
@@ -93,7 +93,6 @@ describe.skipIf(!PROOF_URL)("DELETE /v1/user (real PostgreSQL)", () => {
       select: { id: true },
     });
     const workspaceIds = workspaces.map((w) => w.id);
-    await db.agent.deleteMany({ where: { workspaceId: { in: workspaceIds } } });
     await db.policyRuleV2.deleteMany({
       where: {
         OR: [
@@ -175,8 +174,8 @@ describe.skipIf(!PROOF_URL)("DELETE /v1/user (real PostgreSQL)", () => {
   });
 
   it("deletes a user who owns a solo org, left a shared org, and sent an invitation there", async () => {
-    // The self-host default: the leaver also owns a personal org with a
-    // personal vault (vaults.personal_user_id → users, RESTRICT).
+    // The self-host default: the leaver also owns an organization of
+    // their own, with the vault sign-up made in it.
     const { organization: solo } = await bootstrapOrganization(
       LEAVER,
       email(LEAVER),

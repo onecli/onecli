@@ -66,6 +66,58 @@ export interface LockWaitQuerier {
   ) => Promise<T>;
 }
 
+/** The one query surface `backendPid` needs (a transaction client fits). */
+export interface PidQuerier {
+  $queryRaw: <T = unknown>(
+    query: TemplateStringsArray,
+    ...values: unknown[]
+  ) => Promise<T>;
+}
+
+/**
+ * The backend a transaction runs on. Read it inside the transaction that
+ * holds a lock, and give it to `waitForBlockedBy`.
+ */
+export const backendPid = async (tx: PidQuerier): Promise<number> => {
+  const rows = await tx.$queryRaw<
+    Array<{ pid: number }>
+  >`SELECT pg_backend_pid() AS pid`;
+  const pid = rows[0]?.pid;
+  if (typeof pid !== "number") throw new Error("no backend pid");
+  return pid;
+};
+
+/**
+ * Resolves once at least `count` backends wait on a lock that the backend
+ * `holderPid` holds (`pg_blocking_pids`). It waits on the lock itself: a
+ * backend of another suite, another run or another test that is parked on
+ * some other lock does not satisfy it, where `waitForLockWaiters` counts any
+ * waiter whose query text matches. Run it on a connection outside the
+ * transaction that holds the lock.
+ */
+export const waitForBlockedBy = async (
+  db: LockWaitQuerier,
+  holderPid: number,
+  options: { count?: number; timeoutMs?: number } = {},
+): Promise<void> => {
+  const { count = 1, timeoutMs = 5_000 } = options;
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const rows = await db.$queryRawUnsafe<Array<{ n: bigint | number }>>(
+      `SELECT count(*)::bigint AS n FROM pg_stat_activity
+       WHERE $1::int = ANY(pg_blocking_pids(pid))`,
+      holderPid,
+    );
+    if (Number(rows[0]?.n ?? 0) >= count) return;
+    if (Date.now() > deadline) {
+      throw new Error(
+        `no ${count} backend(s) came to wait on the lock of backend ${holderPid} in time`,
+      );
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+};
+
 /**
  * Resolves once at least `count` backends of this database are parked on a
  * lock (optionally only those whose current query matches `queryLike`, an

@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 // updateOrgWorkspace: a rename re-derives the slug, a taken slug gets a random
 // tail instead of a refusal, and the lookup is fenced to the organization
-// that owns the workspace. A personal vault is never renamed.
+// that owns the workspace.
 
 const state = vi.hoisted(() => ({
   updateArgs: null as { data?: Record<string, unknown> } | null,
@@ -10,8 +10,6 @@ const state = vi.hoisted(() => ({
   ownSlug: "ws-one" as string | null,
   /** Slugs other workspaces of org-1 hold. */
   taken: [] as string[],
-  /** The person whose personal vault ws-1 is, or null. */
-  personalUserId: null as string | null,
 }));
 
 vi.mock("@onecli/db", () => ({
@@ -34,11 +32,7 @@ vi.mock("@onecli/db", () => ({
         if (where.NOT) {
           return state.taken.includes(where.slug ?? "") ? { id: "ws-2" } : null;
         }
-        return {
-          id: "ws-1",
-          slug: state.ownSlug,
-          personalUserId: state.personalUserId,
-        };
+        return { id: "ws-1", slug: state.ownSlug };
       },
       update: async (args: { data?: Record<string, unknown> }) => {
         state.updateArgs = args;
@@ -54,21 +48,9 @@ beforeEach(() => {
   state.updateArgs = null;
   state.ownSlug = "ws-one";
   state.taken = [];
-  state.personalUserId = null;
 });
 
 describe("updateOrgWorkspace", () => {
-  it("refuses to rename a personal vault, and writes nothing", async () => {
-    state.personalUserId = "user-1";
-    await expect(
-      updateOrgWorkspace("org-1", "ws-1", { name: "Renamed" }),
-    ).rejects.toMatchObject({
-      code: "FORBIDDEN",
-      message: "A personal vault cannot be renamed or deleted.",
-    });
-    expect(state.updateArgs).toBeNull();
-  });
-
   it("renames and re-derives the slug", async () => {
     await updateOrgWorkspace("org-1", "ws-1", { name: "  Renamed  " });
     expect(state.updateArgs?.data).toEqual({

@@ -1,5 +1,5 @@
 // `@private/settings` resolves here when this build has no `src/private`
-// folder (tsconfig `paths`). The team and shared items screens' stand-ins.
+// folder (tsconfig `paths`). The team and shared services screens' stand-ins.
 // Plain calls, not JSX, so this file keeps its `.ts` name.
 import { createElement } from "react";
 import { AvailableOnCloudCard } from "@/lib/components/available-on-cloud-card";
@@ -32,15 +32,18 @@ export const SignInScreen = (props: { orgId: string }) => {
   );
 };
 
-const SHARED_ITEMS =
+const SHARED_SERVICES =
   "Add a key or an app once, and share it with the vaults you pick.";
 
-export const SharedItemsScreen = (props: { orgId: string }) => {
+export const SharedServicesScreen = (props: { orgId: string }) => {
   void props;
-  return createElement(AvailableOnCloudCard, null, SHARED_ITEMS);
+  return createElement(AvailableOnCloudCard, null, SHARED_SERVICES);
 };
 
-export const SharedItemScreen = (props: { orgId: string; itemId: string }) => {
+export const SharedServiceScreen = (props: {
+  orgId: string;
+  serviceId: string;
+}) => {
   void props;
-  return createElement(AvailableOnCloudCard, null, SHARED_ITEMS);
+  return createElement(AvailableOnCloudCard, null, SHARED_SERVICES);
 };

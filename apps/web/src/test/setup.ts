@@ -9,7 +9,18 @@ if (typeof globalThis.window !== "undefined") {
   // Registers the jest-dom matchers (toBeInTheDocument, toBeDisabled, …) on
   // vitest's expect.
   await import("@testing-library/jest-dom/vitest");
-  const { cleanup } = await import("@testing-library/react");
+  const { cleanup, configure } = await import("@testing-library/react");
+
+  // How long a `findBy…` or a `waitFor` keeps looking: 4 s, where Testing
+  // Library gives 1 s. On a quiet machine nothing needs it (the whole
+  // suite runs in under two minutes). On a loaded one (a developer's Mac
+  // running several suites at once) a first render and its reads can
+  // take longer than 1 s, and the wait then fails with its assertion's
+  // diff (a number still empty), which reads as a wrong value and is a
+  // timeout. 4 s and not the case's whole 5 s: a wait that runs out must
+  // still fail with its own message before the case's limit ends it
+  // without one.
+  configure({ asyncUtilTimeout: 4000 });
 
   // RTL auto-cleans only when a global afterEach exists; this suite keeps
   // explicit vitest imports (no `globals: true`), so register it ourselves.

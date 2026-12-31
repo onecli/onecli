@@ -4,8 +4,9 @@ import { reachesSomeone } from "../lib/always-allow";
 import { roleAtLeast, roleOf } from "../providers/access-check";
 import { getAppTool } from "./policy-translation/translate/app-catalog";
 import { PERMISSION_SOURCE } from "./policy-service";
-import { allowToolsOnProfile } from "./grants-service";
+import { allowToolsOnVault, PERMISSIONS_CHANGED } from "./vault-tool-allow";
 import { ServiceError } from "./errors";
+import { assertHeldCallsStand } from "./held-call-standing";
 import { VAULT_POLICY_TX_OPTIONS } from "./permission-service";
 import {
   decideApprovalAtGateway,
@@ -14,7 +15,7 @@ import {
 } from "./gateway-approvals";
 import {
   AUDIT_ACTIONS,
-  AUDIT_SERVICES,
+  AUDIT_RESOURCES,
   AUDIT_SOURCE,
   withAuditTx,
 } from "./audit-service";
@@ -24,13 +25,14 @@ import {
  * permission that held them, so the next request of that kind goes through
  * without a card.
  *
- * The permission is a connection's catalog tool on the vault (the item's
- * "needs approval" row lists `update_record`): the gateway names it on the
- * pending row (`grantTool`) when such a row held the request and that tool
- * is the only one describing it, and the click moves that tool from "needs
- * approval" to "allowed" on the agent's vault, for every agent on it. That
+ * The permission is an app service's catalog tool on the vault (the
+ * service's "needs approval" row lists `update_record`): the gateway names
+ * it on the pending row (`alwaysAllowTool`) when such a row held the
+ * request and that tool is the only one describing it, and the click moves
+ * that tool from "needs approval" to "allowed" on the session's vault, for
+ * every agent session on it. That
  * is the same change the Manage permissions dialog makes, so the dialog
- * shows it (and undoes it), and nothing else in the item moves.
+ * shows it (and undoes it), and nothing else in the service moves.
  *
  * A request no catalog tool describes (an "all other writes" catch-all,
  * a custom rule, the Default Rule, an org rule, a secret, one of several
@@ -48,12 +50,13 @@ export const ALWAYS_ALLOW_MAX_IDS = 25;
 
 const NOT_OFFERED =
   "Always allow isn't offered for this request. Allow it once instead.";
+// A request the gateway could not keep cannot be allowed once either.
+const NOT_OFFERED_COMMAND_ONLY =
+  "Always allow isn't offered for this request. Approve the command, or deny it.";
 const REACHES_SOMEONE =
   "Anything that reaches another person always asks. Allow it once instead.";
-const PERMISSIONS_CHANGED =
-  "This agent's permissions changed since the request was held. Allow it once instead.";
 
-/** Whether this person may change an agent's permissions here: an admin or
+/** Whether this person may change a vault's permissions here: an admin or
  * the owner of the organization, as the access check says. */
 const canAlwaysAllow = async (
   userId: string,
@@ -66,18 +69,22 @@ type HeldRow = GatewayPendingApproval & {
   path: string;
   app: string;
   ruleId: string;
-  agent: { id: string };
-  grantTool: { connectionId: string; toolId: string };
+  session: { id: string };
+  alwaysAllowTool: { serviceId: string; toolId: string };
 };
 
+/** A call the gateway could not keep (`commandOnly`) is never one:
+ * nothing of it can be sent, and approving its command instead would let
+ * through more than the one tool this answer names. */
 const isFlippable = (r: GatewayPendingApproval): r is HeldRow =>
+  !r.commandOnly &&
   !!r.method &&
   !!r.path &&
   !!r.app &&
   !!r.ruleId &&
-  !!r.agent?.id &&
-  !!r.grantTool?.connectionId &&
-  !!r.grantTool.toolId;
+  !!r.session?.id &&
+  !!r.alwaysAllowTool?.serviceId &&
+  !!r.alwaysAllowTool.toolId;
 
 /** Whether allowing `toolId` from now on would let through requests that
  * reach someone: the tool's own endpoint and name, not just this request's
@@ -134,24 +141,36 @@ export const alwaysAllowApprovals = async (input: {
   if (held.length === 0) {
     throw new ServiceError("NOT_FOUND", "None of these requests are pending.");
   }
+  // Before any permission is changed: a call whose session is over, or
+  // lost its service, is not answered at all.
+  await assertHeldCallsStand(
+    { organizationId: input.organizationId, vaultId: input.workspaceId },
+    held,
+  );
+  const rows: HeldRow[] = [];
   for (const row of held) {
-    if (!isFlippable(row)) throw new ServiceError("UNPROCESSABLE", NOT_OFFERED);
+    if (!isFlippable(row)) {
+      throw new ServiceError(
+        "UNPROCESSABLE",
+        row.commandOnly ? NOT_OFFERED_COMMAND_ONLY : NOT_OFFERED,
+      );
+    }
     if (
       reachesSomeone({
         method: row.method,
         path: row.path,
         title: row.summary?.action,
       }) ||
-      toolReachesSomeone(row.app, row.grantTool.toolId, row.method)
+      toolReachesSomeone(row.app, row.alwaysAllowTool.toolId, row.method)
     ) {
       throw new ServiceError("UNPROCESSABLE", REACHES_SOMEONE);
     }
+    rows.push(row);
   }
-  const rows = held as HeldRow[];
 
-  // The gateway named a grant tool; before flipping it, check the holder is
-  // STILL that vault permission row in THIS workspace, on the agent's
-  // vault's profile and for this connection, and still asks for that tool
+  // The gateway named a tool. Before flipping it, check the holder is
+  // STILL that vault permission row in THIS vault, on the vault's access
+  // profile and for this service, and still asks for that tool
   // (the permission may have changed since the hold). A logical id from
   // anywhere else resolves to nothing here.
   const holders = await db.policyRuleV2.findMany({
@@ -171,42 +190,50 @@ export const alwaysAllowApprovals = async (input: {
     },
   });
   const holderByLogicalId = new Map(holders.map((h) => [h.logicalId, h]));
-  // The profile each held agent is on, fenced to this vault. An agent with
-  // none has no access, so nothing can be flipped for it.
-  const profiles = await db.agentProfile.findMany({
-    where: {
-      organizationId: input.organizationId,
-      agentId: { in: [...new Set(rows.map((r) => r.agent.id))] },
-      profile: { vault: { vaultId: input.workspaceId } },
-    },
-    select: { agentId: true, profileId: true },
-  });
-  const profileOf = new Map(profiles.map((p) => [p.agentId, p.profileId]));
-  const flips = new Map<
-    string,
-    { agentId: string; connectionId: string; toolIds: Set<string> }
-  >();
+  // The vault's access profile, and the held sessions that are on this
+  // vault in this organization. A session from anywhere else, or a vault
+  // with no access record, has nothing to flip. Both reads name the
+  // organization. One test step holds the two together (the cross-tenant
+  // case in always-allow-service.pg.test.ts). Neither can fail alone: a
+  // link in this organization for another's vault is forbidden by
+  // access_profile_vaults_vault_in_org_fkey, and a session here on
+  // another's vault by agent_sessions_vault_in_org_fkey.
+  const [link, onVault] = await Promise.all([
+    db.accessProfileVault.findFirst({
+      where: {
+        vaultId: input.workspaceId,
+        organizationId: input.organizationId,
+        vault: { organizationId: input.organizationId },
+      },
+      select: { profileId: true },
+    }),
+    db.agentSession.findMany({
+      where: {
+        id: { in: [...new Set(rows.map((r) => r.session.id))] },
+        organizationId: input.organizationId,
+        vaultId: input.workspaceId,
+      },
+      select: { id: true },
+    }),
+  ]);
+  const sessionsOnVault = new Set(onVault.map((s) => s.id));
+  const flips = new Map<string, Set<string>>();
   for (const row of rows) {
     const holder = holderByLogicalId.get(row.ruleId);
     const target = holder?.targets[0];
-    const profileId = profileOf.get(row.agent.id);
     const stillAsks =
       holder !== undefined &&
-      profileId !== undefined &&
-      holder.identities.some((i) => i.profileId === profileId) &&
-      target?.appConnectionId === row.grantTool.connectionId &&
-      target.appTools.includes(row.grantTool.toolId);
+      link !== null &&
+      sessionsOnVault.has(row.session.id) &&
+      holder.identities.some((i) => i.profileId === link.profileId) &&
+      target?.appConnectionId === row.alwaysAllowTool.serviceId &&
+      target.appTools.includes(row.alwaysAllowTool.toolId);
     if (!stillAsks) {
       throw new ServiceError("UNPROCESSABLE", PERMISSIONS_CHANGED);
     }
-    const key = `${row.agent.id} ${row.grantTool.connectionId}`;
-    const flip = flips.get(key) ?? {
-      agentId: row.agent.id,
-      connectionId: row.grantTool.connectionId,
-      toolIds: new Set<string>(),
-    };
-    flip.toolIds.add(row.grantTool.toolId);
-    flips.set(key, flip);
+    const toolIds = flips.get(row.alwaysAllowTool.serviceId) ?? new Set();
+    toolIds.add(row.alwaysAllowTool.toolId);
+    flips.set(row.alwaysAllowTool.serviceId, toolIds);
   }
 
   const scope = {
@@ -215,39 +242,29 @@ export const alwaysAllowApprovals = async (input: {
   };
   // Every flip was checked above, before any is written, so a refusal
   // never leaves half a card's permissions changed. Each is the vault's
-  // permission, for every agent on it.
-  for (const { agentId, connectionId, toolIds } of flips.values()) {
+  // permission, for every agent session on it.
+  for (const [serviceId, toolIds] of flips) {
     const flipped = [...toolIds];
     // Fail closed: the flip and its audit row commit together, so a row
     // that cannot be written leaves the permission as it was and throws
     // before any approve below. withAuditTx flushes the gateway's rule
-    // cache after the commit: the flip must reach it before the agent's
+    // cache after the commit: the flip must reach it before the session's
     // next request of this kind, which the approve below lets through and
     // which it will send next. The approve itself stays after the commit
     // (it reaches the gateway).
     await withAuditTx(
-      (tx) =>
-        allowToolsOnProfile(
-          scope,
-          agentId,
-          connectionId,
-          flipped,
-          input.userId,
-          tx,
-        ),
+      (tx) => allowToolsOnVault(scope, serviceId, flipped, input.userId, tx),
       (r) => ({
         workspaceId: input.workspaceId,
         userId: input.userId,
         userEmail: input.userEmail,
         action: AUDIT_ACTIONS.UPDATE,
-        service: AUDIT_SERVICES.GRANT,
+        resource: AUDIT_RESOURCES.POLICY,
         source: AUDIT_SOURCE.API,
         metadata: {
-          agentId,
-          connectionId,
+          serviceId,
           alwaysAllow: flipped.join(","),
           approvalIds: ids.join(","),
-          onProfile: true,
           changed: r.changed,
         },
       }),

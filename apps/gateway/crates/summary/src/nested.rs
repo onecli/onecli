@@ -70,7 +70,7 @@ const ITEM_NAME_KEYS: &[&str] = &[
 const MAX_LEAVES: usize = 2_000;
 const MAX_DEPTH: usize = 12;
 /// Past this many characters (or with a line break) a value reads as prose.
-/// The cards apply the same rule (`packages/api/src/lib/approval-text.ts`).
+/// The dashboard's approval cards apply the same rule.
 const LONG_VALUE_CHARS: usize = 80;
 /// An element name longer than this is not used as a label segment.
 const MAX_ITEM_NAME: usize = 60;

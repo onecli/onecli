@@ -22,7 +22,7 @@ export const BadgeBlock = () => (
         Never
       </Badge>
     </StateCell>
-    <StateCell state="item type">
+    <StateCell state="service type">
       <Badge variant="key">
         <KeyRound />
         API key
@@ -50,7 +50,7 @@ export const BadgeBlock = () => (
           </Badge>
         </span>
         <span className="text-muted-foreground flex items-center gap-2">
-          <Badge variant="outline">Off for agents</Badge>
+          <Badge variant="outline">Never</Badge>
           <span>Custom: 12 allowed, 3 ask, 2 never</span>
         </span>
       </div>

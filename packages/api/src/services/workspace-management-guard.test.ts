@@ -1,35 +1,31 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-// Branch-level test of the 403-vs-404 management policy with the two access
-// predicates mocked, so each arm is exercised deterministically (the route
-// suite only drives managers end-to-end — the FORBIDDEN arm, access without
-// manage, is only reachable here).
+// Branch-level test of the 403-vs-404 management policy with the reads
+// mocked, so each arm is exercised deterministically. The whole walk of
+// real callers, and that `canManage` on the Vault answer equals what the
+// write does, is the vault-can-manage suite's.
 
 vi.mock("./authorization-service", () => ({
-  canManageWorkspace: vi.fn(),
+  vaultInActiveOrg: vi.fn(),
   canAccessWorkspace: vi.fn(),
 }));
-
-// The guard reads whether the vault is a personal vault on the 403 arm only.
-const findUnique = vi.fn();
-vi.mock("@onecli/db", () => ({
-  db: {
-    workspace: { findUnique: (...args: unknown[]) => findUnique(...args) },
-  },
+vi.mock("../providers/access-check", () => ({
+  roleOf: vi.fn(),
+  vaultsManagedBy: vi.fn(),
 }));
 
 import {
-  PERSONAL_VAULT_NOT_MANAGED,
+  manageableVaults,
   requireWorkspaceManagement,
 } from "./workspace-management-guard";
-import {
-  canManageWorkspace,
-  canAccessWorkspace,
-} from "./authorization-service";
+import { canAccessWorkspace, vaultInActiveOrg } from "./authorization-service";
+import { roleOf, vaultsManagedBy } from "../providers/access-check";
 import type { AuthContext } from "../providers";
 
-const mockManage = vi.mocked(canManageWorkspace);
+const mockVault = vi.mocked(vaultInActiveOrg);
 const mockAccess = vi.mocked(canAccessWorkspace);
+const mockRole = vi.mocked(roleOf);
+const mockManaged = vi.mocked(vaultsManagedBy);
 
 const ctx = (over: Partial<AuthContext> = {}): AuthContext => ({
   userId: "user-1",
@@ -38,11 +34,16 @@ const ctx = (over: Partial<AuthContext> = {}): AuthContext => ({
   ...over,
 });
 
+const inOrg = (id: string) => ({ id, organizationId: "org-1" });
+
 beforeEach(() => {
-  mockManage.mockReset();
+  mockVault.mockReset();
   mockAccess.mockReset();
-  findUnique.mockReset();
-  findUnique.mockResolvedValue({ personalUserId: null });
+  mockRole.mockReset();
+  mockManaged.mockReset();
+  mockVault.mockImplementation(async (_userId, id) => inOrg(id));
+  mockRole.mockResolvedValue("member");
+  mockManaged.mockResolvedValue(new Set());
 });
 
 describe("requireWorkspaceManagement", () => {
@@ -53,13 +54,14 @@ describe("requireWorkspaceManagement", () => {
         "proj-b",
       ),
     ).rejects.toMatchObject({ code: "NOT_FOUND" });
-    // Confinement short-circuits — neither predicate is consulted.
-    expect(mockManage).not.toHaveBeenCalled();
+    // Confinement short-circuits: nothing is read.
+    expect(mockVault).not.toHaveBeenCalled();
+    expect(mockManaged).not.toHaveBeenCalled();
     expect(mockAccess).not.toHaveBeenCalled();
   });
 
   it("allows a manager (creator or admin) and never consults access", async () => {
-    mockManage.mockResolvedValue(true);
+    mockManaged.mockResolvedValue(new Set(["proj-a"]));
     await expect(
       requireWorkspaceManagement(ctx({ scope: "session" }), "proj-a"),
     ).resolves.toBeUndefined();
@@ -67,61 +69,104 @@ describe("requireWorkspaceManagement", () => {
   });
 
   it("403s a shared-in member who can access but not manage (the rename-bug fix)", async () => {
-    mockManage.mockResolvedValue(false);
     mockAccess.mockResolvedValue(true);
     await expect(
       requireWorkspaceManagement(ctx({ scope: "session" }), "proj-a"),
     ).rejects.toMatchObject({ code: "FORBIDDEN" });
   });
 
-  it("403s a person on their own personal vault, saying why", async () => {
-    mockManage.mockResolvedValue(false);
-    mockAccess.mockResolvedValue(true);
-    findUnique.mockResolvedValue({ personalUserId: "user-1" });
-    await expect(
-      requireWorkspaceManagement(ctx({ scope: "session" }), "proj-a"),
-    ).rejects.toMatchObject({
-      code: "FORBIDDEN",
-      message: PERSONAL_VAULT_NOT_MANAGED,
-    });
-  });
-
-  it("404s anyone else on a personal vault, without reading it", async () => {
-    mockManage.mockResolvedValue(false);
+  it("404s a stranger with neither manage nor access, with no existence leak", async () => {
     mockAccess.mockResolvedValue(false);
     await expect(
       requireWorkspaceManagement(ctx({ scope: "session" }), "proj-a"),
     ).rejects.toMatchObject({ code: "NOT_FOUND" });
-    expect(findUnique).not.toHaveBeenCalled();
   });
 
-  it("404s a stranger with neither manage nor access — no existence leak", async () => {
-    mockManage.mockResolvedValue(false);
-    mockAccess.mockResolvedValue(false);
+  it("404s a vault outside the person's active organizations, before the access check is asked", async () => {
+    mockVault.mockResolvedValue(null);
+    mockManaged.mockResolvedValue(new Set(["proj-a"]));
     await expect(
       requireWorkspaceManagement(ctx({ scope: "session" }), "proj-a"),
     ).rejects.toMatchObject({ code: "NOT_FOUND" });
+    expect(mockManaged).not.toHaveBeenCalled();
+    expect(mockAccess).not.toHaveBeenCalled();
   });
 
   it("never confines an org key (scope!=='workspace'), gating only on management", async () => {
-    mockManage.mockResolvedValue(true);
+    mockManaged.mockResolvedValue(new Set(["proj-b"]));
     await expect(
       requireWorkspaceManagement(
         ctx({ scope: "organization", workspaceId: undefined }),
         "proj-b",
       ),
     ).resolves.toBeUndefined();
-    expect(mockManage).toHaveBeenCalledWith("user-1", "proj-b");
+    expect(mockManaged).toHaveBeenCalledWith("user-1", "member", ["proj-b"]);
   });
 
   it("lets a workspace key manage its OWN workspace (passes confinement, then gates)", async () => {
-    mockManage.mockResolvedValue(true);
+    mockManaged.mockResolvedValue(new Set(["proj-a"]));
     await expect(
       requireWorkspaceManagement(
         ctx({ scope: "workspace", workspaceId: "proj-a" }),
         "proj-a",
       ),
     ).resolves.toBeUndefined();
-    expect(mockManage).toHaveBeenCalledWith("user-1", "proj-a");
+    expect(mockManaged).toHaveBeenCalledWith("user-1", "member", ["proj-a"]);
+  });
+
+  it("403s a key that does not hold manage, whatever its person manages", async () => {
+    mockManaged.mockResolvedValue(new Set(["proj-a"]));
+    mockAccess.mockResolvedValue(true);
+    await expect(
+      requireWorkspaceManagement(ctx({ permissions: ["approve"] }), "proj-a"),
+    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+  });
+});
+
+describe("manageableVaults", () => {
+  it("answers a whole list with one read of the standing and one of the check", async () => {
+    mockManaged.mockResolvedValue(new Set(["a", "c"]));
+    const managed = await manageableVaults(ctx(), ["a", "b", "c"].map(inOrg));
+    expect([...managed].sort()).toEqual(["a", "c"]);
+    expect(mockRole).toHaveBeenCalledTimes(1);
+    expect(mockManaged).toHaveBeenCalledTimes(1);
+    expect(mockManaged).toHaveBeenCalledWith("user-1", "member", [
+      "a",
+      "b",
+      "c",
+    ]);
+  });
+
+  it("manages none with a key that does not hold manage", async () => {
+    mockManaged.mockResolvedValue(new Set(["a"]));
+    for (const permissions of [["approve"], []] as const) {
+      const managed = await manageableVaults(ctx({ permissions }), [
+        inOrg("a"),
+      ]);
+      expect(managed.size).toBe(0);
+    }
+    expect(mockManaged).not.toHaveBeenCalled();
+  });
+
+  it("asks only about its own vault for a key made for one", async () => {
+    mockManaged.mockImplementation(async (_u, _r, ids) => new Set(ids));
+    const managed = await manageableVaults(
+      ctx({ scope: "workspace", workspaceId: "b", permissions: ["manage"] }),
+      ["a", "b"].map(inOrg),
+    );
+    expect([...managed]).toEqual(["b"]);
+    expect(mockManaged).toHaveBeenCalledWith("user-1", "member", ["b"]);
+  });
+
+  it("manages none with no standing, whatever the check would answer", async () => {
+    mockRole.mockResolvedValue(null);
+    mockManaged.mockImplementation(async (_u, _r, ids) => new Set(ids));
+    expect((await manageableVaults(ctx(), [inOrg("a")])).size).toBe(0);
+    expect(mockManaged).not.toHaveBeenCalled();
+  });
+
+  it("asks nothing for an empty list", async () => {
+    expect((await manageableVaults(ctx(), [])).size).toBe(0);
+    expect(mockRole).not.toHaveBeenCalled();
   });
 });

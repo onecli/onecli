@@ -18,26 +18,11 @@ interface MemberRow {
 const state = vi.hoisted(() => ({
   members: [] as MemberRow[],
   probes: [] as unknown[],
-  // The person of each personal vault, by vault id. Any other id is no one's.
-  personal: {} as Record<string, string>,
 }));
 
 vi.mock("@onecli/db", () => ({
   Prisma: {},
   db: {
-    workspace: {
-      findUnique: async (args: { where: { id: string } }) => ({
-        personalUserId: state.personal[args.where.id] ?? null,
-      }),
-      // Applies the `where` the code sends: the ids asked about that are
-      // someone's personal vault.
-      findMany: async (args: {
-        where: { id: { in: string[] }; personalUserId: { not: null } };
-      }) =>
-        args.where.id.in
-          .filter((id) => state.personal[id] !== undefined)
-          .map((id) => ({ id })),
-    },
     organizationMember: {
       // Applies the `where` the code sends, so a query that dropped its
       // organization or its status filter would answer differently here.
@@ -63,6 +48,23 @@ vi.mock("@onecli/db", () => ({
           ) ?? null
         );
       },
+      // The set read: applies the same fences, for many people at once.
+      findMany: async (args: {
+        where: {
+          userId: { in: string[] };
+          organizationId: string;
+          status: { not: string };
+        };
+      }) => {
+        state.probes.push(args.where);
+        const { userId, organizationId, status } = args.where;
+        return state.members.filter(
+          (m) =>
+            userId.in.includes(m.userId) &&
+            m.organizationId === organizationId &&
+            m.status !== status.not,
+        );
+      },
     },
   },
 }));
@@ -80,6 +82,7 @@ import {
   roleOf,
   seesOrgRules,
   usableVaultsWhere,
+  usersWhoCanUseVault,
   vaultsManagedBy,
 } from "./access-check";
 
@@ -104,7 +107,6 @@ beforeEach(() => {
     { userId: "u-9", organizationId: "org-9", status: "active", role: "owner" },
   ];
   state.probes = [];
-  state.personal = {};
   initAccessCheck(null);
 });
 
@@ -205,11 +207,7 @@ describe("the default access check: vaults the owner may see and manage", () => 
   it("the owner sees every vault of their organization, and only it", async () => {
     const role = await roleOf("u-1", "org-1");
     expect(usableVaultsWhere("u-1", "org-1", role)).toEqual({
-      AND: [
-        { organizationId: "org-1" },
-        { OR: [{ personalUserId: null }, { personalUserId: "u-1" }] },
-        { organizationId: "org-1" },
-      ],
+      AND: [{ organizationId: "org-1" }, { organizationId: "org-1" }],
     });
   });
 
@@ -218,11 +216,7 @@ describe("the default access check: vaults the owner may see and manage", () => 
       const role = await roleOf(userId, "org-1");
       expect(role).toBeNull();
       expect(usableVaultsWhere(userId, "org-1", role)).toEqual({
-        AND: [
-          { organizationId: "org-1" },
-          { OR: [{ personalUserId: null }, { personalUserId: userId }] },
-          NO_VAULT,
-        ],
+        AND: [{ organizationId: "org-1" }, NO_VAULT],
       });
     }
   });
@@ -231,20 +225,12 @@ describe("the default access check: vaults the owner may see and manage", () => 
     // u-1 owns org-1. Asked about org-9, they have no standing there.
     const role = await roleOf("u-1", "org-9");
     expect(usableVaultsWhere("u-1", "org-9", role)).toEqual({
-      AND: [
-        { organizationId: "org-9" },
-        { OR: [{ personalUserId: null }, { personalUserId: "u-1" }] },
-        NO_VAULT,
-      ],
+      AND: [{ organizationId: "org-9" }, NO_VAULT],
     });
     // And a standing passed in for the wrong organization still stays
     // inside the organization asked about.
     expect(usableVaultsWhere("u-1", "org-9", "owner")).toEqual({
-      AND: [
-        { organizationId: "org-9" },
-        { OR: [{ personalUserId: null }, { personalUserId: "u-1" }] },
-        { organizationId: "org-9" },
-      ],
+      AND: [{ organizationId: "org-9" }, { organizationId: "org-9" }],
     });
   });
 
@@ -266,6 +252,57 @@ describe("the default access check: vaults the owner may see and manage", () => 
     );
     await expect(vaultsManagedBy("u-susp", null, ids)).resolves.toEqual(
       new Set(),
+    );
+  });
+});
+
+describe("which of many people may use a vault", () => {
+  const ASKED = ["u-1", "u-susp", "u-9", "u-nobody"];
+
+  it("the default answers as canUseVault does for each, in one read", async () => {
+    const usable = await usersWhoCanUseVault(VAULT, ASKED);
+    expect([...usable]).toEqual(["u-1"]);
+    for (const userId of ASKED) {
+      expect([userId, usable.has(userId)]).toEqual([
+        userId,
+        await canUseVault(userId, VAULT),
+      ]);
+    }
+    // One read for the four people, fenced to the vault's organization.
+    expect(state.probes[0]).toEqual({
+      organizationId: "org-1",
+      userId: { in: ASKED },
+      status: { not: "suspended" },
+    });
+  });
+
+  it("asks nothing for nobody", async () => {
+    await expect(usersWhoCanUseVault(VAULT, [])).resolves.toEqual(new Set());
+    expect(state.probes).toEqual([]);
+  });
+
+  it("a check with no set answer is asked a person at a time, and agrees", async () => {
+    const canUse = vi.fn(async (userId: string) => userId !== "u-2");
+    initAccessCheck({
+      roleOf: async () => "member",
+      canUseVault: canUse,
+      anotherOwnerOf: async () => null,
+      seesOrgRules: async () => false,
+    });
+    const people = ["u-1", "u-2", "u-3", "u-4", "u-5", "u-6", "u-7"];
+    await expect(usersWhoCanUseVault(VAULT, people)).resolves.toEqual(
+      new Set(people.filter((userId) => userId !== "u-2")),
+    );
+    expect(canUse.mock.calls.map(([userId]) => userId)).toEqual(people);
+  });
+
+  it("never returns a person the caller did not ask about", async () => {
+    initAccessCheck({
+      ...ownerOfOwnOrganization,
+      usersWhoCanUseVault: async () => new Set(["u-1", "u-extra"]),
+    });
+    await expect(usersWhoCanUseVault(VAULT, ["u-1", "u-2"])).resolves.toEqual(
+      new Set(["u-1"]),
     );
   });
 });
@@ -309,11 +346,7 @@ describe("the access check slot", () => {
     const usable = vi.fn(() => ({ organizationId: "org-1" }));
     initAccessCheck({ ...ownerOfOwnOrganization, usableVaultsWhere: usable });
     expect(usableVaultsWhere("u-1", "org-1", null)).toEqual({
-      AND: [
-        { organizationId: "org-1" },
-        { OR: [{ personalUserId: null }, { personalUserId: "u-1" }] },
-        NO_VAULT,
-      ],
+      AND: [{ organizationId: "org-1" }, NO_VAULT],
     });
     expect(usable).not.toHaveBeenCalled();
   });
@@ -346,7 +379,6 @@ describe("an installed check that leaves a vault answer out", () => {
     expect(usableVaultsWhere("u-1", "org-1", "member")).toEqual({
       AND: [
         { organizationId: "org-1" },
-        { OR: [{ personalUserId: null }, { personalUserId: "u-1" }] },
         { AND: [{ organizationId: "org-1" }, NO_VAULT] },
       ],
     });
@@ -391,7 +423,6 @@ describe("an installed check that leaves a vault answer out", () => {
     expect(usableVaultsWhere("u-1", "org-1", "member")).toEqual({
       AND: [
         { organizationId: "org-1" },
-        { OR: [{ personalUserId: null }, { personalUserId: "u-1" }] },
         { AND: [{ organizationId: "org-1" }, NO_VAULT] },
       ],
     });
@@ -417,11 +448,7 @@ describe("an installed check that leaves a vault answer out", () => {
   it("gives an admin the organization's vaults, and only those asked about", async () => {
     initAccessCheck({ ...memberCheck, roleOf: async () => "admin" as const });
     expect(usableVaultsWhere("u-1", "org-1", "admin")).toEqual({
-      AND: [
-        { organizationId: "org-1" },
-        { OR: [{ personalUserId: null }, { personalUserId: "u-1" }] },
-        { organizationId: "org-1" },
-      ],
+      AND: [{ organizationId: "org-1" }, { organizationId: "org-1" }],
     });
     await expect(canManageVault("u-1", VAULT)).resolves.toBe(true);
     await expect(vaultsManagedBy("u-1", "admin", ["vault-1"])).resolves.toEqual(
@@ -430,63 +457,58 @@ describe("an installed check that leaves a vault answer out", () => {
   });
 });
 
-// A personal vault is its person's alone. These sit on the wrappers, so
-// they hold whatever check a build installs: the widest one possible is
-// installed for each, so only the fence can refuse.
-describe("another person's personal vault", () => {
-  const MINE = { id: "vault-mine", organizationId: "org-1" };
-  const THEIRS = { id: "vault-theirs", organizationId: "org-1" };
-  const everything = {
-    roleOf: async () => "owner" as const,
-    canUseVault: async () => true,
+// There is no personal vault: the wrappers add the organization and
+// nothing else, so the build's check alone decides who uses and manages a
+// vault. A check that lets nobody in keeps out the person who made it, and
+// one that lets everybody in is still held to the organization.
+describe("the build's check decides for every vault", () => {
+  const closed = {
+    roleOf: async () => "member" as const,
+    canUseVault: async () => false,
     anotherOwnerOf: async () => null,
-    seesOrgRules: async () => true,
+    seesOrgRules: async () => false,
+    usableVaultsWhere: () => NO_VAULT,
+    canManageVault: async () => false,
+    vaultsManagedBy: async () => new Set<string>(),
+  } satisfies AccessCheck;
+  const open = {
+    ...closed,
+    canUseVault: async () => true,
     usableVaultsWhere: () => ({}),
     canManageVault: async () => true,
     vaultsManagedBy: async (
       _userId: string,
       _role: unknown,
       ids: readonly string[],
-    ) => new Set(ids),
+    ) => new Set([...ids, "vault-not-asked"]),
   } satisfies AccessCheck;
 
-  beforeEach(() => {
-    state.personal = { [MINE.id]: "u-1", [THEIRS.id]: "u-2" };
-  });
-
-  it("is refused to an owner the check lets use every vault, and the person's own is not", async () => {
-    initAccessCheck(everything);
-    await expect(canUseVault("u-1", THEIRS)).resolves.toBe(false);
-    // Controls: their own, and a vault that is no one's.
-    await expect(canUseVault("u-1", MINE)).resolves.toBe(true);
-    await expect(canUseVault("u-1", VAULT)).resolves.toBe(true);
-  });
-
-  it("is refused on the default check too", async () => {
-    await expect(canUseVault("u-1", THEIRS)).resolves.toBe(false);
-    await expect(canUseVault("u-1", MINE)).resolves.toBe(true);
-  });
-
-  it("is outside every list, whatever the check answers", () => {
-    initAccessCheck(everything);
-    expect(usableVaultsWhere("u-1", "org-1", "owner")).toEqual({
-      AND: [
-        { organizationId: "org-1" },
-        { OR: [{ personalUserId: null }, { personalUserId: "u-1" }] },
-        {},
-      ],
+  it("a check that refuses is not overruled", async () => {
+    initAccessCheck(closed);
+    await expect(canUseVault("u-1", VAULT)).resolves.toBe(false);
+    await expect(canManageVault("u-1", VAULT)).resolves.toBe(false);
+    await expect(vaultsManagedBy("u-1", "member", [VAULT.id])).resolves.toEqual(
+      new Set(),
+    );
+    expect(usableVaultsWhere("u-1", "org-1", "member")).toEqual({
+      AND: [{ organizationId: "org-1" }, NO_VAULT],
     });
   });
 
-  it("no personal vault is managed by anyone, its own person included", async () => {
-    initAccessCheck(everything);
-    await expect(canManageVault("u-1", THEIRS)).resolves.toBe(false);
-    await expect(canManageVault("u-1", MINE)).resolves.toBe(false);
-    // Control: a vault that is no one's is still managed.
+  it("a check that allows is held to the organization and to the ids asked", async () => {
+    initAccessCheck(open);
+    await expect(canUseVault("u-1", VAULT)).resolves.toBe(true);
     await expect(canManageVault("u-1", VAULT)).resolves.toBe(true);
-    await expect(
-      vaultsManagedBy("u-1", "owner", [MINE.id, THEIRS.id, VAULT.id]),
-    ).resolves.toEqual(new Set([VAULT.id]));
+    expect(usableVaultsWhere("u-1", "org-1", "owner")).toEqual({
+      AND: [{ organizationId: "org-1" }, {}],
+    });
+    // No standing matches no vault, whatever the check would answer.
+    expect(usableVaultsWhere("u-1", "org-1", null)).toEqual({
+      AND: [{ organizationId: "org-1" }, NO_VAULT],
+    });
+    await expect(vaultsManagedBy("u-1", "owner", [VAULT.id])).resolves.toEqual(
+      new Set([VAULT.id]),
+    );
   });
 });
 

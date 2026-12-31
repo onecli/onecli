@@ -1,4 +1,5 @@
 import { db } from "@onecli/db";
+import { liveSessionWhere } from "./agent-session-live";
 
 export const getResourceCounts = async (
   workspaceId: string,
@@ -27,8 +28,16 @@ export const getResourceCounts = async (
       }
     : { workspaceId, status: "connected" };
 
-  const [agents, apps, llms, secrets] = await Promise.all([
-    db.agent.count({ where: { workspaceId } }),
+  const [sessions, apps, llms, secrets] = await Promise.all([
+    db.agentSession.count({
+      // The organization is in the query itself whenever the caller has
+      // one: a vault id alone is never the fence.
+      where: {
+        vaultId: workspaceId,
+        ...(organizationId ? { organizationId } : {}),
+        ...liveSessionWhere(new Date()),
+      },
+    }),
     db.appConnection.count({ where: { ...appWhere, deletedAt: null } }),
     db.secret.count({
       where: { ...secretWhere("non-generic"), deletedAt: null },
@@ -36,5 +45,5 @@ export const getResourceCounts = async (
     db.secret.count({ where: { ...secretWhere("generic"), deletedAt: null } }),
   ]);
 
-  return { agents, apps, llms, secrets };
+  return { sessions, apps, llms, secrets };
 };

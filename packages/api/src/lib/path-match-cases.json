@@ -1,7 +1,9 @@
 {
-  "_comment": "Shared path_matches corpus. The SAME cases are asserted by the TS port (path-match-parity.test.ts) and the Rust gateway (inject/src/lib.rs, include_str!). A divergence means the gateway enforces something other than what the API believes it granted.",
+  "_comment": "Shared path matching corpus: `cases` for path_matches, `looseCases` for path_matches_loosely, `settledCases` for settled. The SAME cases are asserted by the TS port (path-match-parity.test.ts) and the Rust gateway (inject/src/lib.rs, include_str!). A divergence means the gateway enforces something other than what the API believes it granted.",
   "cases": [
     { "path": "/anything/at/all", "pattern": "*", "want": true },
+    { "path": "/café", "pattern": "/café", "want": true },
+    { "path": "/caf", "pattern": "/café", "want": false },
 
     { "path": "/v1", "pattern": "/v1/*", "want": true },
     { "path": "/v1/foo", "pattern": "/v1/*", "want": true },
@@ -125,5 +127,177 @@
       "pattern": "/api/0/projects/*/*/issues/",
       "want": false
     }
+  ],
+  "settledCases": [
+    { "path": "*", "want": "*" },
+    { "path": "/v1/*", "want": "/v1/*" },
+    { "path": "/repos/*/issues/", "want": "/repos/*/issues/" },
+    { "path": "/v1/models/*:predict", "want": "/v1/models/*:predict" },
+    { "path": "/x/../v1/refunds", "want": "/v1/refunds" },
+    { "path": "/x/%2e%2E/v1/refunds", "want": "/v1/refunds" },
+    { "path": "/x\\..\\v1\\refunds", "want": "/v1/refunds" },
+    { "path": "/v1/x/%2%65%2%65/../refunds", "want": "/refunds" },
+    { "path": "/v1/refund%73/*", "want": "/v1/refunds/*" },
+    { "path": "/%7Eacme/*", "want": "/~acme/*" },
+    { "path": "/café/*", "want": "/caf%C3%A9/*" },
+    { "path": "/projects/acme%2Fweb", "want": "/projects/acme%2Fweb" },
+    { "path": "/V1//Refunds/", "want": "/V1//Refunds/" },
+    { "path": "/x/../v1?a=%2e%2e", "want": "/v1?a=%2e%2e" }
+  ],
+  "looseCases": [
+    {
+      "path": "/projects/acme%2fweb/x",
+      "pattern": "/projects/acme%2Fweb/*",
+      "want": true
+    },
+    {
+      "path": "/projects/acme/web/x",
+      "pattern": "/projects/acme%2Fweb/*",
+      "want": true
+    },
+    {
+      "path": "/projects/acme%2Fapi/x",
+      "pattern": "/projects/acme%2Fweb/*",
+      "want": false
+    },
+    { "path": "/v1/refunds", "pattern": "/v1/refunds", "want": true },
+    { "path": "/v1/refunds/", "pattern": "/v1/refunds", "want": true },
+    { "path": "/V1/Refunds", "pattern": "/v1/refunds", "want": true },
+    { "path": "/v1//refunds", "pattern": "/v1/refunds", "want": true },
+    { "path": "//v1/refunds", "pattern": "/v1/refunds", "want": true },
+    { "path": "/v1%2Frefunds", "pattern": "/v1/refunds", "want": true },
+    { "path": "/v1%2frefunds%2F", "pattern": "/v1/refunds", "want": true },
+    { "path": "/v1%5Crefunds", "pattern": "/v1/refunds", "want": true },
+    { "path": "/V1//Refunds/?a=1", "pattern": "/v1/refunds", "want": true },
+    { "path": "/v1/refunds/re_1", "pattern": "/v1/refunds", "want": false },
+    { "path": "/v1/refundsx", "pattern": "/v1/refunds", "want": false },
+    { "path": "/v1", "pattern": "/v1/refunds", "want": false },
+    { "path": "/v1/refund%20s", "pattern": "/v1/refunds", "want": false },
+    { "path": "/v1/refunds%20", "pattern": "/v1/refunds", "want": true },
+    { "path": "/v1/refunds%0A/", "pattern": "/v1/refunds", "want": true },
+    { "path": "/v1/refunds+", "pattern": "/v1/refunds", "want": true },
+    { "path": "/v1/re%09funds", "pattern": "/v1/refunds", "want": true },
+    { "path": "/v1/refund%2573", "pattern": "/v1/refunds", "want": true },
+    { "path": "/v1/refund%25%37%33", "pattern": "/v1/refunds", "want": true },
+    { "path": "/v1/refund%257%093", "pattern": "/v1/refunds", "want": true },
+    { "path": "/v1%252Frefunds", "pattern": "/v1/refunds", "want": true },
+    { "path": "/v1/refunds.json", "pattern": "/v1/refunds", "want": true },
+    { "path": "/v1/Refunds.%20/", "pattern": "/v1/refunds", "want": true },
+    { "path": "/v1/refunds;v=1", "pattern": "/v1/refunds", "want": true },
+    { "path": "/v1;a=b%2Fc/refunds", "pattern": "/v1/refunds", "want": true },
+    { "path": "/v1;%2Frefunds", "pattern": "/v1/refunds", "want": true },
+    { "path": "/v1/;x/refunds.json;y", "pattern": "/v1/refunds", "want": true },
+    { "path": "/v1/x;/v1/refunds", "pattern": "/v1/refunds", "want": false },
+    { "path": "/v1/refunds.a.b", "pattern": "/v1/refunds", "want": false },
+    { "path": "/v1.json/refunds", "pattern": "/v1/refunds", "want": false },
+    { "path": "/v1/.refunds", "pattern": "/v1", "want": false },
+    { "path": "/v1/refunds%3Fx", "pattern": "/v1/refunds", "want": false },
+    { "path": "/v1/refunds", "pattern": "/v1/%2A", "want": false },
+    { "path": "/v1/caf%c3%a9/", "pattern": "/v1/caf%C3%A9", "want": true },
+    {
+      "path": "/projects/1/issues.json",
+      "pattern": "/projects/*/issues",
+      "want": true
+    },
+    {
+      "path": "/projects/acme%252Fweb/issues",
+      "pattern": "/projects/*/issues",
+      "want": true
+    },
+    {
+      "path": "/v1/x?next=/v1/refunds",
+      "pattern": "/v1/refunds",
+      "want": false
+    },
+    {
+      "path": "/api/chat.postmessage",
+      "pattern": "/api/chat.postMessage",
+      "want": true
+    },
+    {
+      "path": "/api/0/organizations",
+      "pattern": "/api/0/organizations/",
+      "want": true
+    },
+    { "path": "/", "pattern": "/", "want": true },
+    { "path": "//", "pattern": "/", "want": true },
+    { "path": "/%20", "pattern": "/", "want": true },
+    { "path": "/a", "pattern": "/", "want": false },
+    { "path": "/v1", "pattern": "/v1/*", "want": true },
+    { "path": "/V1/Foo/", "pattern": "/v1/*", "want": true },
+    { "path": "/v1beta/foo", "pattern": "/v1/*", "want": false },
+    {
+      "path": "/v1.0/me/messages",
+      "pattern": "/v1.0/me/messages*",
+      "want": true
+    },
+    {
+      "path": "/v1.0/ME/Messages/1",
+      "pattern": "/v1.0/me/messages*",
+      "want": true
+    },
+    {
+      "path": "/repos/Acme/issues/",
+      "pattern": "/repos/*/issues",
+      "want": true
+    },
+    {
+      "path": "/repos/acme//issues",
+      "pattern": "/repos/*/issues",
+      "want": true
+    },
+    {
+      "path": "/repos/acme/web/issues",
+      "pattern": "/repos/*/issues",
+      "want": false
+    },
+    {
+      "path": "/projects/acme%2Fweb/issues",
+      "pattern": "/projects/*/issues",
+      "want": true
+    },
+    {
+      "path": "/projects/acme%2Fweb/issues/",
+      "pattern": "/projects/*/issues",
+      "want": true
+    },
+    {
+      "path": "/projects/acme%2Fweb/Issues/",
+      "pattern": "/projects/*/issues",
+      "want": true
+    },
+    {
+      "path": "/projects/1%2Fissues",
+      "pattern": "/projects/*/issues",
+      "want": true
+    },
+    { "path": "/repos/acme/", "pattern": "/repos/*/*", "want": true },
+    { "path": "/repos/acme", "pattern": "/repos/*/*", "want": false },
+    {
+      "path": "/2.0/repositories/acme",
+      "pattern": "/2.0/repositories/*/",
+      "want": true
+    },
+    {
+      "path": "/2.0/repositories/acme/web",
+      "pattern": "/2.0/repositories/*/",
+      "want": false
+    },
+    {
+      "path": "/2.0/repositories",
+      "pattern": "/2.0/repositories/*/",
+      "want": false
+    },
+    {
+      "path": "/v1/models/ep:Predict",
+      "pattern": "/v1/models/*:predict",
+      "want": true
+    },
+    {
+      "path": "/v1/models/ep:other",
+      "pattern": "/v1/models/*:predict",
+      "want": false
+    },
+    { "path": "/anything%2F", "pattern": "*", "want": true }
   ]
 }

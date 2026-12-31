@@ -4,15 +4,15 @@ import { describe, expect, it } from "vitest";
 import {
   GroupsScreen,
   MembersScreen,
-  SharedItemScreen,
-  SharedItemsScreen,
+  SharedServiceScreen,
+  SharedServicesScreen,
 } from "@/private-fallback/settings";
 
 describe("the team settings pages, in a build without the private folder", () => {
   it.each([
     ["members", MembersScreen],
     ["groups", GroupsScreen],
-    ["shared items", SharedItemsScreen],
+    ["shared services", SharedServicesScreen],
   ])("the %s page shows the hosted card and no controls", (_name, Screen) => {
     render(<Screen orgId="org-a" />);
     expect(
@@ -21,8 +21,8 @@ describe("the team settings pages, in a build without the private folder", () =>
     expect(screen.queryByRole("button")).toBeNull();
   });
 
-  it("a shared item's page, opened from an old link, shows the same card", () => {
-    render(<SharedItemScreen orgId="org-a" itemId="s1" />);
+  it("a shared service's page, opened from an old link, shows the same card", () => {
+    render(<SharedServiceScreen orgId="org-a" serviceId="s1" />);
     expect(
       screen.getAllByText("Available on OneCLI Cloud").length,
     ).toBeGreaterThan(0);

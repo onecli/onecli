@@ -4,13 +4,13 @@ import { createApiApp } from "@onecli/api";
 import { buildCapability } from "@onecli/api/lib/build-capabilities";
 import {
   apiOrigin,
-  appOrigin,
+  browserAppOrigin,
   trustedBrowserOrigin,
 } from "@onecli/api/lib/public-origins";
 import { forwardToApi } from "@onecli/api/lib/request-log";
 import { requestBodyLimit } from "@onecli/api/lib/request-body";
 import { API_V1_PREFIX } from "@onecli/api/lib/api-surface";
-import { errorBody } from "@onecli/api/lib/openapi/errors";
+import { DOCS_INDEX, errorBody } from "@onecli/api/lib/openapi/errors";
 import { notFoundHandler } from "@onecli/api/middleware/error-handler";
 import { LEGACY_PROJECT_HEADER } from "@onecli/api/lib/legacy-project-compat";
 import {
@@ -20,7 +20,6 @@ import {
 import {
   apiHooks,
   mountApps,
-  sessionFreshness,
   sessionHooks,
   sessionProvider,
 } from "@private/server";
@@ -28,10 +27,9 @@ import { requestLogger } from "./middleware/request-logger";
 import { peerAddressOf } from "./peer-address";
 import { peerAddressMiddleware } from "@onecli/api/lib/auth-peer-address";
 
-const appUrl = appOrigin();
-
-/** The docs index an agent reads first. */
-const DOCS_INDEX = "https://onecli.sh/docs/llms.txt";
+// The dashboard origin in the spelling a browser sends, as the trusted set
+// and the gateway's pin hold it.
+const appUrl = browserAppOrigin();
 
 const isV1Path = (path: string): boolean =>
   path === API_V1_PREFIX || path.startsWith(`${API_V1_PREFIX}/`);
@@ -45,7 +43,6 @@ export const createServerApp = (): Hono => {
   const apiApp = createApiApp(sessionProvider, {
     selfUrl: apiOrigin(),
     sessionHooks,
-    sessionFreshness,
     version: process.env.APP_VERSION || undefined,
     hooks: apiHooks,
   });
@@ -80,9 +77,9 @@ export const createServerApp = (): Hono => {
         // /v2 key changes: the version the person read.
         "If-Match",
       ],
-      // Readable by the dashboard: the id to quote, and whether an answer
-      // is a replay.
-      exposeHeaders: ["X-Request-Id", "Idempotent-Replayed"],
+      // Readable by the dashboard: the id to quote, whether an answer is
+      // a replay, and how long a refusal asks it to wait.
+      exposeHeaders: ["X-Request-Id", "Idempotent-Replayed", "Retry-After"],
       credentials: true,
     }),
   );
@@ -90,7 +87,7 @@ export const createServerApp = (): Hono => {
   app.use("*", requestLogger);
 
   // The caller's connection address in a header of ours, on every request,
-  // every client-sent copy dropped first. The sign-up limit (and the
+  // every client-sent copy dropped first. The request limit (and the
   // self-hosted sign-in's) counts a caller by it, so a caller cannot choose
   // the address it is counted under. `lib/client-address.ts` reads it.
   app.use("*", peerAddressMiddleware(peerAddressOf));
@@ -125,16 +122,13 @@ export const createServerApp = (): Hono => {
     isV1Path(c.req.path)
       ? notFoundHandler(c)
       : c.json(
-          {
-            error: {
-              ...errorBody(
-                c,
-                "not_found",
-                `No route for ${c.req.method} ${c.req.path}. Start at ${DOCS_INDEX}.`,
-              ).error,
-              docUrl: DOCS_INDEX,
-            },
-          },
+          errorBody(
+            c,
+            "not_found",
+            `No route for ${c.req.method} ${c.req.path}. Start at ${DOCS_INDEX}.`,
+            [],
+            DOCS_INDEX,
+          ),
           404,
         ),
   );

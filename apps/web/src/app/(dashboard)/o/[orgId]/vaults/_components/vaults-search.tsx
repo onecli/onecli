@@ -16,7 +16,7 @@ export interface VaultsSearchProps {
   onChange: (value: string) => void;
 }
 
-/** The list's search field. It searches vault and item names, on the server. */
+/** The list's search field. It searches vault and service names, on the server. */
 export const VaultsSearch = ({ value, onChange }: VaultsSearchProps) => (
   <InputGroup className="bg-card w-full sm:max-w-xs">
     <InputGroupAddon>
@@ -27,8 +27,8 @@ export const VaultsSearch = ({ value, onChange }: VaultsSearchProps) => (
       // beside ours.
       type="text"
       role="searchbox"
-      aria-label="Search vaults and items"
-      placeholder="Search vaults and items"
+      aria-label="Search vaults and services"
+      placeholder="Search vaults and services"
       autoComplete="off"
       maxLength={VAULT_SEARCH_MAX}
       value={value}

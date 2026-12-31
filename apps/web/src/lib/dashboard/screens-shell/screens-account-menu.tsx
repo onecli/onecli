@@ -2,7 +2,6 @@
 
 import Link from "next/link";
 import { ChevronsUpDown, Settings } from "lucide-react";
-import { Avatar, AvatarFallback } from "@onecli/ui/components/avatar";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -15,11 +14,11 @@ import {
   SidebarMenuItem,
   useSidebar,
 } from "@onecli/ui/components/sidebar";
-import { Skeleton } from "@onecli/ui/components/skeleton";
 import { useMe } from "@/hooks/use-me";
 import { AccountMenuItems } from "@/lib/account/account-menu-items";
+import { ScreensAccountMenuSkeleton } from "./screens-account-menu-skeleton";
+import { PersonInitials } from "@/lib/components/person-initials";
 import { screenPath } from "@/lib/navigation";
-import { getInitials } from "@/lib/user-display";
 
 export interface ScreensAccountMenuProps {
   orgId: string;
@@ -29,8 +28,8 @@ export interface ScreensAccountMenuProps {
  * The sidebar's bottom row: the signed-in person and the organization on
  * screen, from `GET /v2/me`. Its menu opens the account and settings, picks
  * the theme and signs out (the rows `AccountMenuItems` shares with the
- * header of org creation). Switching organization is not here: it belongs
- * under the logo, beside Search (`@private/org-search-row`).
+ * header of org creation). Switching organization is not here: it is the
+ * top bar's (`@private/org-switcher`).
  */
 export const ScreensAccountMenu = ({ orgId }: ScreensAccountMenuProps) => {
   const { data: me, isPending } = useMe();
@@ -38,10 +37,9 @@ export const ScreensAccountMenu = ({ orgId }: ScreensAccountMenuProps) => {
 
   if (isPending) {
     return (
-      <div aria-busy="true" className="flex h-12 items-center gap-2 px-2">
+      <div aria-busy="true">
         <span className="sr-only">Loading your account</span>
-        <Skeleton className="size-8 shrink-0 rounded-lg" />
-        <Skeleton className="h-4 flex-1 group-data-[collapsible=icon]:hidden" />
+        <ScreensAccountMenuSkeleton />
       </div>
     );
   }
@@ -61,17 +59,21 @@ export const ScreensAccountMenu = ({ orgId }: ScreensAccountMenuProps) => {
               tooltip="Account"
               className="border-sidebar-border bg-background h-auto border py-2 group-data-[collapsible=icon]:border-0"
             >
-              <Avatar aria-hidden="true" className="size-8 rounded-full">
-                <AvatarFallback className="bg-primary text-primary-foreground rounded-full text-xs font-medium">
-                  {getInitials(me?.user.name ?? null, email)}
-                </AvatarFallback>
-              </Avatar>
+              <PersonInitials name={me?.user.name ?? null} email={email} />
               <span className="grid min-w-0 flex-1 text-left leading-tight">
-                <span className="text-sidebar-accent-foreground truncate font-medium">
+                {/* Both lines are cut to the sidebar's width: each title
+                    carries all of it. */}
+                <span
+                  className="text-sidebar-accent-foreground truncate font-medium"
+                  title={name}
+                >
                   {name}
                 </span>
                 {current ? (
-                  <span className="text-muted-foreground truncate text-xs">
+                  <span
+                    className="text-muted-foreground truncate text-xs"
+                    title={current.name}
+                  >
                     {current.name}
                   </span>
                 ) : null}

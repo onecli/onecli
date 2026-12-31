@@ -31,7 +31,7 @@ describe("the local dashboard's Host pin", () => {
       const response = proxy(request(host));
       expect(response.status, host).toBe(421);
     }
-    expect(proxy(request("evil.example:10254", "/v1/agents")).status).toBe(421);
+    expect(proxy(request("evil.example:10254", "/v2/vaults")).status).toBe(421);
   });
 
   it("lets the pinned Host through", () => {

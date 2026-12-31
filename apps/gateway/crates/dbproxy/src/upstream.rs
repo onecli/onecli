@@ -26,7 +26,7 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 pub enum DialError {
     /// The destination guard refused the host (private, metadata, or one of
     /// the gateway's own data stores).
-    Refused { host: String },
+    Refused { host: String, own_store: bool },
     /// The name lookup for the host did not answer in time. Nothing was
     /// dialed.
     LookupTimedOut { host: String },
@@ -37,7 +37,18 @@ pub enum DialError {
 impl std::fmt::Display for DialError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Refused { host } => write!(
+            Self::Refused {
+                host,
+                own_store: true,
+            } => write!(
+                f,
+                "the OneCLI gateway refused to connect to {host}: it is the gateway's own database or cache, \
+                 which is never a destination"
+            ),
+            Self::Refused {
+                host,
+                own_store: false,
+            } => write!(
                 f,
                 "the OneCLI gateway refused to connect to {host}: it resolves to a private or reserved address \
                  (an operator can allow internal destinations with {})",
@@ -69,9 +80,10 @@ pub async fn dial(target: &DbTarget) -> Result<TcpStream, DialError> {
             Ok(stream)
         }
         Ok(Err(error)) => match proxy::egress::find_guard_refusal_anyhow(&error) {
-            Some(proxy::egress::GuardRefusal::NotAllowed(refusal)) => {
-                Err(DialError::Refused { host: refusal.host })
-            }
+            Some(proxy::egress::GuardRefusal::NotAllowed(refusal)) => Err(DialError::Refused {
+                host: refusal.host,
+                own_store: refusal.own_store,
+            }),
             Some(proxy::egress::GuardRefusal::LookupTimedOut(timed_out)) => {
                 Err(DialError::LookupTimedOut {
                     host: timed_out.host,
@@ -149,13 +161,9 @@ mod tests {
         }
     }
 
-    fn install_provider() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    }
-
     #[test]
     fn every_mode_builds_with_the_requested_alpn() {
-        install_provider();
+        ca::install_crypto_provider();
         for mode in [TlsMode::VerifyFull, TlsMode::Require] {
             let config = client_config(&target(mode, None), &[b"postgresql"]).unwrap();
             assert_eq!(
@@ -168,7 +176,7 @@ mod tests {
 
     #[test]
     fn a_stored_ca_must_be_a_certificate() {
-        install_provider();
+        ca::install_crypto_provider();
         assert!(client_config(&target(TlsMode::VerifyFull, Some("not pem")), &[]).is_err());
         assert!(client_config(
             &target(
@@ -191,9 +199,24 @@ mod tests {
     fn refusals_name_the_host_and_the_operator_knob() {
         let message = DialError::Refused {
             host: "10.0.0.5".into(),
+            own_store: false,
         }
         .to_string();
         assert!(message.contains("10.0.0.5"));
         assert!(message.contains(proxy::egress::ALLOW_ENV));
+    }
+
+    /// The gateway's own database is never opened by any setting, so its
+    /// refusal names none.
+    #[test]
+    fn an_own_store_refusal_names_no_setting() {
+        let message = DialError::Refused {
+            host: "127.0.0.1".into(),
+            own_store: true,
+        }
+        .to_string();
+        assert!(message.contains("127.0.0.1"));
+        assert!(message.contains("own database"), "{message}");
+        assert!(!message.contains(proxy::egress::ALLOW_ENV), "{message}");
     }
 }

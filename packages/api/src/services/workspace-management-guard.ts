@@ -1,17 +1,63 @@
-import type { AuthContext } from "../providers";
-import { db } from "@onecli/db";
+import { keyAllows, type AuthContext } from "../providers";
+import { roleOf, vaultsManagedBy } from "../providers/access-check";
 import { ServiceError } from "./errors";
-import {
-  canManageWorkspace,
-  canAccessWorkspace,
-} from "./authorization-service";
+import { canAccessWorkspace, vaultInActiveOrg } from "./authorization-service";
+
+/** What the management answer reads of a caller. */
+export type ManagementCaller = Pick<
+  AuthContext,
+  "scope" | "workspaceId" | "userId" | "permissions"
+>;
 
 /**
- * The refusal a person gets on their own personal vault: nobody manages
- * one, its person included.
+ * Which of these vaults the caller may manage (rename, delete, share). The
+ * one place that decides it: `requireWorkspaceManagement` asks it for the
+ * write, and the Vault answer's `canManage` asks it for the read, so the
+ * field and the 403 cannot disagree.
+ *
+ * - A key that does not hold `manage` manages none.
+ * - A key made for one workspace manages at most that one.
+ * - Then the access check answers: an admin or owner, or whoever the build's
+ *   check says manages the vault. No standing in the vault's organization
+ *   manages none.
+ *
+ * `vaults` carry their own organization, read from their rows, and the
+ * caller has already checked the person is an active member of it. One read
+ * of the standing and one of the access check per organization, however many
+ * vaults.
  */
-export const PERSONAL_VAULT_NOT_MANAGED =
-  "A personal vault cannot be renamed, deleted or shared.";
+export const manageableVaults = async (
+  caller: ManagementCaller,
+  vaults: readonly { id: string; organizationId: string }[],
+): Promise<ReadonlySet<string>> => {
+  if (caller.permissions && !keyAllows(caller.permissions, "manage")) {
+    return new Set();
+  }
+  const byOrganization = new Map<string, string[]>();
+  for (const vault of vaults) {
+    if (caller.scope === "workspace" && caller.workspaceId !== vault.id) {
+      continue;
+    }
+    const ids = byOrganization.get(vault.organizationId) ?? [];
+    ids.push(vault.id);
+    byOrganization.set(vault.organizationId, ids);
+  }
+  const managed = await Promise.all(
+    [...byOrganization].map(async ([organizationId, ids]) => {
+      const role = await roleOf(caller.userId, organizationId);
+      if (!role) return [];
+      return [...(await vaultsManagedBy(caller.userId, role, ids))];
+    }),
+  );
+  return new Set(managed.flat());
+};
+
+/** The refusal for who can use a vault and may not manage it. */
+export const cannotManageVault = (): ServiceError =>
+  new ServiceError(
+    "FORBIDDEN",
+    "You don't have permission to manage this vault",
+  );
 
 /**
  * Gate a workspace-management action (rename / delete / edit shares). The access
@@ -24,30 +70,22 @@ export const PERSONAL_VAULT_NOT_MANAGED =
  * manage this") from one who can't (404 — no existence leak), not always 404.
  *
  * Lives in its own module so the 403-vs-404 policy can be unit-tested at the
- * branch level with the two access predicates mocked.
+ * branch level with the access predicates mocked.
  */
 export const requireWorkspaceManagement = async (
-  authCtx: Pick<AuthContext, "scope" | "workspaceId" | "userId">,
+  authCtx: ManagementCaller,
   targetId: string,
 ): Promise<void> => {
   if (authCtx.scope === "workspace" && authCtx.workspaceId !== targetId) {
-    throw new ServiceError("NOT_FOUND", "Workspace not found");
+    throw new ServiceError("NOT_FOUND", "Vault not found");
   }
-  if (await canManageWorkspace(authCtx.userId, targetId)) return;
+  // The vault's own organization, and only when the person is an active
+  // member of it: a suspended member and a stranger both stop here.
+  const vault = await vaultInActiveOrg(authCtx.userId, targetId);
+  if (!vault) throw new ServiceError("NOT_FOUND", "Vault not found");
+  if ((await manageableVaults(authCtx, [vault])).has(targetId)) return;
   if (await canAccessWorkspace(authCtx.userId, targetId)) {
-    // Only its own person can use a personal vault, so only they get here
-    // with one. Anyone else got the 404 below.
-    const vault = await db.workspace.findUnique({
-      where: { id: targetId },
-      select: { personalUserId: true },
-    });
-    if (vault?.personalUserId != null) {
-      throw new ServiceError("FORBIDDEN", PERSONAL_VAULT_NOT_MANAGED);
-    }
-    throw new ServiceError(
-      "FORBIDDEN",
-      "You don't have permission to manage this workspace",
-    );
+    throw cannotManageVault();
   }
-  throw new ServiceError("NOT_FOUND", "Workspace not found");
+  throw new ServiceError("NOT_FOUND", "Vault not found");
 };

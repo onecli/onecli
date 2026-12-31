@@ -1,14 +1,23 @@
 import { db } from "@onecli/db";
 import { deleteWorkspace } from "./workspace-service";
 import {
-  departingPersonalVaults,
+  endSessionsOfUserInOrgInTx,
+  turnOffKeysInTx,
+} from "./agent-session-end";
+import { liveSessionWhere } from "./agent-session-live";
+import { lockDevicesOf } from "./devices-lock";
+import {
+  departingSoleVaults,
+  pauseDepartingMachinesInTx,
+  removeDepartingDevicesInTx,
   revokeDepartingGrants,
 } from "./departure-revocation";
 import {
   recordAuditEvent,
   AUDIT_ACTIONS,
-  AUDIT_SERVICES,
+  AUDIT_RESOURCES,
 } from "./audit-service";
+import { flushGatewayCache } from "../lib/gateway-invalidate";
 import { logger } from "../lib/logger";
 import type { KeyCreatedVia } from "./managing-key-service";
 import {
@@ -67,7 +76,7 @@ export const revokeKeysForLostAccess = async (
         userId,
         userEmail,
         action: AUDIT_ACTIONS.DELETE,
-        service: AUDIT_SERVICES.API_KEY,
+        resource: AUDIT_RESOURCES.API_KEY,
         metadata: { reason, revokedCount: count },
       });
     }
@@ -99,35 +108,63 @@ const turnOffOldKeys = async (
     createdVia: "migrated" satisfies KeyCreatedVia,
     revokedAt: null,
   };
-  if (workspaceScope === "all") {
-    const { count } = await db.managingKey.updateMany({
-      where: oldKeys,
-      data: { revokedAt: new Date() },
-    });
+  // The sessions a key started end with it, in one transaction, and the
+  // gateway is told after it.
+  const turnOff = async (
+    where: Parameters<typeof turnOffKeysInTx>[1],
+  ): Promise<number> => {
+    const { count, endedSessionVaultIds } = await db.$transaction((tx) =>
+      turnOffKeysInTx(tx, where, new Date()),
+    );
+    await Promise.all(
+      endedSessionVaultIds.map((workspaceId) =>
+        flushGatewayCache({ workspaceId }),
+      ),
+    );
     return count;
-  }
+  };
+  if (workspaceScope === "all") return turnOff(oldKeys);
   const made = await db.workspace.findMany({
     where: { organizationId, createdByUserId: userId },
     select: { id: true },
   });
-  const { count } = await db.managingKey.updateMany({
-    where: {
-      ...oldKeys,
-      OR: [
-        { legacyWorkspaceId: null },
-        { legacyWorkspaceId: { notIn: made.map((w) => w.id) } },
-      ],
-    },
-    data: { revokedAt: new Date() },
+  return turnOff({
+    ...oldKeys,
+    OR: [
+      { legacyWorkspaceId: null },
+      { legacyWorkspaceId: { notIn: made.map((w) => w.id) } },
+    ],
   });
-  return count;
 };
 
 /**
  * The workspaces that `removeMember` will permanently DELETE when `userId` leaves
- * `organizationId`. See `departingPersonalVaults` (`departure-revocation.ts`).
+ * `organizationId`. See `departingSoleVaults` (`departure-revocation.ts`).
  */
-export const findDeletablePersonalWorkspaces = departingPersonalVaults;
+export const findDeletableWorkspaces = departingSoleVaults;
+
+/**
+ * How many live agent sessions `removeMember` will end: the ones the person
+ * started in this organization, and the ones their devices here started.
+ */
+export const countSessionsEndedByRemoval = (
+  organizationId: string,
+  userId: string,
+): Promise<number> =>
+  db.agentSession.count({
+    where: {
+      AND: [
+        { organizationId },
+        {
+          OR: [
+            { startedByUserId: userId },
+            { startedByIdentity: { organizationId, userId } },
+          ],
+        },
+        liveSessionWhere(new Date()),
+      ],
+    },
+  });
 
 export const removeMember = async (
   organizationId: string,
@@ -139,6 +176,12 @@ export const removeMember = async (
      * to leave keeps their own login.
      */
     revokeIdentity?: boolean;
+    /**
+     * Also pause the machines the target connected (`departingMachines`),
+     * audited as this person. Only a person removing a member by hand asks:
+     * otherwise their machines keep working.
+     */
+    pauseMachinesBy?: { userId: string; userEmail: string };
   },
 ): Promise<SignOutOutcome> => {
   const membership = await db.organizationMember.findUnique({
@@ -165,9 +208,9 @@ export const removeMember = async (
     where: { userId: targetUserId },
   });
 
-  // Delete only the leaver's TRULY-PERSONAL workspaces (same set the leave-org
-  // dialog acknowledges — see findDeletablePersonalWorkspaces).
-  const userWorkspaces = await findDeletablePersonalWorkspaces(
+  // Delete only the workspaces the leaver made and nobody else is on (same
+  // set the leave-org dialog acknowledges, see findDeletableWorkspaces).
+  const userWorkspaces = await findDeletableWorkspaces(
     organizationId,
     targetUserId,
   );
@@ -192,12 +235,50 @@ export const removeMember = async (
 
   // The row may have become an owner since the read above. The delete
   // itself refuses that row, so an organization never loses an owner here.
+  // The agent sessions they started here end with the row, and their
+  // devices here are removed with it, in one transaction: a session never
+  // reads live while its starter is gone.
+  const goneVaultIds = userWorkspaces.map((workspace) => workspace.id);
+  const pauseMachinesBy = options?.pauseMachinesBy;
+  let ended: {
+    sessionVaultIds: string[];
+    devicesRemoved: boolean;
+    pausedVaultIds: string[];
+  };
   try {
-    await db.organizationMember.delete({
-      where: {
-        organizationId_userId: { organizationId, userId: targetUserId },
-        role: { not: "owner" },
-      },
+    ended = await db.$transaction(async (tx) => {
+      // First: a sign-in of theirs that crosses this either made its
+      // device before, and it is removed below, or waits and then finds no
+      // member.
+      await lockDevicesOf(tx, { organizationId, userId: targetUserId });
+      const now = new Date();
+      const sessionVaultIds = await endSessionsOfUserInOrgInTx(
+        tx,
+        organizationId,
+        targetUserId,
+        now,
+      );
+      const devicesRemoved = await removeDepartingDevicesInTx(
+        tx,
+        { organizationId, userId: targetUserId },
+        now,
+      );
+      const pausedVaultIds = pauseMachinesBy
+        ? await pauseDepartingMachinesInTx(
+            tx,
+            { organizationId, userId: targetUserId },
+            pauseMachinesBy,
+            goneVaultIds,
+            now,
+          )
+        : [];
+      await tx.organizationMember.delete({
+        where: {
+          organizationId_userId: { organizationId, userId: targetUserId },
+          role: { not: "owner" },
+        },
+      });
+      return { sessionVaultIds, devicesRemoved, pausedVaultIds };
     });
   } catch (err) {
     if (isRowGone(err)) {
@@ -205,6 +286,13 @@ export const removeMember = async (
     }
     throw err;
   }
+  new Set([...ended.sessionVaultIds, ...ended.pausedVaultIds]).forEach(
+    (workspaceId) => {
+      flushGatewayCache({ workspaceId });
+    },
+  );
+  // A device has no vault: its organization is told.
+  if (ended.devicesRemoved) flushGatewayCache({ organizationId });
 
   // Best-effort sign-out AFTER the removal succeeded — never disable a login
   // for a removal that then failed.

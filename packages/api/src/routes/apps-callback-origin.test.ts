@@ -91,7 +91,7 @@ describe("oauth callback redirect origin (split API/dashboard hosts)", () => {
 
     expect(res.status).toBe(302);
     expect(res.headers.get("location")).toBe(
-      `${APP_ORIGIN}/app-connect/signedapp?status=error&message=Missing%20workspace%20in%20state`,
+      `${APP_ORIGIN}/app-connect/signedapp?status=error&message=Missing%20vault%20in%20state`,
     );
     expect(res.headers.get("location")).not.toContain(API_ORIGIN);
   });

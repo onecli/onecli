@@ -18,7 +18,7 @@ import { vaultWriteProblem } from "./vault-writes";
 
 export interface DeleteVaultDialogProps {
   /** The vault to delete. Kept while the dialog closes. */
-  vault: Pick<Vault, "id" | "name" | "itemCount" | "agentCount"> | null;
+  vault: Pick<Vault, "id" | "name" | "serviceCount" | "sessionCount"> | null;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   /**
@@ -36,24 +36,24 @@ const counted = (n: number, one: string, many: string) =>
 
 /** What goes with the vault, in the words of `DELETE /v2/vaults/{id}`. */
 export const deleteVaultWarning = (
-  vault: Pick<Vault, "itemCount" | "agentCount">,
+  vault: Pick<Vault, "serviceCount" | "sessionCount">,
 ): string => {
-  const items =
-    vault.itemCount === 0
+  const services =
+    vault.serviceCount === 0
       ? null
-      : `Its ${counted(vault.itemCount, "item is", "items are")} deleted with it`;
-  const agents =
-    vault.agentCount === 0
+      : `Its ${counted(vault.serviceCount, "service is", "services are")} deleted with it`;
+  const sessions =
+    vault.sessionCount === 0
       ? null
-      : `its ${counted(vault.agentCount, "agent is", "agents are")} disconnected`;
+      : `its ${counted(vault.sessionCount, "agent session ends", "agent sessions end")}`;
   const what =
-    items && agents
-      ? `${items}, and ${agents}.`
-      : items
-        ? `${items}.`
-        : agents
-          ? `${agents.replace(/^its/, "Its")}.`
-          : "It has no items and no agents.";
+    services && sessions
+      ? `${services}, and ${sessions}.`
+      : services
+        ? `${services}.`
+        : sessions
+          ? `${sessions.replace(/^its/, "Its")}.`
+          : "It has no services and no agent sessions.";
   return `${what} This cannot be undone.`;
 };
 

@@ -19,45 +19,7 @@ import { Skeleton } from "@onecli/ui/components/skeleton";
 import { Switch } from "@onecli/ui/components/switch";
 import type { PermissionLevel } from "./permission-control";
 import { PermissionToolRow } from "./permission-tool-row";
-
-export interface ToolGroup {
-  title: string;
-  tools: { name: string; description: string; level: PermissionLevel }[];
-}
-
-/** Sample tools for the gallery, grouped as the drawer groups them today. */
-export const SAMPLE_GROUPS: ToolGroup[] = [
-  {
-    title: "Read-only",
-    tools: [
-      {
-        name: "list_charges",
-        description: "List charges and their status",
-        level: "allow",
-      },
-      {
-        name: "get_customer",
-        description: "Read one customer",
-        level: "allow",
-      },
-    ],
-  },
-  {
-    title: "Write / delete",
-    tools: [
-      {
-        name: "create_refund",
-        description: "Refund all or part of a charge",
-        level: "ask",
-      },
-      {
-        name: "delete_customer",
-        description: "Delete a customer for good",
-        level: "never",
-      },
-    ],
-  },
-];
+import { SAMPLE_GROUPS, type ToolGroup } from "./tools-data";
 
 const LEVEL_WORDS: Record<PermissionLevel, string> = {
   allow: "Always allow",
@@ -68,8 +30,6 @@ const LEVEL_WORDS: Record<PermissionLevel, string> = {
 export interface WhatAgentsMayDoProps {
   vault: string;
   groups?: ToolGroup[];
-  /** Agents may use the item at all. Off dims every row. */
-  enabled?: boolean;
   /** Start with a change made, to show the Save and Cancel footer. */
   dirty?: boolean;
   saving?: boolean;
@@ -79,21 +39,19 @@ export interface WhatAgentsMayDoProps {
 }
 
 /**
- * What agents may do with one item. The switch for the whole
- * item, one group menu and the rows per group, a tool search, the note
+ * What agents may do with one service. The switch for the whole
+ * service, one group menu and the rows per group, a tool search, the note
  * naming the vault, and Save and Cancel once something changed.
  */
 export const WhatAgentsMayDo = ({
   vault,
   groups = SAMPLE_GROUPS,
-  enabled: initialEnabled = true,
   dirty = false,
   saving = false,
   error,
   loading = false,
   readOnly = false,
 }: WhatAgentsMayDoProps) => {
-  const [enabled, setEnabled] = useState(initialEnabled);
   const [levels, setLevels] = useState<Record<string, PermissionLevel>>(() =>
     Object.fromEntries(
       groups.flatMap((g) => g.tools.map((t) => [t.name, t.level])),
@@ -110,7 +68,9 @@ export const WhatAgentsMayDo = ({
     setChanged(true);
   };
 
-  const rowsOff = !enabled || readOnly || saving;
+  // Off is every level at Never, as in the product: the rows stay usable.
+  const enabled = Object.values(levels).some((level) => level !== "never");
+  const rowsOff = readOnly || saving;
 
   return (
     <section
@@ -121,18 +81,17 @@ export const WhatAgentsMayDo = ({
         <div className="min-w-0 flex-1">
           <h3 className="text-sm font-medium">What agents may do</h3>
           <p className="text-muted-foreground text-xs">
-            Applies to every agent connected to {vault}, on its next request.
+            Applies to every agent session on {vault}, on its next request.
           </p>
         </div>
         <Label className="text-muted-foreground gap-2 text-xs font-normal">
-          Agents may use this item
+          Agent sessions may use this service
           <Switch
             checked={enabled}
             disabled={readOnly || loading}
-            onCheckedChange={(on) => {
-              setEnabled(on);
-              setChanged(true);
-            }}
+            onCheckedChange={(on) =>
+              set(Object.keys(levels), on ? "allow" : "never")
+            }
           />
         </Label>
       </header>

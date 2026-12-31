@@ -45,7 +45,7 @@ const FAILED: Record<VaultWrite, string> = {
 
 /**
  * What to tell the person when a vault write is refused. The sentences are
- * written here, by status, and not copied from the API's message, which is
+ * written here, by status or by the issue the API names, and not copied from the API's message, which is
  * worded for API callers.
  */
 export const vaultWriteProblem = (
@@ -55,15 +55,18 @@ export const vaultWriteProblem = (
   if (!(error instanceof V2ApiError))
     return { message: FAILED[write], requestId: null };
   const known = (message: string) => ({ message, requestId: null });
+  // The API names this refusal in its details, whatever status carries it.
+  if (
+    write === "delete" &&
+    error.details.some((detail) => detail.issue === "last_vault")
+  )
+    return known(
+      "This is the organization's last vault, so it cannot be deleted.",
+    );
   switch (error.status) {
-    case 400:
-      if (write === "delete")
-        return known(
-          "This is the organization's last vault, so it cannot be deleted.",
-        );
-      break;
     case 403:
-      return known("You do not have permission to change this vault.");
+      // A member who may use the vault and may not manage it.
+      return known("You don't have permission to manage this vault.");
     case 404:
       return known("This vault no longer exists.");
     case 409:

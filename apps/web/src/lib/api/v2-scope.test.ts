@@ -43,7 +43,10 @@ describe("which /v2 calls name no organization", () => {
 
   it("no call removes the organization header another way", () => {
     // `connection-test.ts` deletes it to swap in the scope it was given,
-    // on a /v1 call. Nothing else may delete or blank it.
+    // on a /v1 call. Nothing else may delete or blank it. Not seen here:
+    // `connect-credentials.ts` sends an empty one through a ternary on its
+    // /v1 call for a vault connect, which `connect-credentials.test.ts`
+    // pins. This file is about /v2 calls.
     const removes: string[] = [];
     for (const file of sourceFiles(SRC)) {
       const text = readFileSync(file, "utf8");
@@ -66,10 +69,7 @@ describe("which /v2 calls name no organization", () => {
     ]) {
       expect(line.match(EMPTY_ORGANIZATION), line).not.toBeNull();
     }
-    for (const line of [
-      'headers: { "X-Organization-Id": orgId }',
-      'headers: { "X-Organization-Id": orgId, "X-Workspace-Id": "" }',
-    ]) {
+    for (const line of ['headers: { "X-Organization-Id": orgId }']) {
       expect(line.match(EMPTY_ORGANIZATION), line).toBeNull();
     }
   });

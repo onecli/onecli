@@ -9,11 +9,15 @@ import {
   updateSecret,
   deleteSecret,
 } from "../services/secret-service";
-import { createSecretSchema, updateSecretSchema } from "../validations/secret";
+import {
+  createSecretSchema,
+  fromV1Secret,
+  updateSecretSchema,
+} from "../validations/secret";
 import {
   withAudit,
   AUDIT_ACTIONS,
-  AUDIT_SERVICES,
+  AUDIT_RESOURCES,
   AUDIT_SOURCE,
 } from "../services/audit-service";
 
@@ -46,15 +50,20 @@ export const orgSecretRoutes = () => {
       );
     }
 
+    // An organization's key is in no vault, so a 1Password reference in it
+    // is refused (`createSecret`): a source is connected to one vault.
     const secret = await withAudit(
       () =>
-        createSecret({ organizationId: authCtx.organizationId }, parsed.data),
+        createSecret(
+          { organizationId: authCtx.organizationId },
+          fromV1Secret(parsed.data),
+        ),
       (s) => ({
         organizationId: authCtx.organizationId,
         userId: authCtx.userId,
         userEmail: authCtx.userEmail,
         action: AUDIT_ACTIONS.CREATE,
-        service: AUDIT_SERVICES.SECRET,
+        resource: AUDIT_RESOURCES.SECRET,
         source: AUDIT_SOURCE.API,
         metadata: {
           secretId: s.id,
@@ -78,12 +87,13 @@ export const orgSecretRoutes = () => {
       );
     }
 
+    const input = fromV1Secret(parsed.data);
     await withAudit(
       () =>
         updateSecret(
           { organizationId: authCtx.organizationId },
           secretId,
-          parsed.data,
+          input,
           { userId: authCtx.userId },
         ),
       () => ({
@@ -91,10 +101,8 @@ export const orgSecretRoutes = () => {
         userId: authCtx.userId,
         userEmail: authCtx.userEmail,
         // A new value is a rotation.
-        action: isRotation(parsed.data)
-          ? AUDIT_ACTIONS.ROTATE
-          : AUDIT_ACTIONS.UPDATE,
-        service: AUDIT_SERVICES.SECRET,
+        action: isRotation(input) ? AUDIT_ACTIONS.ROTATE : AUDIT_ACTIONS.UPDATE,
+        resource: AUDIT_RESOURCES.SECRET,
         source: AUDIT_SOURCE.API,
         metadata: {
           secretId,
@@ -119,9 +127,12 @@ export const orgSecretRoutes = () => {
         userId: authCtx.userId,
         userEmail: authCtx.userEmail,
         action: AUDIT_ACTIONS.DELETE,
-        service: AUDIT_SERVICES.SECRET,
+        resource: AUDIT_RESOURCES.SECRET,
         source: AUDIT_SOURCE.API,
-        metadata: { secretId, scope: "organization" },
+        metadata: {
+          secretId,
+          scope: "organization",
+        },
       }),
     );
     return c.body(null, 204);

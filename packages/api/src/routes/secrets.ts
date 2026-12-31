@@ -8,12 +8,16 @@ import {
   updateSecret,
   deleteSecret,
 } from "../services/secret-service";
-import { createSecretSchema, updateSecretSchema } from "../validations/secret";
+import {
+  createSecretSchema,
+  fromV1Secret,
+  updateSecretSchema,
+} from "../validations/secret";
+import { assertMaySetSource } from "../services/key-source-service";
 import { getResourceHooks } from "../providers";
-import { getSecretAgentAccess } from "../services/grants-service";
 import {
   AUDIT_ACTIONS,
-  AUDIT_SERVICES,
+  AUDIT_RESOURCES,
   AUDIT_SOURCE,
   withAudit,
 } from "../services/audit-service";
@@ -44,16 +48,23 @@ export const secretRoutes = () => {
       );
     }
 
+    const workspaceId = requireWorkspaceId(auth);
+    const input = fromV1Secret(parsed.data);
+    // A 1Password reference points the key at an item: as on `/v2`, for
+    // who manages the vault, from a 1Password it has connected.
+    if (input.source) {
+      await assertMaySetSource(auth, workspaceId, input.source.provider);
+    }
+
     await getResourceHooks().beforeCreateSecret(auth.organizationId);
 
-    const workspaceId = requireWorkspaceId(auth);
     const secret = await withAudit(
       () =>
         createSecret(
           { workspaceId },
-          parsed.data,
-          // The grantor recorded on an auto-attached LLM key grant (a custom
-          // secret is granted to no agent).
+          input,
+          // Recorded on the permission a new LLM key gets when the vault
+          // had none (a custom secret starts with no level).
           auth.userId,
         ),
       (created) => ({
@@ -61,7 +72,7 @@ export const secretRoutes = () => {
         userId: auth.userId,
         userEmail: auth.userEmail,
         action: AUDIT_ACTIONS.CREATE,
-        service: AUDIT_SERVICES.SECRET,
+        resource: AUDIT_RESOURCES.SECRET,
         source: AUDIT_SOURCE.API,
         // Ids and names only, never the value.
         metadata: {
@@ -73,22 +84,6 @@ export const secretRoutes = () => {
     );
     // The audited write has flushed this vault at the gateway already.
     return c.json(secret, 201);
-  });
-
-  // GET /secrets/:secretId/agents: every agent of the workspace against this
-  // secret: the custom connection's "choose agents" window (read-only, no
-  // audit). Toggles write through the agent grants routes.
-  app.get("/:secretId/agents", async (c) => {
-    const auth = c.get("auth");
-    return c.json(
-      await getSecretAgentAccess(
-        {
-          workspaceId: requireWorkspaceId(auth),
-          organizationId: auth.organizationId,
-        },
-        c.req.param("secretId"),
-      ),
-    );
   });
 
   // PATCH /secrets/:secretId
@@ -105,9 +100,13 @@ export const secretRoutes = () => {
     }
 
     const workspaceId = requireWorkspaceId(auth);
+    const input = fromV1Secret(parsed.data);
+    if (input.source) {
+      await assertMaySetSource(auth, workspaceId, input.source.provider);
+    }
     await withAudit(
       () =>
-        updateSecret({ workspaceId }, secretId, parsed.data, {
+        updateSecret({ workspaceId }, secretId, input, {
           userId: auth.userId,
         }),
       () => ({
@@ -115,10 +114,8 @@ export const secretRoutes = () => {
         userId: auth.userId,
         userEmail: auth.userEmail,
         // A new value is a rotation.
-        action: isRotation(parsed.data)
-          ? AUDIT_ACTIONS.ROTATE
-          : AUDIT_ACTIONS.UPDATE,
-        service: AUDIT_SERVICES.SECRET,
+        action: isRotation(input) ? AUDIT_ACTIONS.ROTATE : AUDIT_ACTIONS.UPDATE,
+        resource: AUDIT_RESOURCES.SECRET,
         source: AUDIT_SOURCE.API,
         // Ids only, never the value. The plain-http setting as a bare
         // boolean, and only when this write changed it.
@@ -146,7 +143,7 @@ export const secretRoutes = () => {
         userId: auth.userId,
         userEmail: auth.userEmail,
         action: AUDIT_ACTIONS.DELETE,
-        service: AUDIT_SERVICES.SECRET,
+        resource: AUDIT_RESOURCES.SECRET,
         source: AUDIT_SOURCE.API,
         // The id only, never the name or the value.
         metadata: { secretId },

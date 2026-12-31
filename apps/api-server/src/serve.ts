@@ -10,8 +10,13 @@ import {
   resolveOriginsFromEnv,
 } from "@onecli/api/lib/public-origins";
 import { startIdempotencyCleanup } from "@onecli/api/lib/openapi/idempotency";
-import { startSignupCleanup } from "@onecli/api/services/agent-signup-service";
-import { startItemRetention } from "@onecli/api/services/item-retention-service";
+import { buildCapability } from "@onecli/api/lib/build-capabilities";
+import { assertOneSessionSecret } from "@onecli/api/lib/session-secret";
+import { startAgentSessionRetention } from "@onecli/api/services/agent-session-retention-service";
+import { startSignupRetention } from "@onecli/api/services/agent-signup-retention-service";
+import { startCliSignInCleanup } from "@onecli/api/services/cli-auth-service";
+import { startMcpAuthorizationCleanup } from "@onecli/api/services/mcp-authorization-service";
+import { startServiceRetention } from "@onecli/api/services/service-retention-service";
 import { apiHooks, startJobs } from "@private/server";
 import { createServerApp } from "./app";
 import { logger } from "./logger";
@@ -30,6 +35,12 @@ export const serveApiServer = (): void => {
   warnIfInternalSecretTooShort(logger);
 
   const app = createServerApp();
+  // The self-hosted sign-in signs sessions with one secret (BETTER_AUTH_SECRET,
+  // or AUTH_SECRET), the value the gateway checks them with. A
+  // BETTER_AUTH_SECRETS list would make the library sign with another key:
+  // refuse it now, by name, before the first sign-in fails. After
+  // createServerApp, which installs the build's answers.
+  if (buildCapability("localSignIn")) assertOneSessionSecret();
   const port = Number(process.env.PORT || 10256);
 
   // The one boot-time report of every address this deployment advertises,
@@ -53,10 +64,19 @@ export const serveApiServer = (): void => {
   startJobs();
   // Nightly: delete /v2 idempotency keys older than 24 hours.
   startIdempotencyCleanup();
-  // Daily: destroy vault items deleted more than 30 days ago.
-  startItemRetention();
-  // Hourly: delete agent sign-ups whose 15 minutes are over.
-  startSignupCleanup();
+  // Daily: destroy vault services deleted more than 30 days ago.
+  startServiceRetention();
+  // Daily: delete agent sessions that ended or ran out more than 30 days
+  // ago.
+  startAgentSessionRetention();
+  // Hourly: delete the unclaimed accounts of agent sign-ups whose 7 days
+  // are over, and claimed sign-ups kept their 30 days.
+  startSignupRetention();
+  // Every 10 minutes: revoke the device key of a confirmed `onecli login`
+  // nobody picked up, and delete sign-ins whose code ended an hour ago.
+  startCliSignInCleanup();
+  // Hourly: delete chat app sign-ins over MCP whose time is over.
+  startMcpAuthorizationCleanup();
 
   // Must exceed a fronting load balancer's idle timeout (commonly 60–65s) or it
   // reuses connections Node has already closed → sporadic 502s.

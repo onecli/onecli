@@ -20,13 +20,11 @@ export interface PolicyRequest {
   method: string;
   /** Request body, for `body contains` conditions (cloud only). */
   body?: string;
-  /** Which agent the request is from (identity + shadowing). */
-  agentId: string;
   /**
-   * The agent's resolved principal set (step 6): the human users + directory
-   * groups its workspace grants (direct rows, or rows to a group).
+   * The session's resolved principal set (step 6): the people it acts for
+   * and what they belong to in the directory.
    * A directory-identity rule matches iff its principal is in the matching set.
-   * Optional/empty for pure-agent traffic → only profile/"any" rules match.
+   * Optional/empty for a session with no person → only profile/"any" rules match.
    */
   userIds?: string[];
   groupIds?: string[];
@@ -42,14 +40,14 @@ export interface PolicyRequest {
    */
   winningConnectionId?: string;
   /**
-   * The agent's vault profile. A profile identity matches only this id.
-   * An agent with no profile row has no access and is refused before any
-   * rule is read. Mirrors `PolicyRequest.profile_id` (types.rs).
+   * The profile of the session's vault. A profile identity matches only this
+   * id. A session whose vault has no profile has no access and is refused
+   * before any rule is read. Mirrors `PolicyRequest.profile_id` (types.rs).
    */
   profileId?: string;
   /**
    * The secrets this request carries (after path match and secret
-   * disambiguation). An item permission rule's secret target matches only
+   * disambiguation). A service permission rule's secret target matches only
    * these. Absent = none. Mirrors `PolicyRequest.injected_secret_ids`.
    */
   injectedSecretIds?: string[];
@@ -90,8 +88,7 @@ export type PolicyOutcome =
   | { kind: "allow"; managed: boolean };
 
 // Internal new-model shapes for the evaluator. A rule names a vault profile,
-// a directory principal, or nobody (all agents). A rule naming one agent is
-// not representable: it matches nobody. The directory kinds (user/group, step 6)
+// a directory principal, or nobody (every session). The directory kinds (user/group, step 6)
 // are matched against the request's resolved principal set — they arrive
 // on direct `PolicyRuleV2` rows, not from translation. Step 5's backfill maps
 // translated rules to real `PolicyRuleV2` rows using the API's stricter enums in
@@ -100,27 +97,25 @@ export type PolicyOutcome =
 export type NewIdentity =
   | { type: "user"; id: string }
   | { type: "group"; id: string }
-  /** A vault's access profile: the agents on it. */
+  /** A vault's access profile: every session of the vault. */
   | { type: "profile"; id: string }
-  /** A row naming one agent, or no principal. Never matches. */
+  /** A row with no principal. Never matches. */
   | { type: "unresolved" };
 
-/** Where a rule came from. The retired coherence bridge re-materialized only
- * the DERIVED sources (`app_permission`/`blocklist`/`equipment`) from their live
- * source-of-truth, leaving `custom`/`default` untouched. `equipment` (step 8) is
- * the injection allowlist (grant rules naming the agent) —
- * connection/secret-target allow rules. */
+/** Where a rule came from. `app_permission`, `blocklist` and `equipment` were
+ * written by a bridge that is gone, and nothing writes them now. `equipment`
+ * rows are still read: they are injection-only allow rules on a connection
+ * or a secret, left by the per-agent assignments before 3.0 and pointed at
+ * their vault's profile by the upgrade to 3.0, so each still selects its
+ * credential. They are live data and stay with their readers. */
 export type RuleSource =
   | "custom"
   | "app_permission"
   | "blocklist"
   | "default"
   | "equipment"
-  // Attach-model grant stacks (step 2): compiled per-(agent, credential) by the
-  // grants service; they DECIDE and inject like custom rules.
-  | "grant"
-  // A vault's item permission rows (the per-item levels). The evaluator reads
-  // them as their own layer, grouped by the item each governs.
+  // A vault's service permission rows (the per-service levels). The evaluator reads
+  // them as their own layer, grouped by the service each governs.
   | "permission";
 
 // A `connection` target names a credential to inject — AND binds decisions to
@@ -130,8 +125,9 @@ export type RuleSource =
 // (empty tools = the whole app). One that reaches the evaluator provider-less
 // is UNRESOLVED (deleted/foreign connection) and never matches (fail-closed).
 // A `secret` target (step 8) gates its resolved host(s) by host. Both arrive on
-// v2-authored custom rules and the equipment backfill, never from the
-// old-policy translators (network/app).
+// v2-authored custom rules and on the `equipment` rows a database still holds
+// from before 3.0 (nothing writes those now), never from the old-policy
+// translators (network/app).
 export type NewTarget =
   | {
       kind: "network";
@@ -171,7 +167,7 @@ export type NewTarget =
   // on block, like `app`. Empty = unresolved (deleted) → never matches.
   //
   // `secretId` is the one secret a specific target names (absent for a level
-  // scope). On a `permission` rule the target governs that item: it matches
+  // scope). On a `permission` rule the target governs that service: it matches
   // only when the request carries that secret (`injectedSecretIds`).
   | { kind: "secret"; hostPatterns: string[]; secretId?: string };
 

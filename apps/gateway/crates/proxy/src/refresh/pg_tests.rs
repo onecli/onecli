@@ -417,8 +417,8 @@ async fn concurrent_refreshes_across_instances_spend_the_token_once() {
 }
 
 /// A refresh's write-back is audited by the gateway itself, in the same
-/// statement: one `rotate` row with actor kind `service` and service actor
-/// `gateway`, user columns on the organization's owner (never another
+/// statement: one `rotate` row with actor kind `system` and system actor
+/// `gateway`, naming no person (not the organization's owner, not another
 /// member), and `rotated_at` moved. A write that misses writes no row.
 #[tokio::test]
 async fn a_refresh_write_back_is_audited_as_the_gateway() {
@@ -470,12 +470,14 @@ async fn a_refresh_write_back_is_audited_as_the_gateway() {
         String,
         String,
         Option<String>,
-        String,
+        Option<String>,
+        Option<String>,
         Option<String>,
         Value,
     );
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT action, service, actor_kind, service_actor, user_id, vault_id, metadata
+        "SELECT action, resource, actor_kind, system_actor, user_id, user_email, vault_id,
+                metadata
          FROM audit_logs WHERE organization_id = $1",
     )
     .bind(&world.org_id)
@@ -491,17 +493,18 @@ async fn a_refresh_write_back_is_audited_as_the_gateway() {
     .expect("read rotated_at");
 
     assert_eq!(rows.len(), 1, "one row for one write-back");
-    let (action, service, kind, actor, user, workspace, metadata) = &rows[0];
+    let (action, resource, kind, actor, user, email, workspace, metadata) = &rows[0];
     assert_eq!(action, "rotate");
-    assert_eq!(service, "app-connection");
-    assert_eq!(kind, "service");
+    assert_eq!(resource, "app-connection");
+    assert_eq!(kind, "system");
     assert_eq!(actor.as_deref(), Some("gateway"));
     assert_eq!(
-        user, &owner,
-        "the owner fills the required column, never another member"
+        (user, email),
+        (&None, &None),
+        "a system row names no person, with an owner and a member there to name"
     );
     assert_eq!(workspace.as_deref(), Some(world.workspace_id.as_str()));
-    assert_eq!(metadata, &json!({ "itemId": world.connection_id }));
+    assert_eq!(metadata, &json!({ "serviceId": world.connection_id }));
     assert!(recent, "rotated_at moved");
 
     // A compare-and-set that misses writes nothing, and no row.
@@ -866,7 +869,7 @@ async fn a_transient_provider_failure_does_not_flag_the_connection() {
 
 /// Through the real resolution path: a request its flagged connection serves
 /// resolves to `NeedsReconnect` (which both proxy paths answer with
-/// `connection_needs_reconnect` before policy or any approval hold), nothing
+/// `service_needs_reconnect` before policy or any approval hold), nothing
 /// is injected, and nothing is cached, since a cached expired token would be
 /// forwarded on the next request. A request on a host the connection does not
 /// serve is not its problem.

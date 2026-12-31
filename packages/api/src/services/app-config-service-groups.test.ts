@@ -42,9 +42,8 @@ const keyOf = (where: Where) => {
 const inProviders = (where: Where) =>
   (where.provider as { in?: string[] } | undefined)?.in ?? [];
 
-vi.mock("@onecli/db", () => ({
-  Prisma: {},
-  db: {
+vi.mock("@onecli/db", () => {
+  const db = {
     // Every workspace here is org-1's (the ciphertext owner lookup).
     workspace: { findUnique: async () => ({ organizationId: "org-1" }) },
     appConfig: {
@@ -81,8 +80,9 @@ vi.mock("@onecli/db", () => ({
         return { count: 0 };
       },
     },
-  },
-}));
+  };
+  return { Prisma: {}, db };
+});
 
 vi.mock("../providers", () => ({
   getCrypto: () => ({

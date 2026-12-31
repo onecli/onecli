@@ -24,7 +24,7 @@ const scriptKeyOwner = async (
   userEmail: string;
 } | null> => {
   if (API_KEY_PATTERN.test(header)) {
-    // Hashed by the data move, or still in the plain table.
+    // Hashed, or still in the plain table.
     const owner = await findOldKeyOwner(header);
     return owner?.workspaceId
       ? { ...owner, workspaceId: owner.workspaceId }

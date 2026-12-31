@@ -293,7 +293,7 @@ fn diagnostic(tag: u8, severity: &str, sqlstate: &str, message: &str, hint: Opti
     Frame::new(tag, &body)
 }
 
-/// `AuthenticationCleartextPassword`: the gateway asks for the agent's token
+/// `AuthenticationCleartextPassword`: the gateway asks for the session's token
 /// (only ever over TLS).
 pub fn auth_cleartext_request() -> Frame {
     Frame::new(b'R', &3i32.to_be_bytes())

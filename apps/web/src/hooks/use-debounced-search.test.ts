@@ -54,6 +54,30 @@ describe("useDebouncedSearch", () => {
     expect(commit).not.toHaveBeenCalled();
   });
 
+  // A list's other half is opened while a search still waits: the search
+  // went along with it, so it is in force when the wait ends.
+  it("does not ask again when the search caught up while it waited", () => {
+    const { result, rerender, commit } = setup("");
+    act(() => result.current[1]("ab"));
+    rerender({ committed: "ab" });
+    act(() => vi.advanceTimersByTime(SEARCH_DELAY_MS));
+    expect(commit).not.toHaveBeenCalled();
+  });
+
+  it("asks through the commit in force when the wait ends, not the one from the keypress", () => {
+    const first = vi.fn();
+    const second = vi.fn();
+    const { result, rerender } = renderHook(
+      ({ commit }) => useDebouncedSearch({ committed: "", normalize, commit }),
+      { initialProps: { commit: first } },
+    );
+    act(() => result.current[1]("ab"));
+    rerender({ commit: second });
+    act(() => vi.advanceTimersByTime(SEARCH_DELAY_MS));
+    expect(first).not.toHaveBeenCalled();
+    expect(second).toHaveBeenCalledExactlyOnceWith("ab");
+  });
+
   it("keeps the typed text when the search catches up with it", () => {
     const { result, rerender } = setup("");
     act(() => result.current[1]("ab "));

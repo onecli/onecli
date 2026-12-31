@@ -1,4 +1,4 @@
-import { MembersSkeleton } from "./_components/members-skeleton";
+import { MembersSkeleton } from "@/lib/screens/team/members-skeleton";
 
 /** Settings > Team while the page loads. */
 export default function MembersLoading() {

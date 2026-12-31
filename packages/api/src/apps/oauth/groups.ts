@@ -205,8 +205,8 @@ export const credentialsScopeNote = (
 ): string => {
   const where =
     pageScope === "organization"
-      ? "every workspace in your organization"
-      : "this workspace (overrides your organization's client)";
+      ? "every vault in your organization"
+      : "this vault (overrides your organization's client)";
   const group = groupOf(provider);
   return group
     ? `${vendorClientSummary(group)} in ${where}.`

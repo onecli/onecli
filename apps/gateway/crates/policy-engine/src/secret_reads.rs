@@ -1,5 +1,5 @@
 //! Requests the gateway holds for approval whatever the policy allows: their
-//! answer hands the agent a live secret, so no grant may let one through
+//! answer hands the agent a live secret, so no permission may let one through
 //! unseen. The live seam (`enforce.rs`) applies this after the rules decide
 //! and before any rate counter: an allow becomes an approval, a block stays a
 //! block, and a rule that already asks keeps its own approval.
@@ -15,7 +15,7 @@
 //! GitHub's secret scanning alerts carry the leaked secret itself (the
 //! alert's `secret` field in the REST reference, on the repository,
 //! organization and enterprise lists, one alert, and the enterprise's public
-//! monitoring alerts). A grant that reads a repository (`/repos/*/*` covers
+//! monitoring alerts). A permission that reads a repository (`/repos/*/*` covers
 //! deeper paths) or allows "All other reads" would otherwise return them.
 //! Everything under a `secret-scanning` segment is held, for every method,
 //! so a new GitHub endpoint there is covered before anyone lists it.

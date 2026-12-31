@@ -5,12 +5,12 @@ import {
   History,
   ImageOff,
   ImageUp,
-  KeyRound,
   MoreHorizontal,
   Pencil,
   Trash2,
 } from "lucide-react";
 import { Button } from "@onecli/ui/components/button";
+import { TOUCH_ICON_CLASS } from "@/lib/components/touch-target-classes";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -23,7 +23,7 @@ export interface VaultRowMenuProps {
   name: string;
   /** Each is given the menu's own button: the dialog that opens next
    *  gives the keyboard back to it when it closes. Left out, the menu does
-   *  not offer it: a personal vault is never renamed or deleted. */
+   *  not offer it. */
   onRename?: (opener: HTMLElement | null) => void;
   onDelete?: (opener: HTMLElement | null) => void;
   /** Given, the menu offers "Change image": it opens the file picker, so
@@ -31,11 +31,8 @@ export interface VaultRowMenuProps {
   onChangeImage?: () => void;
   /** Given, the menu offers "Remove image": the vault has one. */
   onRemoveImage?: () => void;
-  /** Given, the menu offers "External sources". Left out, it does not:
-   *  a list of vaults has no panel to open. */
-  onSources?: (opener: HTMLElement | null) => void;
   /** Given, the menu offers "Recently deleted": the dialog of the vault's
-   *  deleted items, given the menu's button like the others. */
+   *  deleted services, given the menu's button like the others. */
   onRecentlyDeleted?: (opener: HTMLElement | null) => void;
 }
 
@@ -49,10 +46,10 @@ const DESTRUCTIVE_ROW =
   "text-destructive focus:text-destructive [&_svg]:!text-destructive";
 
 /**
- * A vault's "more actions" menu. The list does not say who may manage a
- * vault, so the actions given are offered to everyone who can see it, and
- * the API decides: a refusal is explained in the dialog. With no action
- * given there is no menu at all.
+ * A vault's "more actions" menu. Rename and Delete are given only for a
+ * vault the person manages (the vault's `canManage`). The API still
+ * decides: a refusal is explained in the dialog. With no action given
+ * there is no menu at all.
  */
 export const VaultRowMenu = ({
   name,
@@ -60,7 +57,6 @@ export const VaultRowMenu = ({
   onDelete,
   onChangeImage,
   onRemoveImage,
-  onSources,
   onRecentlyDeleted,
 }: VaultRowMenuProps) => {
   const button = useRef<HTMLButtonElement>(null);
@@ -69,7 +65,6 @@ export const VaultRowMenu = ({
     !onDelete &&
     !onChangeImage &&
     !onRemoveImage &&
-    !onSources &&
     !onRecentlyDeleted
   )
     return null;
@@ -80,6 +75,7 @@ export const VaultRowMenu = ({
           ref={button}
           variant="ghost"
           size="icon-sm"
+          className={TOUCH_ICON_CLASS}
           aria-label={`More actions for ${name}`}
         >
           <MoreHorizontal aria-hidden="true" />
@@ -102,12 +98,6 @@ export const VaultRowMenu = ({
           <DropdownMenuItem onSelect={onRemoveImage}>
             <ImageOff aria-hidden="true" />
             Remove image
-          </DropdownMenuItem>
-        ) : null}
-        {onSources ? (
-          <DropdownMenuItem onSelect={() => onSources(button.current)}>
-            <KeyRound aria-hidden="true" />
-            External sources
           </DropdownMenuItem>
         ) : null}
         {onRecentlyDeleted ? (

@@ -2,7 +2,15 @@
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import type { V2Page } from "@/lib/api/v2-client";
 import type {
   OrgApp,
@@ -22,11 +30,6 @@ const api = vi.hoisted(() => ({
   remove: vi.fn<(provider: string) => Promise<void>>(),
 }));
 vi.mock("@/lib/api/v2-org-apps", () => api);
-
-const gateway = vi.hoisted(() => ({
-  invalidateGatewayCache: vi.fn<() => Promise<void>>(),
-}));
-vi.mock("@/lib/api/cache", () => gateway);
 
 const { OrgAppScreen } = await import("./org-app-screen");
 const { OrgAppsScreen } = await import("./org-apps-screen");
@@ -84,7 +87,7 @@ const unsaved = (provider: string, over: Partial<OrgApp> = {}): OrgApp => ({
   enabled: false,
   settings: {},
   hasClientSecret: false,
-  dependents: { orgConnections: 0, workspaceConnections: 0 },
+  dependents: { orgConnections: 0, vaultConnections: 0 },
   ...over,
 });
 
@@ -174,9 +177,20 @@ beforeAll(() => {
   Element.prototype.scrollIntoView ??= () => {};
 });
 
+// The API client is mocked whole, so the screen has no reason to reach the
+// network. Any request it makes on its own (the gateway's cache, say) lands
+// here.
+const network = vi.fn<typeof fetch>();
+
+beforeEach(() => {
+  network.mockResolvedValue(new Response("{}"));
+  vi.stubGlobal("fetch", network);
+});
+
 afterEach(() => {
   for (const fn of Object.values(api)) fn.mockReset();
-  gateway.invalidateGatewayCache.mockReset();
+  network.mockReset();
+  vi.unstubAllGlobals();
   vi.mocked(toast.success).mockClear();
   vi.mocked(toast.error).mockClear();
 });
@@ -453,7 +467,7 @@ describe("an app's page: the fields", () => {
     );
   });
 
-  it("the secret field hides what is typed until asked to show it", async () => {
+  it("the secret field hides what is typed, and the browser is told not to fill it in", async () => {
     api.list.mockResolvedValue(page([GITHUB]));
     api.read.mockResolvedValue(unsaved("github"));
     await openApp();
@@ -599,7 +613,7 @@ describe("an app's page: saving", () => {
     api.list.mockResolvedValue(page([GITHUB]));
     api.read.mockResolvedValue(
       saved("github", {
-        dependents: { orgConnections: 1, workspaceConnections: 2 },
+        dependents: { orgConnections: 1, vaultConnections: 2 },
       }),
     );
     api.save.mockResolvedValue(saved("github"));
@@ -635,7 +649,7 @@ describe("an app's page: saving", () => {
     api.list.mockResolvedValue(page([GITHUB]));
     api.read.mockResolvedValue(
       saved("github", {
-        dependents: { orgConnections: 0, workspaceConnections: 1 },
+        dependents: { orgConnections: 0, vaultConnections: 1 },
       }),
     );
     await openApp();
@@ -692,7 +706,7 @@ describe("an app's page: saving", () => {
     await userEvent.click(saveButton());
     await waitFor(() => expect(api.read).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(api.list).toHaveBeenCalledTimes(2));
-    expect(gateway.invalidateGatewayCache).not.toHaveBeenCalled();
+    expect(network).not.toHaveBeenCalled();
   });
 
   it("a second click while the save is on its way sends nothing more", async () => {
@@ -761,7 +775,7 @@ describe("an app's page: saving", () => {
     api.list.mockResolvedValue(page([GITHUB]));
     api.read.mockResolvedValue(
       saved("github", {
-        dependents: { orgConnections: 0, workspaceConnections: 2 },
+        dependents: { orgConnections: 0, vaultConnections: 2 },
       }),
     );
     await openApp();
@@ -784,7 +798,7 @@ describe("an app's page: removing", () => {
     api.list.mockResolvedValue(page([GITHUB]));
     api.read.mockResolvedValue(
       saved("github", {
-        dependents: { orgConnections: 1, workspaceConnections: 1 },
+        dependents: { orgConnections: 1, vaultConnections: 1 },
       }),
     );
     await openApp();
@@ -840,7 +854,7 @@ describe("an app's page: removing", () => {
     await waitFor(() =>
       expect(screen.queryByRole("button", { name: "Remove" })).toBeNull(),
     );
-    expect(gateway.invalidateGatewayCache).not.toHaveBeenCalled();
+    expect(network).not.toHaveBeenCalled();
   });
 
   it("a refused removal stays open and says nothing changed", async () => {

@@ -1,8 +1,8 @@
-import { PrismaClient } from "@prisma/client";
 import { describe, expect } from "vitest";
 
 import { connectThroughProxy, throughProxy } from "../src/proxy.js";
 import { throughMitm } from "../src/mitm.js";
+import { takeDatabaseOffline } from "../src/db-offline.js";
 import { scenario, type Cx } from "../src/scenario.js";
 import { websocketUpgrade } from "../src/websocket.js";
 
@@ -26,38 +26,17 @@ const CORRUPT = "AAAA:BBBB:CCCC";
 /** Make the `index`th seeded secret's stored value unreadable. */
 const corrupt = (cx: Cx, index: number) =>
   cx.db.prisma.secret.update({
-    where: { id: `${cx.ids.workspace}-sec-${String(index)}` },
+    where: { id: `${cx.ids.vault}-sec-${String(index)}` },
     data: { encryptedValue: CORRUPT },
   });
 
-/** One granted secret on the stub's host, injected as `x-broken-key`. */
+/** One permitted secret on the stub's host, injected as `x-broken-key`. */
 const brokenSecretWorld = {
-  grantAll: true,
+  permitAll: true,
   secrets: [
     { hostPattern: "127.0.0.1", headerName: "x-broken-key", value: BROKEN },
   ],
 } as const;
-
-/** Refuse new connections to this test's database and end the live ones.
- *  Run from the admin database: Postgres refuses to disallow connections to
- *  the database a session is connected to. */
-const takeDatabaseOffline = async (cx: Cx): Promise<void> => {
-  await cx.db.prisma.$disconnect();
-  const admin = new PrismaClient({
-    datasourceUrl: cx.config.adminDatabaseUrl,
-  });
-  try {
-    await admin.$executeRawUnsafe(
-      `ALTER DATABASE "${cx.db.name}" WITH ALLOW_CONNECTIONS false`,
-    );
-    await admin.$executeRawUnsafe(
-      `SELECT pg_terminate_backend(pid) FROM pg_stat_activity
-        WHERE datname = '${cx.db.name}'`,
-    );
-  } finally {
-    await admin.$disconnect();
-  }
-};
 
 /** The request log rows of this test, with their extra data. */
 const extraOf = async (cx: Cx) =>
@@ -67,7 +46,7 @@ const extraOf = async (cx: Cx) =>
     >(
       `SELECT decision, extra_data::text AS extra FROM request_logs
         WHERE vault_id = $1 ORDER BY created_at`,
-      cx.ids.workspace,
+      cx.ids.vault,
     )
   ).map((r) => ({
     decision: r.decision,
@@ -80,7 +59,7 @@ describe("outage: the database is down", () => {
     async (cx) => {
       const upstream = await cx.upstreamTls();
       await cx.seed({
-        grantAll: true,
+        permitAll: true,
         secrets: [
           { hostPattern: "127.0.0.1", headerName: "x-test-key", value: GOOD },
         ],
@@ -89,7 +68,7 @@ describe("outage: the database is down", () => {
 
       // The control: with the database up, the same CONNECT opens.
       const up = await connectThroughProxy(gw.origin, upstream.authority, {
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
       });
       expect(up.status).toBe(200);
 
@@ -98,7 +77,7 @@ describe("outage: the database is down", () => {
       // A host this agent never resolved, so no cached answer can serve it.
       const fresh = `localhost:${String(new URL(upstream.url("/")).port)}`;
       const down = await connectThroughProxy(gw.origin, fresh, {
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
       });
       expect(down.status).toBe(502);
       expect(upstream.requests()).toHaveLength(0);
@@ -129,19 +108,19 @@ describe("outage: a published rule the gateway cannot read", () => {
       // The control: the rule reads, so the CONNECT opens (the block is
       // then enforced per request inside the tunnel).
       const fine = await connectThroughProxy(gw.origin, upstream.authority, {
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
       });
       expect(fine.status).toBe(200);
 
       // An action no gateway version knows. Read leniently it would become
       // an allow; the gateway refuses the whole load instead.
       await cx.db.prisma.policyRuleV2.update({
-        where: { id: `${cx.ids.workspace}-rule-0` },
+        where: { id: `${cx.ids.vault}-rule-0` },
         data: { action: "deny" },
       });
       const fresh = `localhost:${String(new URL(upstream.url("/")).port)}`;
       const refused = await connectThroughProxy(gw.origin, fresh, {
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
       });
 
       expect(refused.status).toBe(502);
@@ -164,7 +143,7 @@ describe("outage: a stored value cannot be decrypted", () => {
       const res = await throughMitm(gw.origin, {
         authority: upstream.authority,
         path: "/v1/models",
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         caPath: gw.caPath,
       });
 
@@ -202,7 +181,7 @@ describe("outage: a stored value cannot be decrypted", () => {
 
     const res = await throughProxy(gw.origin, {
       url: upstream.url("/v1/models"),
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
 
     expect(res.status).toBe(403);
@@ -221,7 +200,7 @@ describe("outage: a stored value cannot be decrypted", () => {
     const res = await websocketUpgrade(gw.origin, {
       authority: upstream.authority,
       path: "/socket",
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
       caPath: gw.caPath,
     });
 
@@ -236,7 +215,7 @@ describe("outage: a stored value cannot be decrypted", () => {
     async (cx) => {
       const upstream = await cx.upstreamTls();
       await cx.seed({
-        grantAll: true,
+        permitAll: true,
         secrets: [
           { hostPattern: "127.0.0.1", headerName: "x-good-key", value: GOOD },
           {
@@ -252,7 +231,7 @@ describe("outage: a stored value cannot be decrypted", () => {
       const res = await throughMitm(gw.origin, {
         authority: upstream.authority,
         path: "/v1/models",
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         caPath: gw.caPath,
       });
 
@@ -268,7 +247,7 @@ describe("outage: a stored value cannot be decrypted", () => {
     async (cx) => {
       const upstream = await cx.upstreamTls();
       await cx.seed({
-        grantAll: true,
+        permitAll: true,
         secrets: [
           { hostPattern: "127.0.0.1", headerName: "x-good-key", value: GOOD },
         ],
@@ -278,7 +257,7 @@ describe("outage: a stored value cannot be decrypted", () => {
       const res = await throughMitm(gw.origin, {
         authority: upstream.authority,
         path: "/v1/models",
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         caPath: gw.caPath,
       });
 

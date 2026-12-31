@@ -20,7 +20,7 @@ export const markOnboardingCompleteForUser = async (
  * `/v1/migrate/nanoclaw`) and `/v1/onboarding/install-complete` so that running
  * any flow — for any agent, even if the script later errors — takes the user out
  * of onboarding mode. No-op if the key is unknown. The key is found where it
- * is stored: hashed by the data move, or in the plain table before it.
+ * is stored: hashed, or in the plain table.
  */
 export const markOnboardingCompleteByApiKey = async (
   apiKey: string,

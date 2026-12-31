@@ -1,7 +1,12 @@
+import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { OpenAPIHono, z } from "@hono/zod-openapi";
 
 const deleteMany = vi.hoisted(() => vi.fn(async () => ({ count: 3 })));
+
+vi.hoisted(() => {
+  process.env.OAUTH_STATE_SECRET = "idempotency-test-secret";
+});
 
 vi.mock("@onecli/db", () => ({
   Prisma: {},
@@ -11,6 +16,7 @@ vi.mock("@onecli/db", () => ({
 import {
   IDEMPOTENCY_TTL_MS,
   deleteExpiredIdempotencyKeys,
+  idempotency,
   isStoredStatus,
   requestHash,
   requestTarget,
@@ -36,9 +42,27 @@ describe("requestHash", () => {
 
   it("differs for another path value under one declared route", () => {
     const body = '{"name":"x"}';
-    expect(requestHash(body, "/v2/vaults/a/items")).not.toBe(
-      requestHash(body, "/v2/vaults/b/items"),
+    expect(requestHash(body, "/v2/vaults/a/services")).not.toBe(
+      requestHash(body, "/v2/vaults/b/services"),
     );
+  });
+
+  it("is keyed: never the plain SHA-256 of what it covers, in any spelling", () => {
+    // A body that holds a secret's value. With a plain hash, a reader of
+    // the table could test a guessed value against the stored column.
+    const body = '{"name":"k","value":"guess-me"}';
+    const target = "/v2/vaults/a/services";
+    const hash = requestHash(body, target);
+    expect(hash).toMatch(/^[0-9a-f]{64}$/);
+    const plain = (text: string) =>
+      createHash("sha256").update(text).digest("hex");
+    for (const guess of [
+      JSON.stringify({ target, body }),
+      body,
+      `${target}${body}`,
+    ]) {
+      expect(hash).not.toBe(plain(guess));
+    }
   });
 
   it("cannot be made to collide by moving text between target and body", () => {
@@ -130,8 +154,106 @@ describe("v2Route idempotency", () => {
       idempotency: "refuse",
       responses: ok,
     });
-    expect(headerParam(route)).toContain("Not accepted on this call");
+    expect(headerParam(route)).toContain(
+      "Not accepted on this call: its answer shows a secret once and is never stored. Sending it is 400 bad_request.",
+    );
     expect(Object.keys(route.responses)).not.toContain("409");
+  });
+
+  it("a route with no caller to keep an answer for says only that none is stored, unless it shows a secret", () => {
+    for (const auth of ["none", "person"] as const) {
+      const plain = v2Route({
+        method: "post",
+        path: "/things",
+        auth,
+        responses: ok,
+      });
+      expect(headerParam(plain)).toContain(
+        "Not accepted on this call: its answer is never stored. Sending it is 400 bad_request.",
+      );
+      expect(headerParam(plain)).not.toContain("secret");
+      const secret = v2Route({
+        method: "post",
+        path: "/things",
+        auth,
+        idempotency: "refuse",
+        responses: ok,
+      });
+      expect(headerParam(secret)).toContain("shows a secret once");
+    }
+    const person = v2Route({
+      method: "post",
+      path: "/things",
+      auth: "user",
+      idempotency: "refuse-not-stored",
+      responses: ok,
+    });
+    expect(headerParam(person)).toContain(
+      "Not accepted on this call: its answer is never stored.",
+    );
+  });
+
+  it("a session's own call refuses for its own reason, whatever the route says", () => {
+    for (const asked of [undefined, "refuse"] as const) {
+      const route = v2Route({
+        method: "post",
+        path: "/things",
+        auth: "agentSession",
+        idempotency: asked,
+        responses: ok,
+      });
+      expect(headerParam(route)).toContain(
+        "Not accepted on this call: a session's own calls are safe to send again. Sending it is 400 bad_request.",
+      );
+      expect(headerParam(route)).not.toContain("secret");
+    }
+  });
+
+  it("the 400 says why truly, per kind of call, and names no secret where none is shown", async () => {
+    const said = async (
+      mode: "refuse" | "refuse-not-stored" | "refuse-own-call",
+    ) => {
+      const app = new OpenAPIHono();
+      app.post("/things", idempotency("post", "/things", mode), (c) =>
+        c.json({ id: "x" }, 201),
+      );
+      const res = await app.request("/things", {
+        method: "POST",
+        headers: { "Idempotency-Key": "k" },
+      });
+      const body: unknown = await res.json();
+      return { status: res.status, body };
+    };
+    expect(await said("refuse")).toMatchObject({
+      status: 400,
+      body: {
+        error: {
+          code: "bad_request",
+          message:
+            "This call does not take Idempotency-Key: its answer shows a secret once and is never stored. Send it without the header.",
+        },
+      },
+    });
+    expect(await said("refuse-not-stored")).toMatchObject({
+      status: 400,
+      body: {
+        error: {
+          code: "bad_request",
+          message:
+            "This call does not take Idempotency-Key: its answer is never stored. Send it without the header.",
+        },
+      },
+    });
+    expect(await said("refuse-own-call")).toMatchObject({
+      status: 400,
+      body: {
+        error: {
+          code: "bad_request",
+          message:
+            "This call does not take Idempotency-Key: a session's own calls are safe to send again. Send it without the header.",
+        },
+      },
+    });
   });
 
   it("refuses on a route with no principal", () => {

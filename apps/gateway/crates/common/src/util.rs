@@ -364,7 +364,7 @@ mod tests {
     #[test]
     fn multi_wildcard_is_anchored_to_a_fixed_label_depth() {
         // A `*` stands for exactly ONE label. Without this, a pattern would
-        // creep down the tree and match hosts a grant never intended.
+        // creep down the tree and match hosts a permission never intended.
         assert!(!host_matches(
             "a.b.s3.us-east-1.amazonaws.com",
             "*.s3.*.amazonaws.com"

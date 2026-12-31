@@ -56,7 +56,6 @@ const request: PolicyRequest = {
   host: "api.example.com",
   path: "/x",
   method: "GET",
-  agentId: "agent-1",
   hasInjections: false,
   isLlmHost: false,
 };

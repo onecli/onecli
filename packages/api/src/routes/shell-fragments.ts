@@ -3,6 +3,19 @@
  */
 
 /**
+ * POSIX shell block that signs the installed CLI in with $ONECLI_API_KEY.
+ * Sets ONECLI_SIGNED_IN to 1 or 0 and never ends the script: the caller
+ * says what a failure means. The key goes in on stdin, never as an
+ * argument, which the CLI refuses (`onecli login --api-key -`).
+ */
+export const cliSignInBlock = (): string[] => [
+  "ONECLI_SIGNED_IN=0",
+  "if printf '%s' \"$ONECLI_API_KEY\" | onecli login --api-key - >/dev/null 2>&1; then",
+  "  ONECLI_SIGNED_IN=1",
+  "fi",
+];
+
+/**
  * POSIX shell block that authenticates via device auth flow.
  * Sets $ONECLI_API_KEY on success, exits on failure/timeout.
  */

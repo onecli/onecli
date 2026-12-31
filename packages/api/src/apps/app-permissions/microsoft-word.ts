@@ -2,6 +2,9 @@ import type { AppPermissionDefinition } from "./types";
 
 export const microsoftWordPermissions: AppPermissionDefinition = {
   provider: "microsoft-word",
+  // Not `getCanWrite`: GET /shares/{link} with `Prefer: redeemSharingLink`
+  // accepts a sharing link for the connected person, as opening it in a
+  // browser does. They keep access to the shared file. No file changes.
   groups: [
     {
       category: "read",

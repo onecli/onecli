@@ -20,6 +20,7 @@ import type { ApiHooks } from "./hooks";
 import { installLegacyProjectCompat } from "./lib/legacy-project-compat";
 import { errorHandler, notFoundHandler } from "./middleware/error-handler";
 import { mountV2 } from "./lib/openapi/mount";
+import { mcpRoutes } from "./mcp/routes";
 import { API_V1_PREFIX, API_V2_PREFIX } from "./lib/api-surface";
 import { failureAudit } from "./middleware/failure-audit";
 import {
@@ -28,29 +29,12 @@ import {
 } from "./routes/agent-discovery";
 import { healthRoutes } from "./routes/health";
 import { instanceRoutes } from "./routes/instance";
-import { agentRoutes } from "./routes/agents";
-import { agentImageRoutes } from "./routes/agent-images";
 import { secretRoutes } from "./routes/secrets";
 import {
   policyReflectRoutes,
-  agentReflectRoutes,
-  connectionReflectRoutes,
   orgPolicyReflectRoutes,
 } from "./routes/policy-reflect";
 import { unsubscribeRoutes } from "./routes/unsubscribe";
-import { agentGrantsRoutes, connectionGrantsRoutes } from "./routes/grants";
-import {
-  removedAgentEquipmentRoutes,
-  removedAgentGroupsLookupRoutes,
-  removedConnectionAgentRoutes,
-  removedContainerConfigRoutes,
-  removedOrgAgentGroupRoutes,
-  removedOrgAgentRoutes,
-  removedOrgRuleRoutes,
-  removedOrgSettingsRoutes,
-  removedWorkspacePolicyRoutes,
-  removedRuleRoutes,
-} from "./routes/removed-routes";
 import { userRoutes } from "./routes/user";
 import { appRoutes } from "./routes/apps";
 import { connectionRoutes } from "./routes/connections";
@@ -77,8 +61,6 @@ import { alwaysAllowRoutes } from "./routes/always-allow";
 import { orgSecretRoutes } from "./routes/org-secrets";
 import { orgConnectionRoutes } from "./routes/org-connections";
 import { orgAppRoutes, orgAppRoutesLegacy } from "./routes/org-apps";
-import { initSessionFreshness } from "./providers/session-freshness";
-import type { SessionFreshness } from "./providers/session-freshness";
 
 /**
  * Host-level overrides of the edition defaults. Every provider seam resolves
@@ -103,11 +85,6 @@ export interface CreateApiAppOptions {
    * onprem: group rules need the build's access check). */
   ruleActionGate?: RuleActionGate;
   sessionHooks?: Partial<SessionHooks>;
-  /**
-   * Where "confirm it's you" is read and recorded for this host's sign-in.
-   * No value: nothing counts as recent, so keys cannot be made.
-   */
-  sessionFreshness?: SessionFreshness;
   version?: string;
   /**
    * What this build adds to the shared API, routes included (`hooks.routes`,
@@ -128,22 +105,22 @@ export const createApiApp = (
   if (options?.policyValidator) initPolicyValidator(options.policyValidator);
   if (options?.ruleActionGate) initRuleActionGate(options.ruleActionGate);
   if (options?.sessionHooks) initSessionHooks(options.sessionHooks);
-  if (options?.sessionFreshness) {
-    initSessionFreshness(options.sessionFreshness);
-  }
 
-  // One router, two surfaces (`API_SURFACE_PREFIXES`). `/v1` is the clone
-  // below, unchanged. `/v2` is mounted on the root and shares the router, so
-  // this app's fetch serves both.
+  // One router for everything the api serves at its root
+  // (`API_SURFACE_PREFIXES`): two API surfaces and the MCP routes. `/v1` is
+  // the clone below, unchanged. `/v2` and the MCP routes are mounted on the
+  // root and share the router, so this app's fetch serves them all.
   const root = new Hono<ApiEnv>();
   // Before every route, so it sees the finished response of both surfaces.
   root.use(`${API_V1_PREFIX}/*`, failureAudit);
   root.use(`${API_V2_PREFIX}/*`, failureAudit);
-  // Every 401 of both surfaces says where an agent gets a credential.
+  // Every 401 of both surfaces says where an agent gets an agent session.
   root.use(`${API_V1_PREFIX}/*`, authDiscoveryHeaders);
   root.use(`${API_V2_PREFIX}/*`, authDiscoveryHeaders);
   // `auth.md` and its RFC 9728 metadata, on the root beside both surfaces.
   root.route("/", agentDiscoveryRoutes());
+  // Chat apps over MCP: the endpoint, its sign-in and their two documents.
+  root.route("/", mcpRoutes(options?.version));
   const app = root.basePath(API_V1_PREFIX);
   app.onError(errorHandler);
   app.notFound(notFoundHandler);
@@ -157,25 +134,19 @@ export const createApiApp = (
   app.route("/instance", instanceRoutes(options?.version));
   app.route("/auth/session", authSessionRoutes());
   app.route("/auth/cli", cliAuthRoutes());
-  app.route("/agents", agentRoutes());
-  // The PUBLIC avatar read: sessionless on purpose (an `<img>` carries no
-  // bearer token); the fence is the unguessable imageKey in the path.
-  app.route("/agent-images", agentImageRoutes());
   app.route("/secrets", secretRoutes());
   app.route("/user", userRoutes());
   app.route("/apps", appRoutes());
   app.route("/connections", connectionRoutes());
   // Read-only policy reflections (step 9.7b) compose onto the same base paths.
-  // Since step 10 they are SHARED: onprem shows effective access on the
-  // agent's Connections section too, and each route redacts org-rule details
-  // unless the access check says the caller may read them.
+  // Since step 10 they are SHARED: a self-host shows effective access too,
+  // and each route redacts org-rule details unless the access check says
+  // the caller may read them.
   app.route("/policy", policyReflectRoutes());
-  // A card's "Always allow" (approve + allow that tool in the agent's grant).
-  // Auth is per route, like the reflections above: a blanket middleware on
-  // this base would 401 the anonymous `/policy` 410 tombstones mounted below.
+  // A card's "Always allow" (approve + allow that tool on the vault).
+  // Auth is per route, like the reflections above: this base has no
+  // middleware of its own, so each route on it names its caller.
   app.route("/policy", alwaysAllowRoutes());
-  app.route("/agents", agentReflectRoutes());
-  app.route("/connections", connectionReflectRoutes());
   // The org-scoped reflection is FREE like the rest (decided 2026-08-17):
   // org-scope rules bind every deployment (only their group arms need the
   // private features), so the admins they bind can see them. Admin-only via
@@ -184,10 +155,6 @@ export const createApiApp = (
   // One-click unsubscribe (RFC 8058) — free shared behavior: any deployment
   // that sends email links here. Token-only; sessionless by nature.
   app.route("/webhooks/unsubscribe", unsubscribeRoutes());
-  // The attach-model grants surface (step 2): agent⇄credential grants compiled
-  // into source:"grant" policy rules, composed onto the same base paths.
-  app.route("/agents", agentGrantsRoutes());
-  app.route("/connections", connectionGrantsRoutes());
   app.route("/vaults", vaultRoutes());
   app.route("/gateway-url", gatewayUrlRoutes());
   app.route("/gateway", gatewayCaRoutes());
@@ -217,29 +184,6 @@ export const createApiApp = (
   // Wire-compat forwards for deployed CLIs (/org/app-config/* → /org/apps/*).
   orgAppRoutesLegacy(app);
   app.route("/internal", internalRoutes());
-  // 410 Gone for the old-model paths step 10 removed. LAST, so every live route
-  // above wins the first-match — these only catch what no longer exists.
-  app.route("/rules", removedRuleRoutes());
-  app.route("/agents", removedAgentEquipmentRoutes());
-  app.route("/connections", removedConnectionAgentRoutes());
-  // Workspace-scope policy CRUD retired in attach-model step 6. Mounted on the
-  // same base path as `policyReflectRoutes` above, which is why the shim
-  // enumerates exact sub-paths instead of a wildcard: the reflections
-  // (`/v1/policy/effective-app-permissions`) must keep answering.
-  app.route("/policy", removedWorkspacePolicyRoutes());
-  // 410 Gone — the agent-groups directory surface (feature removed 2026-07).
-  // The `/agents` lookup shim mounts after every live `/agents` router above.
-  app.route("/org/agent-groups", removedOrgAgentGroupRoutes());
-  app.route("/org/agents", removedOrgAgentRoutes());
-  app.route("/agents", removedAgentGroupsLookupRoutes());
-  // 410 Gone for the org-scope twins of the removed paths (see
-  // routes/removed-routes.ts). In the shared app, so every build answers 410.
-  // No live /org router shares these two prefixes.
-  app.route("/org/rules", removedOrgRuleRoutes());
-  app.route("/org/settings", removedOrgSettingsRoutes());
-  // 410 Gone for the call that handed out an old agent token (3.0).
-  app.route("/container-config", removedContainerConfigRoutes());
-
   options?.hooks?.routes?.(app);
 
   mountV2(root, {

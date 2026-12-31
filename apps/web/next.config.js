@@ -46,7 +46,7 @@ const appVersion = resolveAppVersion();
 // under the dev server, so production builds bake no rewrites at all.
 const isDev = process.env.NODE_ENV === "development";
 
-// Where the dev server proxies `/v1`, `/v2`, better-auth and the gateway to. These are
+// Where the dev server proxies the api's paths and the gateway to. These are
 // the services' addresses on the local network — deliberately NOT the public
 // `API_URL`/`GATEWAY_API_URL`: a dev who points those at a tunnel would send
 // the proxy hop back out through the tunnel it came from (web → tunnel → web,
@@ -57,6 +57,19 @@ const devApiUrl = (
 const devGatewayUrl = (
   process.env.GATEWAY_INTERNAL_URL ?? "http://localhost:10255"
 ).replace(/\/+$/, "");
+
+// The api's paths the dev server proxies, as rewrite sources: its prefixes
+// and its two well-known OAuth paths (packages/api/src/lib/api-surface.ts),
+// and better-auth's `/auth`. Next loads this file with plain Node, so it
+// cannot import that .ts module. next-config-bake.test.ts pins the two equal.
+const DEV_API_SOURCES = [
+  "/v1/:path*",
+  "/v2/:path*",
+  "/mcp/:path*",
+  "/auth/:path*",
+  "/.well-known/oauth-authorization-server",
+  "/.well-known/oauth-protected-resource/:path*",
+];
 
 /** @type {import('next').NextConfig} */
 const nextConfig = {
@@ -94,11 +107,6 @@ const nextConfig = {
   // `redirects()` carries MOVED routes only — never retired ones. The legacy
   // Rules page and the policyMode toggle still 404 like any other removed
   // route, because there is nowhere left to send them.
-  //
-  // The /p/ → /w/ rules exist only for the project→workspace rename
-  // (temporary — remove with the compat layer, see
-  // packages/api/src/lib/legacy-project-compat.ts): ids survived the rename
-  // migration verbatim, so old /p/ deep links map 1:1 onto /w/.
   redirects: async () => [
     // First: the old organization addresses onto the 3.0 screens
     // (`screens-redirects.js`). The rules below run on what they answer.
@@ -106,12 +114,6 @@ const nextConfig = {
     // Then the private build's own pages, when it has them
     // (`private-redirects.js`); none in a build without them.
     ...(await loadPrivateRedirects()),
-    // Every pre-rename deep link ever delivered (bookmarks, Slack approval
-    // notifications, gateway-minted connect URLs). Permanent: /p/ is never
-    // coming back, so a cached 308 stays correct even after this rule goes.
-    // `:path+` (not `*`): a bare /p never existed, so it stays a plain 404
-    // instead of a permanently-cached redirect to an equally-bare /w.
-    { source: "/p/:path+", destination: "/w/:path+", permanent: true },
     // The docs' two hardcoded pre-org dashboard links.
     { source: "/projects", destination: "/", permanent: false },
     // The retired invite-your-team step's slot MOVED into the create step's
@@ -124,10 +126,6 @@ const nextConfig = {
       destination: "/onboarding",
       permanent: false,
     },
-    // `/w/<id>/install` and every other old workspace address are a page
-    // now (`w/[workspaceId]/[...rest]`): it asks `/v2` for the vault's
-    // organization, which a redirect rule cannot. Old global connections
-    // are in `ORG_TO_SCREENS_REDIRECTS`.
   ],
   //
   // `rewrites()` exists for exactly one reason: to serve the whole DEV stack
@@ -159,9 +157,10 @@ const nextConfig = {
     ? undefined
     : async () => ({
         afterFiles: [
-          { source: "/v1/:path*", destination: `${devApiUrl}/v1/:path*` },
-          { source: "/v2/:path*", destination: `${devApiUrl}/v2/:path*` },
-          { source: "/auth/:path*", destination: `${devApiUrl}/auth/:path*` },
+          ...DEV_API_SOURCES.map((source) => ({
+            source,
+            destination: `${devApiUrl}${source}`,
+          })),
           { source: "/gw/:path*", destination: `${devGatewayUrl}/:path*` },
         ],
       }),

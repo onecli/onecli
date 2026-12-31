@@ -154,6 +154,195 @@ legacy_volume_secret() {
     cat /data/secret-encryption-key 2>/dev/null | tr -d '\r\n'
 }
 
+# Download $1 to $2 with curl, or wget when there is no curl.
+download_file() {
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL "$1" -o "$2"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -qO "$2" "$1"
+  else
+    echo "Error: curl or wget is required." >&2
+    return 1
+  fi
+}
+
+# ── Databases from before the vault move ──
+# OneCLI 3.0 and 3.1 carried the move from workspaces to vaults, run by hand.
+# 3.2 removed it, and its migration (20261207194257_services_agent_sessions)
+# refuses a database with a vault that has no access profile, changing
+# nothing. A 1.x or 2.x database, or a 3.0/3.1 one whose move never ran,
+# steps through 3.1.0 and its move first. The compose file is that
+# release's, by the commit its v3.1.0 tag names, so the step cannot drift
+# from the images it runs.
+VAULT_MOVE_VERSION="3.1.0"
+VAULT_MOVE_COMPOSE_URL="https://raw.githubusercontent.com/onecli/onecli/bd105989a1bb92aeccbc6cd914eaf9909fc59c40/docker/docker-compose.yml"
+SERVICES_MIGRATION="20261207194257_services_agent_sessions"
+
+# Whether a version refuses an unmoved database: 3.2 and later, and "latest"
+# or any value without a numeric major (they mean the newest release). A bare
+# "3" is the newest 3.x. Handles "3.3.1", "v3.2", "2.20.0", "1.45".
+version_needs_moved_database() {
+  _v="${1#v}"
+  _major="${_v%%[!0-9]*}"
+  [ -n "$_major" ] || return 0
+  [ "$_major" -gt 3 ] && return 0
+  [ "$_major" -lt 3 ] && return 1
+  _rest="${_v#"$_major"}"
+  _rest="${_rest#.}"
+  _minor="${_rest%%[!0-9]*}"
+  [ -n "$_minor" ] || return 0
+  [ "$_minor" -ge 2 ]
+}
+
+# Run the SQL on stdin in the install's database, printing bare values.
+# The postgres container knows its own user and database names.
+database_query() {
+  docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" exec -T postgres \
+    sh -c 'psql -X -q -t -A -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+}
+
+# Whether the database still needs the vault move: 0 when it does, 1 when it
+# does not (empty, already past the 3.2 migration, or every vault moved), 2
+# when it cannot be read. The check is the 3.2 migration's own guard: every
+# vault has an access profile in its organization. A database from before
+# 3.0 has no vaults table yet (its vaults were projects, then workspaces),
+# and none of them moved, so it always takes the step. That includes one
+# from before the migration history (early 1.x).
+database_needs_vault_move() {
+  _tables=$(printf '%s\n' "SELECT to_regclass('public._prisma_migrations') IS NOT NULL, to_regclass('public.vaults') IS NOT NULL, to_regclass('public.access_profile_vaults') IS NOT NULL;" | database_query) || return 2
+  case "$_tables" in
+    [tf]\|[tf]\|[tf]) ;;
+    *) return 2 ;;
+  esac
+  _has_migrations=$(echo "$_tables" | cut -d'|' -f1)
+  _has_vaults=$(echo "$_tables" | cut -d'|' -f2)
+  _has_profiles=$(echo "$_tables" | cut -d'|' -f3)
+  # No migrations table: empty, or from before the migration history. A
+  # table in the schema means the latter: Prisma refuses it as not empty
+  # (P3005), and docker/migrate.sh baselines it.
+  if [ "$_has_migrations" != t ]; then
+    _any_table=$(printf '%s\n' "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_tables WHERE schemaname = 'public');" | database_query) || return 2
+    case "$_any_table" in
+      t) return 0 ;;
+      f) return 1 ;;
+      *) return 2 ;;
+    esac
+  fi
+  _applied=$(printf '%s\n' "SELECT count(*) FROM \"_prisma_migrations\" WHERE \"migration_name\" = '$SERVICES_MIGRATION' AND \"finished_at\" IS NOT NULL AND \"rolled_back_at\" IS NULL;" | database_query) || return 2
+  case "$_applied" in
+    0) ;;
+    '' | *[!0-9]*) return 2 ;;
+    *) return 1 ;;
+  esac
+  [ "$_has_vaults" = t ] || return 0
+  if [ "$_has_profiles" = t ]; then
+    _sql='SELECT count(*) FROM "vaults" v WHERE NOT EXISTS (SELECT 1 FROM "access_profile_vaults" apv WHERE apv."vault_id" = v."id" AND apv."organization_id" = v."organization_id");'
+  else
+    _sql='SELECT count(*) FROM "vaults";'
+  fi
+  _unmoved=$(printf '%s\n' "$_sql" | database_query) || return 2
+  case "$_unmoved" in
+    '' | *[!0-9]*) return 2 ;;
+  esac
+  [ "$_unmoved" -gt 0 ]
+}
+
+# docker compose for the vault-move step: the 3.1.0 compose file and images,
+# in the same project, so it reads and writes the same volumes.
+vault_move_compose() {
+  ONECLI_VERSION="$VAULT_MOVE_VERSION" docker compose -p "$PROJECT_NAME" -f "$VAULT_MOVE_COMPOSE_FILE" "$@"
+}
+
+# When the database needs the vault move, run it with 3.1.0 before the
+# requested version starts. Returns non-zero, having said why, when the
+# upgrade must stop.
+upgrade_database_if_needed() {
+  echo "  Checking the database..."
+  if ! docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" up -d --wait postgres >/dev/null; then
+    echo "Error: The database did not start, so the upgrade cannot check it." >&2
+    echo "  Inspect it with: docker compose -p $PROJECT_NAME -f $COMPOSE_FILE logs postgres" >&2
+    return 1
+  fi
+  database_needs_vault_move
+  case $? in
+    0) ;;
+    1) return 0 ;;
+    *)
+      echo "Error: Could not read the database to check whether its vaults moved." >&2
+      echo "  Inspect it with: docker compose -p $PROJECT_NAME -f $COMPOSE_FILE logs postgres" >&2
+      return 1
+      ;;
+  esac
+
+  echo "  This database is from before OneCLI 3.2. Moving it to vaults with $VAULT_MOVE_VERSION first..."
+  VAULT_MOVE_COMPOSE_FILE="$INSTALL_DIR/docker-compose.vault-move.yml"
+  if ! download_file "$VAULT_MOVE_COMPOSE_URL" "$VAULT_MOVE_COMPOSE_FILE"; then
+    echo "Error: Failed to download the $VAULT_MOVE_VERSION compose file from $VAULT_MOVE_COMPOSE_URL" >&2
+    rm -f "$VAULT_MOVE_COMPOSE_FILE"
+    return 1
+  fi
+  if ! vault_move_compose pull migrations api; then
+    echo "Error: Failed to pull the OneCLI $VAULT_MOVE_VERSION images. Check your network connection." >&2
+    rm -f "$VAULT_MOVE_COMPOSE_FILE"
+    return 1
+  fi
+  # Its migrations run first (the api waits for them), then the api, which
+  # carries the move. The gateway and the dashboard are not needed.
+  if ! vault_move_compose up -d --wait api; then
+    echo "" >&2
+    echo "Error: OneCLI $VAULT_MOVE_VERSION did not start, so the vault move could not run." >&2
+    echo "  Inspect: docker compose -p $PROJECT_NAME -f $VAULT_MOVE_COMPOSE_FILE logs migrations api" >&2
+    vault_move_compose down >/dev/null 2>&1
+    rm -f "$VAULT_MOVE_COMPOSE_FILE"
+    return 1
+  fi
+  # One transaction per organization: one it refuses is left as it was, with
+  # its reason printed (ids only), and the others still move. The database
+  # is read again before 3.1.0 stops, so the upgrade goes on only when the
+  # next release's guard will let it through.
+  vault_move_compose exec -T api node apps/api-server/dist/vault-move.mjs --apply
+  _move_status=$?
+  if [ "$_move_status" -eq 0 ]; then
+    database_needs_vault_move
+    [ $? -eq 1 ] || _move_status=1
+  fi
+  vault_move_compose down >/dev/null 2>&1
+  rm -f "$VAULT_MOVE_COMPOSE_FILE"
+  if [ "$_move_status" -ne 0 ]; then
+    echo "" >&2
+    echo "Error: The vault move did not finish (the lines above say why). OneCLI is stopped." >&2
+    echo "  What it refused was not changed. The database is now at OneCLI $VAULT_MOVE_VERSION. To run OneCLI meanwhile:" >&2
+    echo "    curl -fsSL https://onecli.sh/install | ONECLI_VERSION=$VAULT_MOVE_VERSION sh" >&2
+    echo "  Fix what the move names, or open an issue at https://github.com/onecli/onecli/issues with those lines," >&2
+    echo "  then run this installer again." >&2
+    return 1
+  fi
+  echo "  Vaults moved."
+}
+
+# The pre-2.0 container wrote the gateway's certificate files as its own
+# user (uid 1000). The gateway has run as its own user since, and cannot
+# read the key, so it never turns healthy. Give that user its folder when
+# anything in it belongs to someone else. The target gateway image runs
+# once as root, so the user's name resolves in the image that will read the
+# files. An image with no such user, and a volume that is already right, are
+# left as they are.
+fix_gateway_data_owner() {
+  if ! docker volume inspect "${PROJECT_NAME}_app-data" >/dev/null 2>&1; then
+    return 0
+  fi
+  # shellcheck disable=SC2016 # expanded inside the container
+  if ! docker run --rm --user 0 --entrypoint sh -v "${PROJECT_NAME}_app-data:/app/data" \
+    "ghcr.io/onecli/onecli-gateway:$ONECLI_VERSION" -c '
+      d=/app/data/gateway
+      id onecli >/dev/null 2>&1 || exit 0
+      if [ -d "$d" ] && [ -n "$(find "$d" ! -user onecli | head -n 1)" ]; then
+        chown -R onecli:onecli "$d" && echo "  Gave the gateway its certificate files."
+      fi'; then
+    echo "  Warning: could not check who owns the gateway's certificate files." >&2
+  fi
+}
+
 strip_trailing_slashes() {
   printf '%s' "$1" | sed 's:/*$::'
 }
@@ -419,18 +608,8 @@ main() {
     exit 1
   fi
   echo "  Downloading docker-compose.yml..."
-  if command -v curl >/dev/null 2>&1; then
-    if ! curl -fsSL "$COMPOSE_URL" -o "$COMPOSE_FILE"; then
-      echo "Error: Failed to download docker-compose.yml from $COMPOSE_URL" >&2
-      exit 1
-    fi
-  elif command -v wget >/dev/null 2>&1; then
-    if ! wget -qO "$COMPOSE_FILE" "$COMPOSE_URL"; then
-      echo "Error: Failed to download docker-compose.yml from $COMPOSE_URL" >&2
-      exit 1
-    fi
-  else
-    echo "Error: curl or wget is required." >&2
+  if ! download_file "$COMPOSE_URL" "$COMPOSE_FILE"; then
+    echo "Error: Failed to download docker-compose.yml from $COMPOSE_URL" >&2
     exit 1
   fi
 
@@ -509,12 +688,25 @@ main() {
     done
   fi
 
+  # ── A database from before 3.2 ──
+  # An existing database the requested version would refuse takes the vault
+  # move first. A fresh install, or a pin below 3.2, skips this.
+
+  if [ "$STACK" = "split" ] && version_needs_moved_database "$ONECLI_VERSION" &&
+    docker volume inspect "${PROJECT_NAME}_pgdata" >/dev/null 2>&1; then
+    upgrade_database_if_needed || exit 1
+  fi
+
   # ── Pull and start ──
 
   echo "  Pulling latest images..."
   if ! docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" pull; then
     echo "Error: Failed to pull OneCLI images. Check your network connection." >&2
     exit 1
+  fi
+
+  if [ "$STACK" = "split" ]; then
+    fix_gateway_data_owner
   fi
 
   echo "  Starting OneCLI..."
@@ -596,6 +788,28 @@ if [ "$1" = "--print-resolved" ]; then
   echo "external=$RESOLVED_EXTERNAL"
   echo "api=$RESOLVED_API"
   echo "gateway=$RESOLVED_GATEWAY"
+  exit 0
+fi
+
+# Hidden verification hook: whether a version refuses an unmoved database.
+if [ "$1" = "--print-needs-moved-database" ]; then
+  if version_needs_moved_database "${ONECLI_VERSION:-latest}"; then echo yes; else echo no; fi
+  exit 0
+fi
+
+# Hidden verification hook: run only the database step, so tests can drive
+# it with a stub docker and curl on PATH.
+if [ "$1" = "--upgrade-database" ]; then
+  mkdir -p "$INSTALL_DIR"
+  upgrade_database_if_needed
+  exit $?
+fi
+
+# Hidden verification hook: run only the gateway file owner fix, so tests
+# can assert the command with a stub docker on PATH.
+if [ "$1" = "--fix-gateway-data-owner" ]; then
+  ONECLI_VERSION="${ONECLI_VERSION:-latest}"
+  fix_gateway_data_owner
   exit 0
 fi
 

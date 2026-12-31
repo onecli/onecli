@@ -7,6 +7,7 @@ export {
   type OrgRole,
   type AuthContext,
   KEY_PERMISSIONS,
+  keyAllows,
   type KeyPermission,
   type SessionUser,
   type SessionProvider,
@@ -15,6 +16,7 @@ export {
   type SessionEnforcer,
   type SessionThrottle,
   type SignupThrottle,
+  type AuthKeyFailureLimit,
   type OAuthOrgHandlers,
   type OrgAppConfigProvider,
   type AppFilter,
@@ -35,6 +37,10 @@ export type { AccessCheck } from "./access-check";
 export { initSessionEnforcer, getSessionEnforcer } from "./session-enforcer";
 export { initSessionThrottle, getSessionThrottle } from "./session-throttle";
 export { initSignupThrottle, getSignupThrottle } from "./signup-throttle";
+export {
+  initAuthKeyFailureLimit,
+  getAuthKeyFailureLimit,
+} from "./auth-key-failure-limit";
 export {
   type ResourceHooks,
   getResourceHooks,

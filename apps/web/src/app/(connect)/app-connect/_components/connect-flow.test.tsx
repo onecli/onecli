@@ -10,12 +10,12 @@ import {
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { guideHref } from "@/lib/components/setup-guide-link";
+import { queryKeysFor } from "@/lib/api/keys";
 import { ConnectFlow } from "./connect-flow";
 
 vi.mock("@/lib/api-fetch", () => ({
   API_ORIGIN: "http://api.test",
   getAuthToken: vi.fn().mockResolvedValue(null),
-  getWorkspaceId: () => "ws-1",
 }));
 
 const render = (ui: ReactElement) =>
@@ -103,6 +103,29 @@ describe("ConnectFlow ready screen", () => {
     expect(screen.queryByText(/Auto-connecting/)).toBeNull();
   });
 
+  it("opens on the key form for a connection made with a pasted key", () => {
+    const withKey = {
+      ...baseApp,
+      apiKeyFields: [{ name: "token", label: "Token", placeholder: "…" }],
+    };
+    const { unmount } = render(
+      <ConnectFlow app={withKey} hasDefaults startWithApiKey />,
+    );
+    expect(screen.getByLabelText(/Token/)).toBeInTheDocument();
+    unmount();
+    // Not told so: the sign-in, with the key form one press away.
+    render(<ConnectFlow app={withKey} hasDefaults />);
+    expect(screen.queryByLabelText(/Token/)).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Use an API key instead" }),
+    ).toBeInTheDocument();
+  });
+
+  it("ignores the key form for an app that has none", () => {
+    render(<ConnectFlow app={baseApp} hasDefaults startWithApiKey />);
+    expect(screen.queryByLabelText(/Token/)).toBeNull();
+  });
+
   it("still auto-redirects a plain OAuth app after the countdown", async () => {
     render(<ConnectFlow app={baseApp} hasDefaults />);
     expect(screen.queryByTestId("connect-note")).toBeNull();
@@ -111,23 +134,10 @@ describe("ConnectFlow ready screen", () => {
     expect(fakeLocation.href).toContain(
       "http://api.test/v1/apps/monday/authorize",
     );
-    // A workspace connect names no agent: the account lands on for none.
-    expect(new URL(fakeLocation.href).searchParams.has("agent_id")).toBe(false);
-  });
-
-  it("carries the connecting agent to authorize, so the account lands on for it", async () => {
-    render(
-      <ConnectFlow
-        app={baseApp}
-        hasDefaults
-        agentName="Arik"
-        agentId="agent-7"
-      />,
+    // A connect is for a vault or the organization, never for one session.
+    expect(new URL(fakeLocation.href).searchParams.has("session_id")).toBe(
+      false,
     );
-    await advance(3500);
-    const params = new URL(fakeLocation.href).searchParams;
-    expect(params.get("agent_id")).toBe("agent-7");
-    expect(params.get("agent_name")).toBe("Arik");
   });
 
   const accessLevels = {
@@ -212,7 +222,7 @@ describe("ConnectFlow ready screen", () => {
         hasDefaults
         status="success"
         connectionId="conn-1"
-        workspaceId="ws-2"
+        vaultId="v2"
         missingPermissions={[
           { scope: "boards:write", name: "Boards", description: "Edit" },
         ]}
@@ -227,30 +237,94 @@ describe("ConnectFlow ready screen", () => {
     });
     const params = new URL(fakeLocation.href).searchParams;
     expect(params.get("connectionId")).toBe("conn-1");
-    expect(params.get("_workspace")).toBe("ws-2");
+    expect(params.get("_workspace")).toBe("v2");
   });
 
   // An agent's link opens this page as a tab of its own, which the browser
-  // will not let a script close: it goes to the vault instead.
-  it("sends a tab no window opened to its vault after the countdown", async () => {
-    // The browser refuses the close. jsdom would really close the window.
-    vi.stubGlobal("close", vi.fn());
+  // will not let a script close: it says what is done, and stays.
+  it("ends a tab no window opened on the done screen, and stays", async () => {
+    const close = vi.fn();
+    vi.stubGlobal("close", close);
     render(
       <ConnectFlow
         app={baseApp}
         hasDefaults
         status="success"
         connectedId="conn-1"
-        agentName="my-agent"
-        workspaceId="ws-2"
+        vaultId="v2"
       />,
     );
-    expect(screen.getByText("Opening your vault in 3s")).toBeInTheDocument();
-    await advance(2000);
+    expect(
+      screen.getByText("monday.com is connected to your vault."),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("You can close this tab and tell your agent."),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("link", { name: "Open the vault" }),
+    ).toHaveAttribute("href", "/v/v2");
+    await advance(5000);
+    expect(close).not.toHaveBeenCalled();
     expect(fakeLocation.href).toBe("http://localhost/");
-    await advance(1000);
-    await advance(300);
-    expect(fakeLocation.href).toBe("/w/ws-2");
+  });
+
+  // The connect page's address names no organization, so its own keys are
+  // not the ones the link's page read under. A same-tab connect (a key)
+  // refreshes those, or going back would still say the app is missing.
+  it("refreshes the link's vault and services, in the organization it named", () => {
+    const client = new QueryClient();
+    const o1 = queryKeysFor({ organizationId: "o1" }).v2;
+    const seeded = {
+      apps: o1.services.everyApp("v2"),
+      vault: o1.vaults.detail("v2"),
+      sessions: o1.agentSessions.list("v2", "live", "", null),
+    };
+    for (const key of Object.values(seeded)) client.setQueryData(key, []);
+    testingRender(
+      <QueryClientProvider client={client}>
+        <ConnectFlow
+          app={baseApp}
+          hasDefaults
+          status="success"
+          connectedId="conn-1"
+          vaultId="v2"
+          settingsOrgId="o1"
+        />
+      </QueryClientProvider>,
+    );
+    const stale = (key: readonly unknown[]) =>
+      client.getQueryState(key)?.isInvalidated;
+    expect(stale(seeded.apps)).toBe(true);
+    expect(stale(seeded.vault)).toBe(true);
+    expect(stale(seeded.sessions)).toBe(false);
+  });
+
+  it("goes to the app's sign-in at once for a connect link, with no countdown", async () => {
+    render(<ConnectFlow app={baseApp} hasDefaults vaultId="v2" startNow />);
+    expect(screen.queryByText(/Auto-connecting/)).toBeNull();
+    await advance(0);
+    expect(fakeLocation.href).toContain(
+      "http://api.test/v1/apps/monday/authorize",
+    );
+    expect(new URL(fakeLocation.href).searchParams.get("_workspace")).toBe(
+      "v2",
+    );
+  });
+
+  it("still asks first on a connect link when the app has a choice", async () => {
+    render(
+      <ConnectFlow
+        app={{ ...baseApp, connectNote: note }}
+        hasDefaults
+        vaultId="v2"
+        startNow
+      />,
+    );
+    await advance(5000);
+    expect(fakeLocation.href).toBe("http://localhost/");
+    expect(
+      screen.getByRole("button", { name: "Connect to monday.com" }),
+    ).toBeInTheDocument();
   });
 
   it("closes a popup and never navigates it", async () => {
@@ -263,7 +337,7 @@ describe("ConnectFlow ready screen", () => {
         hasDefaults
         status="success"
         connectedId="conn-1"
-        workspaceId="ws-2"
+        vaultId="v2"
       />,
     );
     expect(

@@ -39,15 +39,20 @@ export const usageSchema = z
           "One entry per day, oldest first, today last. A day with no request is there with 0.",
       }),
     byVault: z.array(z.object({ vaultId: z.string(), count })),
-    byAgent: z.array(
-      z.object({
-        agentId: z.string(),
-        agentName: z.string().nullable().openapi({
-          description: "null: the agent was removed since.",
+    bySession: z
+      .array(
+        z.object({
+          sessionId: z.string(),
+          sessionName: z.string().nullable().openapi({
+            description: "null: the session was deleted since.",
+          }),
+          count,
         }),
-        count,
+      )
+      .openapi({
+        description:
+          "The busiest agent sessions of the span, at most 50, busiest first, ties by id. A session past the 50 is not listed: its requests are still in total and in the other counts.",
       }),
-    ),
     byResult: z.array(
       z.object({
         result: z.enum(ACTIVITY_RESULTS).nullable().openapi({
@@ -56,11 +61,11 @@ export const usageSchema = z
         count,
       }),
     ),
-    byItem: z
-      .array(z.object({ itemId: z.string(), name: z.string(), count }))
+    byService: z
+      .array(z.object({ serviceId: z.string(), name: z.string(), count }))
       .openapi({
         description:
-          "Today's (UTC) most used items, at most 5, most first. Only live items in vaults you can use now. A request counts once for each item it used.",
+          "Today's (UTC) most used services, at most 5, most first. Only live services in vaults you can use now. A request counts once for each service it used.",
       }),
     extra: z.record(z.string(), count).openapi({
       description:
@@ -76,8 +81,8 @@ export const usageQuerySchema = z.object({
   vault: z.string().min(1).max(64).optional().openapi({
     description: "Only requests on this vault.",
   }),
-  agent: z.string().min(1).max(64).optional().openapi({
-    description: "Only requests this agent made.",
+  session: z.string().min(1).max(64).optional().openapi({
+    description: "Only requests this agent session made.",
   }),
 });
 
@@ -115,7 +120,7 @@ export const registerUsageRoutes = (app: OpenAPIHono<ApiEnv>) => {
     const query = c.req.valid("query");
     const usage = await readUsage(c.get("auth"), USAGE_DAYS_PARAM[query.days], {
       vaultId: query.vault,
-      agentId: query.agent,
+      sessionId: query.session,
     });
     return c.json(usage, 200);
   });

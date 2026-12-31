@@ -23,7 +23,7 @@ const HOST = "api.timeless.day";
 describe("timeless governance", () => {
   scenario("a whole-app rule governs REST and MCP alike", async (cx) => {
     await cx.seed({
-      grantAll: true,
+      permitAll: true,
       appConnections: [{ provider: "timeless" }],
       rules: [
         {
@@ -38,11 +38,11 @@ describe("timeless governance", () => {
     for (const path of ["/v1/meetings", "/mcp/"]) {
       const res = await throughProxy(gw.origin, {
         url: `http://${HOST}${path}`,
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         method: "POST",
       });
       expect(res.status, path).toBe(403);
-      expect(res.json(), path).toMatchObject({
+      expect(res.gatewayAnswer(), path).toMatchObject({
         error: "blocked_by_policy",
         rule_name: "block-timeless",
       });
@@ -57,7 +57,7 @@ describe("timeless governance", () => {
       // must die on `backstop`, the MCP path on `block-mcp`: the tool's reach
       // is exactly `/mcp/*`, on a host where the REST API also answers.
       await cx.seed({
-        grantAll: true,
+        permitAll: true,
         appConnections: [{ provider: "timeless" }],
         rules: [
           {
@@ -88,11 +88,11 @@ describe("timeless governance", () => {
       ] as const) {
         const res = await throughProxy(gw.origin, {
           url: `http://${HOST}${path}`,
-          token: cx.ids.agentToken,
+          token: cx.ids.sessionToken,
           method,
         });
         expect(res.status, `${method} ${path}`).toBe(403);
-        expect(res.json(), `${method} ${path}`).toMatchObject({
+        expect(res.gatewayAnswer(), `${method} ${path}`).toMatchObject({
           rule_name: "block-mcp",
         });
       }
@@ -101,11 +101,13 @@ describe("timeless governance", () => {
       for (const path of ["/v1/meetings", "/v1/meetings/bot", "/mcpx"]) {
         const res = await throughProxy(gw.origin, {
           url: `http://${HOST}${path}`,
-          token: cx.ids.agentToken,
+          token: cx.ids.sessionToken,
           method: "POST",
         });
         expect(res.status, path).toBe(403);
-        expect(res.json(), path).toMatchObject({ rule_name: "backstop" });
+        expect(res.gatewayAnswer(), path).toMatchObject({
+          rule_name: "backstop",
+        });
       }
     },
   );
@@ -114,7 +116,7 @@ describe("timeless governance", () => {
     // The other direction: blocking "send the note-taker" must not be what
     // blocks the MCP server, even though the MCP server can do the same thing.
     await cx.seed({
-      grantAll: true,
+      permitAll: true,
       appConnections: [{ provider: "timeless" }],
       rules: [
         {
@@ -139,16 +141,16 @@ describe("timeless governance", () => {
 
     const rest = await throughProxy(gw.origin, {
       url: `http://${HOST}/v1/meetings/bot`,
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
       method: "POST",
     });
-    expect(rest.json()).toMatchObject({ rule_name: "block-send-bot" });
+    expect(rest.gatewayAnswer()).toMatchObject({ rule_name: "block-send-bot" });
 
     const mcp = await throughProxy(gw.origin, {
       url: `http://${HOST}/mcp/`,
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
       method: "POST",
     });
-    expect(mcp.json()).toMatchObject({ rule_name: "backstop" });
+    expect(mcp.gatewayAnswer()).toMatchObject({ rule_name: "backstop" });
   });
 });

@@ -3,6 +3,12 @@ export interface TenantScope {
   organizationId?: string;
 }
 
+/** One vault, with the organization it is in. */
+export interface VaultScope {
+  workspaceId: string;
+  organizationId: string;
+}
+
 export const scopeWhere = (scope: TenantScope) => {
   if (scope.workspaceId && scope.organizationId) {
     return {

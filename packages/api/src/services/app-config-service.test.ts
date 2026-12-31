@@ -46,9 +46,8 @@ const matches = (conn: Conn, where: ConnWhere) =>
   (where.provider === undefined || conn.provider === where.provider) &&
   (where.appConfigId === undefined || conn.appConfigId === where.appConfigId);
 
-vi.mock("@onecli/db", () => ({
-  Prisma: {},
-  db: {
+vi.mock("@onecli/db", () => {
+  const db = {
     appConfig: {
       findUnique: async () => store.appConfigRow,
       delete: async () => {
@@ -77,9 +76,13 @@ vi.mock("@onecli/db", () => ({
       findMany: async ({
         where,
       }: {
-        where: { OR?: ConnWhere[] } & ConnWhere;
+        where: { OR?: ConnWhere[]; AND?: [ConnWhere, unknown] } & ConnWhere;
       }) => {
-        const conds = where.OR ?? [where];
+        // The close of waiting requests reads the live connections it is
+        // about to lose (`AND: [the delete's where, not deleted]`), to
+        // hold their rows.
+        const asked = where.AND ? where.AND[0] : where;
+        const conds = (asked as { OR?: ConnWhere[] }).OR ?? [asked];
         return store.connections
           .filter((c) => conds.some((w) => matches(c, w)))
           .map((c) => ({ id: c.id }));
@@ -90,8 +93,9 @@ vi.mock("@onecli/db", () => ({
     agentAppConnection: {
       findMany: async () => [] as { agent: { workspaceId: string } }[],
     },
-  },
-}));
+  };
+  return { Prisma: {}, db };
+});
 
 vi.mock("../providers", () => ({
   getCrypto: () => ({

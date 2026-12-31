@@ -3,7 +3,7 @@
 //! The engine judges requests by host, method and path. A database statement
 //! has none of those, so each [`StatementClass`] maps to one fixed synthetic
 //! request on the connection's own policy host. That mapping is the contract
-//! the permission catalog is written against: the app's tools and a grant's
+//! the permission catalog is written against: the app's tools and a permission's
 //! read/write split (`GET,HEAD` versus everything else) then govern
 //! statements exactly as they govern HTTP calls, with no new policy concept.
 
@@ -24,7 +24,7 @@ pub enum StatementClass {
 
 impl StatementClass {
     /// The synthetic request this class is judged as: `(method, path)`.
-    /// Reads are `GET`, so a grant's "reads only" filter (`GET,HEAD`) admits
+    /// Reads are `GET`, so a permission's "reads only" filter (`GET,HEAD`) admits
     /// them and nothing else; every other class is a non-read method.
     #[must_use]
     pub fn policy_request(self) -> (&'static str, &'static str) {
@@ -99,7 +99,7 @@ mod tests {
         assert!(Read < Write && Write < Schema);
     }
 
-    /// The contract with the grants compiler: reads ride `GET`, which a
+    /// The contract with the permissions compiler: reads ride `GET`, which a
     /// "reads only" filter admits, and nothing else does.
     #[test]
     fn only_reads_are_read_methods_and_every_class_is_its_own_request() {

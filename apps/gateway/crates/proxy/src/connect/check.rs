@@ -1,7 +1,7 @@
 //! What the gateway would decide for a request, with nothing sent.
 //!
 //! [`check`] walks the steps a real request walks: the destination guard,
-//! the agent's rules, which stored secret and which app connection would
+//! the session's rules, which stored secret and which app connection would
 //! serve, then the policy decision. It stops before anything is read or
 //! spent:
 //!
@@ -25,7 +25,7 @@
 use tracing::warn;
 
 use cache::CacheStore;
-use common::item_ref::ItemRef;
+use common::service_ref::ServiceRef;
 use context::hooks::{Admit, UsageMeter};
 use context::ProxyContext;
 use inject::secret_inject;
@@ -42,20 +42,24 @@ use super::{
 pub struct CheckRequest<'a> {
     pub method: &'a str,
     pub url: &'a str,
+    /// The service the request would name, as its `x-onecli-service-id`
+    /// header or a `service-<id>` proxy user does: where more than one of
+    /// the session's services could serve it, the check uses that one.
+    pub service_id: Option<&'a str>,
 }
 
 /// What would happen to the request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckDecision {
-    /// It would be sent, with a credential of the agent's.
+    /// It would be sent, with a credential of the session's.
     Allowed,
-    /// A rule of the agent's, or a gateway rule, refuses it.
+    /// A rule of the session's vault, or a gateway rule, refuses it.
     Blocked,
     /// It would be held for a person.
     NeedsApproval,
     /// Nothing refuses it, and nothing the agent may use serves it: it
     /// would be sent with no credential.
-    NoItem,
+    NoService,
     /// The destination is not one the gateway sends to.
     DestinationRefused,
 }
@@ -67,13 +71,13 @@ impl CheckDecision {
             Self::Allowed => "allowed",
             Self::Blocked => "blocked",
             Self::NeedsApproval => "needs_approval",
-            Self::NoItem => "no_item",
+            Self::NoService => "no_service",
             Self::DestinationRefused => "destination_refused",
         }
     }
 }
 
-/// The rule that decided. `id` is set for a rule of the agent's own vault
+/// The rule that decided. `id` is set for a rule of the session's own vault
 /// only, as on a held request's row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckRule {
@@ -81,7 +85,7 @@ pub struct CheckRule {
     pub name: String,
 }
 
-/// What an answer says of the rule that decided. A rule of the agent's own
+/// What an answer says of the rule that decided. A rule of the session's own
 /// vault is named, with its id. A rule set above the vault is named only
 /// when it blocks, as the refusal of the real request names it, and never
 /// with its id.
@@ -100,30 +104,30 @@ fn rule_shown(matched: Option<policy::MatchedRule>, blocks: bool) -> Option<Chec
     }
 }
 
-/// How many checks one agent may ask for in a window.
+/// How many checks one session may ask for in a window.
 pub const CHECKS_PER_WINDOW: u64 = 30;
 pub const CHECK_WINDOW_SECS: u64 = 60;
-/// Where the count of an agent's checks is kept. No rule's rate counter
+/// Where the count of a session's checks is kept. No rule's rate counter
 /// and no stored decision has a key that starts this way.
 const BUDGET_KEY_PREFIX: &str = "check-budget:";
 
-/// Count one check against the agent's own budget of checks, and say how
+/// Count one check against the session's own budget of checks, and say how
 /// long to wait when it is spent. A check costs database reads and no
-/// request of the agent's is counted by it, so it has a budget of its own.
+/// request of the session's is counted by it, so it has a budget of its own.
 /// This count is the one thing kept for a check: its key holds ids only,
 /// and no request and no check is decided from it. A store that cannot
 /// count lets the check through, as a rule's rate limit does.
 pub async fn budget_spent(
     cache: &dyn CacheStore,
     organization_id: &str,
-    agent_id: &str,
+    session_id: &str,
 ) -> Option<u64> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
     let window = now / CHECK_WINDOW_SECS;
-    let key = format!("{BUDGET_KEY_PREFIX}{organization_id}:{agent_id}:{window}");
+    let key = format!("{BUDGET_KEY_PREFIX}{organization_id}:{session_id}:{window}");
     match cache.incr(&key, CHECK_WINDOW_SECS).await {
         Some(count) if count > CHECKS_PER_WINDOW => Some(
             ((window + 1) * CHECK_WINDOW_SECS)
@@ -138,13 +142,38 @@ pub async fn budget_spent(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckAnswer {
     pub decision: CheckDecision,
-    /// The item whose credential the request would carry.
-    pub item: Option<ItemRef>,
+    /// The service whose credential the request would carry.
+    pub service: Option<ServiceRef>,
     pub rule: Option<CheckRule>,
     pub reason: String,
-    /// Set when the usage meter refuses: the code a real request would be
-    /// answered with, as the meter gave it.
+    /// Set when the usage meter refuses (the code as the meter gave it),
+    /// when the vault has a service for the host that gives the session
+    /// nothing (`not_in_session`, `permission_not_set`, `permission_never`),
+    /// or when the request names a service the session has none of for it
+    /// (`service_not_found`): the code a real request would be answered with.
     pub code: Option<String>,
+    /// The link a person opens to fix what the answer says: the same link
+    /// the real request's error carries ([`crate::links`]). `None` when
+    /// nothing is for a person to do.
+    pub url: Option<String>,
+    /// The app the request is for, when known.
+    pub app: Option<CheckApp>,
+}
+
+/// The app an answer is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckApp {
+    pub id: String,
+    pub name: String,
+}
+
+impl CheckApp {
+    fn of(provider: Option<&str>, hostname: &str, path: &str) -> Option<Self> {
+        crate::links::app_for(provider, hostname, path).map(|(id, name)| Self {
+            id: id.to_string(),
+            name: name.to_string(),
+        })
+    }
 }
 
 /// Why there is no answer.
@@ -157,13 +186,21 @@ pub enum CheckFailure {
     Undecided(&'static str),
 }
 
-const RULES_UNREADABLE: &str = "The agent's rules could not be read.";
-const ITEMS_UNREADABLE: &str = "The agent's items could not be read.";
+const RULES_UNREADABLE: &str = "This agent session's rules could not be read.";
+const SERVICES_UNREADABLE: &str = "The agent session's services could not be read.";
 const MORE_THAN_ONE: &str =
-    "More than one of the agent's items serves this request, and the request names none.";
+    "More than one of the agent session's services serves this request, and the request names none.";
 const NEEDS_THE_CREDENTIAL: &str =
-    "Which item serves this request can only be told with the item's credential, which a check never reads.";
-const BROKEN_LINK: &str = "The agent's link to its vault is broken.";
+    "Which service serves this request can only be told with the service's credential, which a check never reads.";
+const BROKEN_LINK: &str = "This agent session's link to its vault is broken.";
+/// Said when the request names a service the session has none of for it.
+const SERVICE_NOT_FOUND: &str = "The service this request names is not one of this agent session's services for this host. The request would be refused.";
+/// Said when the session includes a service for the request and the vault
+/// has set no permission for it.
+const PERMISSION_NOT_SET: &str = "This agent session includes a service for this host, but what agents may do with it is not set. Ask your person to set it. The request would be sent with no credential.";
+/// Said when the session includes a service for the request and the vault
+/// has the whole service at never. Not "blocked": the request would go out.
+const PERMISSION_NEVER: &str = "This agent session includes a service for this host, but this vault is set to never give it to agents. Only your person can change that. The request would be sent with no credential.";
 /// Said when the meter refuses with a body that carries no words.
 const METER_REFUSES: &str = "A usage limit refuses this request.";
 
@@ -206,6 +243,7 @@ impl CacheStore for NoStore {
     async fn set_raw(&self, _key: &str, _value: &str, _ttl_secs: u64) {}
     async fn del(&self, _key: &str) {}
     async fn del_by_prefix(&self, _prefix: &str) {}
+    async fn del_by_parts(&self, _head: &str, _part: &str) {}
     async fn incr(&self, _key: &str, _ttl_secs: u64) -> Option<u64> {
         None
     }
@@ -218,12 +256,12 @@ impl CacheStore for NoStore {
 /// module text for what it never does.
 pub async fn check(
     engine: &PolicyEngine,
-    agent: &db::AgentRow,
+    session: &db::SessionRow,
     request: &CheckRequest<'_>,
 ) -> Result<CheckAnswer, CheckFailure> {
     check_with(
         engine,
-        agent,
+        session,
         request,
         &NoStore,
         context::hooks::usage_meter(),
@@ -231,13 +269,24 @@ pub async fn check(
     .await
 }
 
+/// A request that names a service the session has none of for it: the
+/// real request is refused with `service_not_found`.
+fn service_not_found() -> CheckAnswer {
+    CheckAnswer {
+        code: Some(crate::response::ERROR_SERVICE_NOT_FOUND.to_string()),
+        ..answer(CheckDecision::Blocked, SERVICE_NOT_FOUND)
+    }
+}
+
 fn answer(decision: CheckDecision, reason: impl Into<String>) -> CheckAnswer {
     CheckAnswer {
         decision,
-        item: None,
+        service: None,
         rule: None,
         reason: reason.into(),
         code: None,
+        url: None,
+        app: None,
     }
 }
 
@@ -246,12 +295,12 @@ fn answer(decision: CheckDecision, reason: impl Into<String>) -> CheckAnswer {
 /// the store and to choose what the meter says.
 async fn check_with(
     engine: &PolicyEngine,
-    agent: &db::AgentRow,
+    session: &db::SessionRow,
     request: &CheckRequest<'_>,
     cache: &dyn CacheStore,
     meter: &dyn UsageMeter,
 ) -> Result<CheckAnswer, CheckFailure> {
-    let url = reqwest::Url::parse(request.url).map_err(|_| CheckFailure::InvalidUrl)?;
+    let url = inject::settled_path::settled_url(request.url).ok_or(CheckFailure::InvalidUrl)?;
     let scheme = url.scheme();
     if scheme != "http" && scheme != "https" {
         return Err(CheckFailure::InvalidUrl);
@@ -259,11 +308,38 @@ async fn check_with(
     let Some(hostname) = url.host_str() else {
         return Err(CheckFailure::InvalidUrl);
     };
-    let method = request.method.to_ascii_uppercase();
     let path = match url.query() {
         Some(query) => format!("{}?{query}", url.path()),
         None => url.path().to_string(),
     };
+    let mut answer = decide(
+        engine, session, request, &url, hostname, &path, cache, meter,
+    )
+    .await?;
+    // An answer about a service names that service's app. Any other names
+    // the app that owns the request's host, when one does.
+    if answer.app.is_none() {
+        answer.app = CheckApp::of(None, hostname, &path);
+    }
+    Ok(answer)
+}
+
+/// The steps of [`check_with`], on the parsed request.
+#[allow(clippy::too_many_arguments)]
+async fn decide(
+    engine: &PolicyEngine,
+    session: &db::SessionRow,
+    request: &CheckRequest<'_>,
+    url: &reqwest::Url,
+    hostname: &str,
+    path: &str,
+    cache: &dyn CacheStore,
+    meter: &dyn UsageMeter,
+) -> Result<CheckAnswer, CheckFailure> {
+    let scheme = url.scheme();
+    let path = path.to_string();
+    let method = request.method.to_ascii_uppercase();
+    let vault_id = Some(session.workspace_id.as_str());
 
     // The destination guard, on the address alone. No name is looked up.
     if crate::egress::check_url(crate::egress::policy(), url.as_str()).is_err() {
@@ -272,56 +348,83 @@ async fn check_with(
             "The gateway does not send to this address.",
         ));
     }
+    if inject::settled_path::hides_dot_segment(&path) {
+        return Ok(CheckAnswer {
+            code: Some(crate::response::ERROR_UNCLEAR_PATH.to_string()),
+            ..answer(
+                CheckDecision::Blocked,
+                crate::response::unclear_path_words(
+                    &method,
+                    path.split('?').next().unwrap_or(&path),
+                ),
+            )
+        });
+    }
 
     // The rules and the selection, as a real request resolves them, read
     // from the database every time.
-    let profile_id = match agent.access() {
-        db::AgentAccess::Profile(id) => id,
-        db::AgentAccess::Broken(_) => return Err(CheckFailure::Undecided(BROKEN_LINK)),
+    let profile_id = match session.access() {
+        db::SessionAccess::Profile(id) => id,
+        db::SessionAccess::Broken(_) => return Err(CheckFailure::Undecided(BROKEN_LINK)),
     };
     let rules_v2 = policy_engine::load_connect_v2(
         &engine.pool,
-        &agent.organization_id,
-        &agent.workspace_id,
+        &session.organization_id,
+        &session.workspace_id,
         Some(profile_id.as_str()),
     )
     .await
     .map_err(|e| {
-        warn!(agent_id = %agent.id, error = %e, "check: the rules could not be read");
+        warn!(session_id = %session.id, error = %e, "check: the rules could not be read");
         CheckFailure::Undecided(RULES_UNREADABLE)
     })?;
-    let selection =
-        policy_engine::derive_inject_selection(&rules_v2, context::hooks::request_scope());
     let unreadable = |e: super::ConnectError| {
-        warn!(agent_id = %agent.id, error = ?e, "check: the items could not be read");
-        CheckFailure::Undecided(ITEMS_UNREADABLE)
+        warn!(session_id = %session.id, error = ?e, "check: the services could not be read");
+        CheckFailure::Undecided(SERVICES_UNREADABLE)
     };
-
-    // The secrets: the same rows, the same one per provider, the same rule
-    // shape, with an empty value where the real build puts the secret's.
-    let secrets = engine
-        .select_secrets_for_host(agent, hostname, &selection)
+    let selection = super::session_selection(engine, session, &rules_v2)
         .await
         .map_err(unreadable)?;
-    let secret_rules: Vec<InjectionRule> = secret_inject::one_credential_per_llm_provider(&secrets)
-        .into_iter()
-        .map(|secret| secret_injection_rule(secret, ""))
+
+    // The secrets: the same rows, the same LLM keys, the same rule shape,
+    // with an empty value where the real build puts the secret's.
+    let secrets = engine
+        .select_secrets_for_host(session, hostname, &selection)
+        .await
+        .map_err(unreadable)?;
+    let secret_rules: Vec<InjectionRule> = secrets
+        .iter()
+        .map(|secret| secret_injection_rule(secret, "", secret_inject::llm_key(secret, &secrets)))
         .collect();
     let app_connections = engine
-        .resolve_app_connections(agent, hostname, &selection)
+        .resolve_app_connections(session, hostname, &selection)
         .await
         .map_err(unreadable)?;
-    let secret_rules = match super::select_secret_rules(
+    // A pin that names nothing here is refused before anything is chosen,
+    // whatever else could serve the call, as a real request is.
+    if super::unknown_pin_choices(
+        request.service_id,
+        &secret_rules,
+        &app_connections,
+        hostname,
+    )
+    .is_some()
+    {
+        return Ok(service_not_found());
+    }
+    // No key rests for a check, which reads no cache: it answers for the
+    // key ranked first.
+    let (secret_rules, app_pin) = match super::select_secret_rules(
         secret_rules,
         &app_connections,
         hostname,
         Some(&path),
-        None,
+        request.service_id,
+        &inject::llm_choice::Rests::new(),
     ) {
-        SecretSelection::Rules { rules, .. } => rules,
-        SecretSelection::Ambiguous(_) | SecretSelection::NotFound(_) => {
-            return Err(CheckFailure::Undecided(MORE_THAN_ONE));
-        }
+        SecretSelection::Rules { rules, app_pin, .. } => (rules, app_pin),
+        SecretSelection::Ambiguous(_) => return Err(CheckFailure::Undecided(MORE_THAN_ONE)),
+        SecretSelection::NotFound(_) => return Ok(service_not_found()),
     };
 
     // The app connection that serves, chosen as a real request chooses it.
@@ -334,9 +437,9 @@ async fn check_with(
                 &app_connections,
                 hostname,
                 Some(&path),
-                None,
-                &agent.organization_id,
-                &agent.workspace_id,
+                app_pin.as_deref(),
+                &session.organization_id,
+                &session.workspace_id,
                 cache,
                 AppResolve(AppResolveKind::Preview),
             )
@@ -353,10 +456,10 @@ async fn check_with(
             Ok(AppConnectionResult::NoConnections) => {}
             // A real request goes on with its secret rules alone here.
             Ok(_) | Err(_) if secrets_serve => {}
+            Ok(AppConnectionResult::NotFound { .. }) => return Ok(service_not_found()),
             Ok(
                 AppConnectionResult::Ambiguous { .. }
-                | AppConnectionResult::MultipleProviders { .. }
-                | AppConnectionResult::NotFound { .. },
+                | AppConnectionResult::MultipleProviders { .. },
             ) => return Err(CheckFailure::Undecided(MORE_THAN_ONE)),
             Ok(_) | Err(_) => return Err(CheckFailure::Undecided(NEEDS_THE_CREDENTIAL)),
         }
@@ -370,20 +473,20 @@ async fn check_with(
     if reaches_nothing {
         return Ok(answer(
             CheckDecision::Blocked,
-            "This request is outside what the agent's connection may reach.",
+            "This request is outside what this agent session's service may reach.",
         ));
     }
 
     let rules = inject::merge_injection_rules(app_rules, secret_rules);
     let has_injections = !rules.is_empty();
 
-    let reachable = super::reachable_apps(engine, agent).await;
+    let reachable = super::reachable_apps(engine, session).await;
     if let Some(provider) =
         context::hooks::app_access().refused_provider(hostname, &path, &reachable)
     {
         return Ok(answer(
             CheckDecision::Blocked,
-            format!("The \"{provider}\" app is not available to this agent's vault."),
+            format!("The \"{provider}\" app is not available to this agent session's vault."),
         ));
     }
 
@@ -395,13 +498,12 @@ async fn check_with(
     }
 
     let ctx = ProxyContext {
-        workspace_id: Some(agent.workspace_id.clone()),
-        organization_id: Some(agent.organization_id.clone()),
-        agent_id: Some(agent.id.clone()),
-        agent_name: None,
-        agent_identifier: None,
-        agent_token: String::new(),
-        vault_id: None,
+        workspace_id: Some(session.workspace_id.clone()),
+        organization_id: Some(session.organization_id.clone()),
+        session_id: Some(session.id.clone()),
+        session_name: None,
+        session_token: String::new(),
+        unclaimed_until_ms: session.unclaimed_until_ms,
     };
     let (decision, matched) = policy_engine::preview(
         &ctx,
@@ -416,12 +518,35 @@ async fn check_with(
     );
     let rule = rule_shown(matched, matches!(decision, PreviewDecision::Blocked { .. }));
 
-    // The item whose rule applies on this path, as the request log names it.
+    // The service whose rule applies on this path, as the request log names it.
     let mut scratch_headers = hyper::HeaderMap::new();
     let mut scratch_path = path.clone();
-    let (_, items) =
+    let (injection_count, services) =
         inject::apply_injections_tracked(&mut scratch_headers, &mut scratch_path, &rules);
-    let item = items.into_iter().next();
+    let service = services.into_iter().next();
+
+    // An unclaimed account's request that would carry no credential is
+    // refused where a real one is (`crate::unclaimed`): after a rule's
+    // block, before anything can hold it. Its hourly count is a counter, and
+    // a check moves none.
+    let blocked = matches!(
+        decision,
+        PreviewDecision::Blocked { .. } | PreviewDecision::BlockedByDefault
+    );
+    if let Some(unclaimed_until_ms) = session
+        .unclaimed_until_ms
+        .filter(|_| injection_count == 0 && !blocked)
+    {
+        return Ok(CheckAnswer {
+            decision: CheckDecision::Blocked,
+            service: None,
+            rule: None,
+            reason: crate::response::claim_required_message(hostname, &path, unclaimed_until_ms),
+            code: Some(crate::response::ERROR_CLAIM_REQUIRED.to_string()),
+            url: None,
+            app: None,
+        });
+    }
 
     let (decision, reason) = match decision {
         PreviewDecision::Blocked { rule_name } => (
@@ -440,14 +565,71 @@ async fn check_with(
             CheckDecision::NeedsApproval,
             "A rule holds this request for a person's approval.".to_string(),
         ),
-        PreviewDecision::Allow | PreviewDecision::AllowWithinLimit { .. } if item.is_none() => (
-            CheckDecision::NoItem,
-            "No item of the agent's serves this host and path. The request would be sent with no credential."
-                .to_string(),
-        ),
+        PreviewDecision::Allow | PreviewDecision::AllowWithinLimit { .. } if service.is_none() => {
+            // The vault may still have a service for it that gives this
+            // session nothing: one the session does not include (the answer
+            // names it, so the agent can ask), or one it includes whose
+            // permission withholds it (the answer names it, so a person
+            // sets it).
+            let unused = engine
+                .unused(session, hostname, &selection, &rules_v2)
+                .await
+                .map_err(unreadable)?;
+            let unlisted = match unused.not_in_session {
+                Some(super::OutOfSession::Secret(id)) => Some((ServiceRef::secret(id), None)),
+                Some(super::OutOfSession::AppConnections(apps)) => {
+                    super::unlisted_app_for(&apps, hostname, &path).map(|app| {
+                        (
+                            ServiceRef::app_connection(&app.service_id),
+                            CheckApp::of(Some(&app.provider), hostname, &path),
+                        )
+                    })
+                }
+                None => None,
+            };
+            if let Some((service, app)) = unlisted {
+                return Ok(CheckAnswer {
+                    decision: CheckDecision::NoService,
+                    reason: "The vault has a service for this host, but this agent session does not include it. A person can add it on the session's page. The request would be sent with no credential.".to_string(),
+                    service: Some(service),
+                    rule,
+                    code: Some(crate::response::ERROR_NOT_IN_SESSION.to_string()),
+                    url: Some(crate::links::session(Some(&session.id), vault_id)),
+                    app,
+                });
+            }
+            let withheld = super::withheld_for(&unused.withheld, hostname, &path);
+            return Ok(match withheld {
+                Some(withheld) => CheckAnswer {
+                    decision: CheckDecision::NoService,
+                    reason: match withheld.why {
+                        super::Withholding::NotSet => PERMISSION_NOT_SET,
+                        super::Withholding::Never => PERMISSION_NEVER,
+                    }
+                    .to_string(),
+                    service: Some(match withheld.provider {
+                        Some(_) => ServiceRef::app_connection(&withheld.service_id),
+                        None => ServiceRef::secret(withheld.service_id.clone()),
+                    }),
+                    rule,
+                    code: Some(crate::response::withheld_code(withheld.why).to_string()),
+                    url: Some(crate::links::service(&withheld.service_id, vault_id)),
+                    app: CheckApp::of(withheld.provider.as_deref(), hostname, &path),
+                },
+                None => CheckAnswer {
+                    decision: CheckDecision::NoService,
+                    service: None,
+                    rule,
+                    reason: "No service of this agent session serves this host and path. The request would be sent with no credential.".to_string(),
+                    code: None,
+                    url: Some(crate::links::add(hostname, &path, vault_id)),
+                    app: None,
+                },
+            });
+        }
         PreviewDecision::Allow => (
             CheckDecision::Allowed,
-            "The agent's rules allow this request. A rule that reads the request's body was judged without one."
+            "This agent session's rules allow this request. A rule that reads the request's body was judged without one."
                 .to_string(),
         ),
         PreviewDecision::AllowWithinLimit { limit, window, .. } => {
@@ -455,10 +637,16 @@ async fn check_with(
                 Some(rule) => format!("The rule \"{}\"", rule.name),
                 None => "A rule".to_string(),
             };
+            // "once per hour", "30 times per minute": never "1 times a hour".
+            let times = if limit == 1 {
+                "once".to_string()
+            } else {
+                format!("{limit} times")
+            };
             (
                 CheckDecision::Allowed,
                 format!(
-                    "{named} allows this request up to {limit} times a {window}. A check does not count, so it cannot tell whether that limit is used up."
+                    "{named} allows this request up to {times} per {window}. A check does not count, so it cannot tell whether that limit is used up."
                 ),
             )
         }
@@ -470,31 +658,39 @@ async fn check_with(
     // a person first and meets the meter after. Asking reads and counts
     // nothing, and the meter is never told of a call here.
     if decision == CheckDecision::Allowed {
-        let plan = super::usage_tier(meter, agent).await;
+        let plan = super::usage_tier(meter, session).await;
         if let Admit::Refuse(refusal) = meter.admit(&ctx, hostname, &plan).await {
             let (code, reason) = refusal_words(refusal).await;
             return Ok(CheckAnswer {
                 decision: CheckDecision::Blocked,
-                item: None,
+                service: None,
                 rule: None,
                 reason,
                 code,
+                url: None,
+                app: None,
             });
         }
     }
 
+    // A block by a rule links the session's page, as the real refusal does.
+    let url = (decision == CheckDecision::Blocked)
+        .then(|| crate::links::policy(Some(&session.id), vault_id));
+    // The app of the connection that would serve, when one would.
+    let app = serving_connection
+        .as_deref()
+        .and_then(|id| app_connections.iter().find(|c| c.id == id))
+        .and_then(|c| CheckApp::of(Some(&c.provider), hostname, &path));
     Ok(CheckAnswer {
         decision,
-        item,
+        service,
         rule,
         reason,
         code: None,
+        url,
+        app,
     })
 }
-
-/// The agent row the tests seed, in a test-only file.
-#[cfg(test)]
-mod seed_test;
 
 /// Against REAL PostgreSQL, gated on `GATEWAY_TEST_DATABASE_URL` like the
 /// other gateway database tests:
@@ -506,9 +702,11 @@ mod tests {
 
     use sqlx::PgPool;
 
-    use super::seed_test::agent_row;
     use super::*;
-    use crate::test_support::{org, test_pool, workspace};
+    use crate::test_support::{
+        lists, org, reset_sessions, session_row, test_pool, vault_profile, vault_profile_id,
+        workspace, Listed,
+    };
 
     const HOST: &str = "api.check.test";
     const GATED_HOST: &str = "acme.my.salesforce.com";
@@ -544,6 +742,9 @@ mod tests {
         async fn del_by_prefix(&self, _prefix: &str) {
             self.touch();
         }
+        async fn del_by_parts(&self, _head: &str, _part: &str) {
+            self.touch();
+        }
         async fn incr(&self, key: &str, _ttl_secs: u64) -> Option<u64> {
             self.touch();
             self.counted.lock().unwrap().push(key.to_string());
@@ -556,13 +757,12 @@ mod tests {
     }
 
     async fn reset(pool: &PgPool, prefix: &str) {
+        reset_sessions(pool, prefix).await;
         let like = format!("{prefix}%");
         for sql in [
             "DELETE FROM policy_rule_targets WHERE rule_id LIKE $1",
             "DELETE FROM policy_rule_identities WHERE rule_id LIKE $1",
             "DELETE FROM policy_rules WHERE id LIKE $1",
-            "DELETE FROM access_profile_agents WHERE agent_id LIKE $1",
-            "DELETE FROM agents WHERE id LIKE $1",
             "DELETE FROM secrets WHERE id LIKE $1",
             "DELETE FROM app_connections WHERE id LIKE $1",
             "DELETE FROM access_profile_vaults WHERE vault_id LIKE $1",
@@ -574,38 +774,13 @@ mod tests {
         }
     }
 
-    /// A vault with its profile and one agent on it.
-    async fn vault_with_agent(pool: &PgPool, org_id: &str, vault: &str, agent: &str) -> String {
+    /// A vault with its profile and one session on it, which lists nothing
+    /// yet. Returns the profile's id.
+    async fn vault_with_session(pool: &PgPool, org_id: &str, vault: &str, session: &str) -> String {
         workspace(pool, vault, org_id).await;
-        let profile = format!("{vault}-profile");
-        sqlx::query("INSERT INTO access_profiles (id, organization_id) VALUES ($1, $2)")
-            .bind(&profile)
-            .bind(org_id)
-            .execute(pool)
-            .await
-            .unwrap();
-        sqlx::query(
-            "INSERT INTO access_profile_vaults (access_profile_id, vault_id, organization_id)
-             VALUES ($1, $2, $3)",
-        )
-        .bind(&profile)
-        .bind(vault)
-        .bind(org_id)
-        .execute(pool)
-        .await
-        .unwrap();
-        agent_row(pool, vault, agent).await;
-        sqlx::query(
-            "INSERT INTO access_profile_agents (agent_id, access_profile_id, organization_id)
-             VALUES ($1, $2, $3)",
-        )
-        .bind(agent)
-        .bind(&profile)
-        .bind(org_id)
-        .execute(pool)
-        .await
-        .unwrap();
-        profile
+        vault_profile(pool, vault, org_id).await;
+        session_row(pool, session, vault, org_id).await;
+        vault_profile_id(vault)
     }
 
     /// A generic secret of `vault` on `HOST`, holding `stored` as it is.
@@ -697,11 +872,11 @@ mod tests {
     struct World {
         engine: PolicyEngine,
         org: String,
-        agent: db::AgentRow,
+        session: db::SessionRow,
         secret: String,
     }
 
-    /// One organization, one vault, one agent, one secret on `HOST` that a
+    /// One organization, one vault, one session, one secret on `HOST` that a
     /// rule lets the agent use, and three more rules by path: a block, an
     /// approval and a rate limit.
     async fn world(prefix: &str, stored: Option<&str>) -> Option<World> {
@@ -709,14 +884,15 @@ mod tests {
         reset(&pool, prefix).await;
         let engine = PolicyEngine::test_with_pool(pool.clone(), std::time::Duration::from_secs(1));
         let id = |s: &str| format!("{prefix}{s}");
-        let (o, vault, agent_id, secret_id) = (id("org"), id("v"), id("agent"), id("secret"));
+        let (o, vault, session_id, secret_id) = (id("org"), id("v"), id("session"), id("secret"));
         org(&pool, &o).await;
-        let profile = vault_with_agent(&pool, &o, &vault, &agent_id).await;
+        let profile = vault_with_session(&pool, &o, &vault, &session_id).await;
         let value = match stored {
             Some(stored) => stored.to_string(),
             None => sealed(&engine, &o, &secret_id).await,
         };
         secret(&pool, &secret_id, &vault, &value).await;
+        lists(&pool, &session_id, &o, Listed::Secret(&secret_id)).await;
         let base = |rule_id: &'static str| (id(rule_id), vault.clone(), profile.clone());
         let (rid, v, p) = base("r-secret");
         rule(
@@ -754,50 +930,58 @@ mod tests {
             )
             .await;
         }
-        let agent = db::find_agent_by_id_in_organization(&pool, &o, &agent_id)
+        let session = db::find_session_by_id_in_organization(&pool, &o, &session_id)
             .await
             .unwrap()
-            .expect("the agent, by id in its organization");
+            .expect("the session, by id in its organization");
         Some(World {
             engine,
             org: o,
-            agent,
+            session,
             secret: secret_id,
         })
     }
 
     async fn ask(world: &World, method: &str, url: &str) -> Result<CheckAnswer, CheckFailure> {
-        check(&world.engine, &world.agent, &CheckRequest { method, url }).await
+        check(
+            &world.engine,
+            &world.session,
+            &CheckRequest {
+                method,
+                url,
+                service_id: None,
+            },
+        )
+        .await
     }
 
-    /// What a real request to `path` on `HOST` would get: the item its
+    /// What a real request to `path` on `HOST` would get: the service its
     /// credential comes from, and the live decision. The decision counts
     /// against `cache`, as a real request does.
     async fn real(
         world: &World,
         path: &str,
         cache: &dyn CacheStore,
-    ) -> (Option<ItemRef>, policy::PolicyDecision) {
+    ) -> (Option<ServiceRef>, policy::PolicyDecision) {
         let resolved = world
             .engine
-            .resolve_uncached(&world.agent, HOST)
+            .resolve_naming(&world.session, HOST, &[])
             .await
             .expect("the real resolve");
         let mut headers = hyper::HeaderMap::new();
         let mut sent_path = path.to_string();
-        let (_, items) = inject::apply_injections_tracked(
+        let (_, services) = inject::apply_injections_tracked(
             &mut headers,
             &mut sent_path,
             &resolved.injection_rules,
         );
         let ctx = ProxyContext {
-            workspace_id: Some(world.agent.workspace_id.clone()),
-            organization_id: Some(world.agent.organization_id.clone()),
-            agent_id: Some(world.agent.id.clone()),
-            agent_name: None,
-            agent_identifier: None,
-            agent_token: String::new(),
-            vault_id: None,
+            workspace_id: Some(world.session.workspace_id.clone()),
+            organization_id: Some(world.session.organization_id.clone()),
+            session_id: Some(world.session.id.clone()),
+            session_name: None,
+            session_token: String::new(),
+            unclaimed_until_ms: None,
         };
         let (decision, _) = policy_engine::evaluate(
             &ctx,
@@ -813,31 +997,41 @@ mod tests {
             &resolved.policy_rules_v2,
         )
         .await;
-        (items.into_iter().next(), decision)
+        (services.into_iter().next(), decision)
     }
 
-    /// Every decision word, and the item and rule each names.
+    /// Every decision word, and the service and rule each names.
     #[tokio::test]
     async fn check_pg_answers_each_decision() {
         let Some(world) = world("gwchk-d-", None).await else {
             return;
         };
         let url = |path: &str| format!("https://{HOST}{path}");
-        let item = Some(ItemRef::secret(&world.secret));
+        let service = Some(ServiceRef::secret(&world.secret));
 
         let allowed = ask(&world, "GET", &url("/v1/things")).await.unwrap();
         assert_eq!(allowed.decision, CheckDecision::Allowed);
-        assert_eq!(allowed.item, item);
+        assert_eq!(allowed.service, service);
         // The vault's own rule is named, with its id.
         let rule = allowed.rule.expect("the rule that allowed it");
         assert_eq!(rule.name, "gwchk-d-r-secret");
         assert!(rule.id.is_some());
+        // Nothing for a person to do, and a host no app owns.
+        assert_eq!(allowed.url, None);
+        assert_eq!(allowed.app, None);
+        let vault = &world.session.workspace_id;
+        let base = context::dashboard_url();
 
         let blocked = ask(&world, "GET", &url("/blocked/x")).await.unwrap();
         assert_eq!(blocked.decision, CheckDecision::Blocked);
         assert_eq!(
             blocked.rule.map(|r| r.name),
             Some(format!("{}r-block", "gwchk-d-"))
+        );
+        // The session's page, as the real refusal links it.
+        assert_eq!(
+            blocked.url,
+            Some(format!("{base}/v/{vault}?session={}", world.session.id))
         );
 
         let held = ask(&world, "POST", &url("/ask/x")).await.unwrap();
@@ -847,17 +1041,36 @@ mod tests {
         let limited = ask(&world, "get", &url("/limited/x")).await.unwrap();
         assert_eq!(limited.decision, CheckDecision::Allowed);
         assert!(
-            limited.reason.contains("1 times a minute"),
+            limited.reason.contains("up to once per minute"),
             "{}",
             limited.reason
         );
 
-        // A host nothing of the agent's serves.
+        // A host nothing of the session's serves.
         let none = ask(&world, "GET", "https://api.elsewhere.test/v1")
             .await
             .unwrap();
-        assert_eq!(none.decision, CheckDecision::NoItem);
-        assert_eq!(none.item, None);
+        assert_eq!(none.decision, CheckDecision::NoService);
+        assert_eq!(none.service, None);
+        assert_eq!(
+            none.url,
+            Some(format!("{base}/v/{vault}?add=api.elsewhere.test"))
+        );
+
+        // A known app's host: the answer names the app and links its
+        // connect flow, the link the real request's `no_service` carries.
+        let app = ask(&world, "POST", "https://api.resend.com/emails")
+            .await
+            .unwrap();
+        assert_eq!(app.decision, CheckDecision::NoService);
+        assert_eq!(
+            app.app,
+            Some(CheckApp {
+                id: "resend".to_string(),
+                name: "Resend".to_string()
+            })
+        );
+        assert_eq!(app.url, Some(format!("{base}/v/{vault}?add=resend")));
 
         let refused = ask(&world, "GET", "https://10.0.0.1/v1").await.unwrap();
         assert_eq!(refused.decision, CheckDecision::DestinationRefused);
@@ -869,6 +1082,215 @@ mod tests {
                 "{url}"
             );
         }
+    }
+
+    /// With two of the session's services on one host, the check names the
+    /// one the request would name, as the real request's pin does. A pin
+    /// naming none of them is refused, as the real request is, even where
+    /// one service alone would serve the call.
+    #[tokio::test]
+    async fn check_pg_uses_the_service_the_request_names() {
+        let prefix = "gwchk-pin-";
+        let Some(world) = world(prefix, None).await else {
+            return;
+        };
+        let url = format!("https://{HOST}/v1/things");
+        let pinned = |service_id| CheckRequest {
+            method: "GET",
+            url: &url,
+            service_id,
+        };
+        let refused_as_unknown = |answer: CheckAnswer| {
+            assert_eq!(answer.decision, CheckDecision::Blocked);
+            assert_eq!(
+                answer.code.as_deref(),
+                Some(crate::response::ERROR_SERVICE_NOT_FOUND)
+            );
+            assert_eq!(answer.service, None);
+        };
+
+        refused_as_unknown(
+            check(
+                &world.engine,
+                &world.session,
+                &pinned(Some("no-such-service")),
+            )
+            .await
+            .unwrap(),
+        );
+
+        let pool = &world.engine.pool;
+        let other = format!("{prefix}other");
+        let vault = &world.session.workspace_id;
+        secret(
+            pool,
+            &other,
+            vault,
+            &sealed(&world.engine, &world.org, &other).await,
+        )
+        .await;
+        lists(pool, &world.session.id, &world.org, Listed::Secret(&other)).await;
+        let rule_id = format!("{prefix}r-other");
+        rule(
+            pool,
+            Rule {
+                id: &rule_id,
+                vault,
+                profile: &vault_profile_id(vault),
+                priority: 50,
+                action: "allow",
+                require_approval: false,
+                rate_limit: None,
+                target: ("secret", &[("secret_id", &other)]),
+            },
+        )
+        .await;
+
+        assert_eq!(
+            check(&world.engine, &world.session, &pinned(None)).await,
+            Err(CheckFailure::Undecided(MORE_THAN_ONE))
+        );
+
+        let named = check(&world.engine, &world.session, &pinned(Some(other.as_str())))
+            .await
+            .unwrap();
+        assert_eq!(named.decision, CheckDecision::Allowed);
+        assert_eq!(named.service, Some(ServiceRef::secret(&other)));
+
+        refused_as_unknown(
+            check(
+                &world.engine,
+                &world.session,
+                &pinned(Some("no-such-service")),
+            )
+            .await
+            .unwrap(),
+        );
+    }
+
+    /// A session's two Anthropic keys on one host: a request naming none is
+    /// checked against the default (the lower id), and one naming the other
+    /// against that key, its service and its own permission. The keys are
+    /// on a host of their own, away from the world's generic secret.
+    #[tokio::test]
+    async fn check_pg_names_the_llm_key_the_request_names() {
+        let prefix = "gwchk-llm-";
+        let Some(world) = world(prefix, None).await else {
+            return;
+        };
+        let host = "api.llm-check.test";
+        let pool = &world.engine.pool;
+        let vault = &world.session.workspace_id;
+        let (default, asked) = (format!("{prefix}key-a"), format!("{prefix}key-b"));
+        for (key, require_approval) in [(&default, false), (&asked, true)] {
+            sqlx::query(
+                "INSERT INTO secrets
+                   (id, scope, vault_id, name, type, encrypted_value, host_pattern, updated_at)
+                 VALUES ($1, 'workspace', $2, $1, 'anthropic', $3, $4, now())",
+            )
+            .bind(key)
+            .bind(vault)
+            .bind(sealed(&world.engine, &world.org, key).await)
+            .bind(host)
+            .execute(pool)
+            .await
+            .unwrap();
+            lists(pool, &world.session.id, &world.org, Listed::Secret(key)).await;
+            let rule_id = format!("{key}-rule");
+            rule(
+                pool,
+                Rule {
+                    id: &rule_id,
+                    vault,
+                    profile: &vault_profile_id(vault),
+                    priority: 50,
+                    action: "allow",
+                    require_approval,
+                    rate_limit: None,
+                    target: ("secret", &[("secret_id", key)]),
+                },
+            )
+            .await;
+            // A permission governs its own key, never a sibling's on the
+            // host (`policy_engine::evaluate`): what a person's level is.
+            sqlx::query("UPDATE policy_rules SET source = 'permission' WHERE id = $1")
+                .bind(&rule_id)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        let url = format!("https://{host}/v1/messages");
+        let naming = |service_id| CheckRequest {
+            method: "POST",
+            url: &url,
+            service_id,
+        };
+
+        let unnamed = check(&world.engine, &world.session, &naming(None))
+            .await
+            .unwrap();
+        assert_eq!(unnamed.decision, CheckDecision::Allowed);
+        assert_eq!(unnamed.service, Some(ServiceRef::secret(&default)));
+
+        let named = check(&world.engine, &world.session, &naming(Some(asked.as_str())))
+            .await
+            .unwrap();
+        assert_eq!(named.decision, CheckDecision::NeedsApproval);
+        assert_eq!(named.service, Some(ServiceRef::secret(&asked)));
+    }
+
+    /// A session of an unclaimed account: a request that would carry no
+    /// credential is blocked with the code and the words the real one gets.
+    /// One that carries the session's own, and one a rule blocks, are
+    /// answered as for any session.
+    #[tokio::test]
+    async fn check_pg_tells_an_unclaimed_account_to_claim_where_nothing_would_be_added() {
+        let Some(mut world) = world("gwchk-u-", None).await else {
+            return;
+        };
+        // 22 Dec 2026, 10:00 UTC.
+        sqlx::query(
+            "UPDATE organizations SET unclaimed_until = '2026-12-22 10:00:00' WHERE id = $1",
+        )
+        .bind(&world.org)
+        .execute(&world.engine.pool)
+        .await
+        .unwrap();
+        world.session = db::find_session_by_id_in_organization(
+            &world.engine.pool,
+            &world.org,
+            &world.session.id,
+        )
+        .await
+        .unwrap()
+        .expect("the session, now of an unclaimed organization");
+        let url = |path: &str| format!("https://{HOST}{path}");
+
+        let bare = ask(&world, "GET", "https://api.elsewhere.test/v1")
+            .await
+            .unwrap();
+        assert_eq!(bare.decision, CheckDecision::Blocked);
+        assert_eq!(bare.code.as_deref(), Some("claim_required"));
+        assert_eq!(
+            bare.reason,
+            "api.elsewhere.test is not connected yet: this OneCLI account waits for your person to claim it. \
+             It ends on 22 Dec. Run `onecli status` for the link, or send your person the one your sign-up gave you."
+        );
+        assert_eq!((bare.service, bare.rule), (None, None));
+
+        let own = ask(&world, "GET", &url("/v1/things")).await.unwrap();
+        assert_eq!((own.decision, own.code), (CheckDecision::Allowed, None));
+        let held = ask(&world, "POST", &url("/ask/x")).await.unwrap();
+        assert_eq!(
+            (held.decision, held.code),
+            (CheckDecision::NeedsApproval, None)
+        );
+        let blocked = ask(&world, "GET", &url("/blocked/x")).await.unwrap();
+        assert_eq!(
+            (blocked.decision, blocked.code),
+            (CheckDecision::Blocked, None)
+        );
+        assert!(blocked.rule.is_some(), "the rule's own block, named");
     }
 
     /// A usage meter that writes down what it is asked and told, and
@@ -909,17 +1331,21 @@ mod tests {
     impl UsageMeter for DefaultMeter {}
 
     async fn ask_with(world: &World, url: &str, meter: &dyn UsageMeter) -> CheckAnswer {
-        let request = CheckRequest { method: "GET", url };
-        check_with(&world.engine, &world.agent, &request, &NoStore, meter)
+        let request = CheckRequest {
+            method: "GET",
+            url,
+            service_id: None,
+        };
+        check_with(&world.engine, &world.session, &request, &NoStore, meter)
             .await
             .unwrap()
     }
 
     /// The meter is asked where a real request asks it: once for a call
-    /// that would be sent with a credential, under the agent's own
+    /// that would be sent with a credential, under the session's own
     /// organization and the meter's own tier for it (empty for a meter
     /// with no tiers). It is not asked about a request a
-    /// rule blocks, one that would be held, one with no item, or one the
+    /// rule blocks, one that would be held, one with no service, or one the
     /// destination guard refuses. It is never told of a call.
     #[tokio::test]
     async fn check_pg_asks_the_usage_meter_only_for_a_call_that_would_be_sent() {
@@ -942,7 +1368,7 @@ mod tests {
             (url("/ask/x"), CheckDecision::NeedsApproval),
             (
                 "https://api.elsewhere.test/v1".to_string(),
-                CheckDecision::NoItem,
+                CheckDecision::NoService,
             ),
             (
                 "https://10.0.0.1/v1".to_string(),
@@ -957,7 +1383,7 @@ mod tests {
     }
 
     /// A refusal by the meter is the check's answer, in the meter's own
-    /// code and words, and it names no item: none would be used. What
+    /// code and words, and it names no service: none would be used. What
     /// refuses before the meter still answers as itself.
     #[tokio::test]
     async fn check_pg_answers_the_usage_meters_refusal_in_its_own_words() {
@@ -975,10 +1401,12 @@ mod tests {
             refused,
             CheckAnswer {
                 decision: CheckDecision::Blocked,
-                item: None,
+                service: None,
                 rule: None,
                 reason: REFUSAL_WORDS.to_string(),
                 code: Some(REFUSAL_CODE.to_string()),
+                url: None,
+                app: None,
             }
         );
 
@@ -1001,7 +1429,7 @@ mod tests {
         };
         let allowed = ask_with(&world, &format!("https://{HOST}/v1/things"), &DefaultMeter).await;
         assert_eq!(allowed.decision, CheckDecision::Allowed);
-        assert_eq!(allowed.item, Some(ItemRef::secret(&world.secret)));
+        assert_eq!(allowed.service, Some(ServiceRef::secret(&world.secret)));
         assert_eq!(allowed.code, None);
         assert!(allowed.rule.is_some());
     }
@@ -1029,7 +1457,7 @@ mod tests {
         );
     }
 
-    /// The check and a real request name the same item and reach the same
+    /// The check and a real request name the same service and reach the same
     /// decision, for an allowed, a blocked and a held request.
     #[tokio::test]
     async fn check_pg_agrees_with_a_real_request() {
@@ -1039,7 +1467,7 @@ mod tests {
         let cache = cache::in_memory();
         let mut seen = Vec::new();
         for path in ["/v1/things", "/blocked/x", "/ask/x"] {
-            let (real_item, real_decision) = real(&world, path, &*cache).await;
+            let (real_service, real_decision) = real(&world, path, &*cache).await;
             let answer = ask(&world, "GET", &format!("https://{HOST}{path}"))
                 .await
                 .unwrap();
@@ -1049,8 +1477,12 @@ mod tests {
                 _ => CheckDecision::Blocked,
             };
             assert_eq!(answer.decision, real_word, "{path}");
-            assert_eq!(answer.item, real_item, "{path}: the item");
-            assert_eq!(answer.item, Some(ItemRef::secret(&world.secret)), "{path}");
+            assert_eq!(answer.service, real_service, "{path}: the service");
+            assert_eq!(
+                answer.service,
+                Some(ServiceRef::secret(&world.secret)),
+                "{path}"
+            );
             seen.push(answer.decision);
         }
         assert_eq!(
@@ -1064,7 +1496,7 @@ mod tests {
     }
 
     /// A whole check, its budget and its decision, on one store. The store
-    /// sees one call for each check and no other: the count of the agent's
+    /// sees one call for each check and no other: the count of the session's
     /// checks, under the budget's own key. Nothing is read from it, so no
     /// decision comes from a cache, and nothing else is written.
     /// After many checks of a rate-limited request, the one request the
@@ -1081,15 +1513,16 @@ mod tests {
             let request = CheckRequest {
                 method: "GET",
                 url: &url,
+                service_id: None,
             };
             for _ in 0..5 {
                 assert_eq!(
-                    budget_spent(&counting, &world.org, &world.agent.id).await,
+                    budget_spent(&counting, &world.org, &world.session.id).await,
                     None
                 );
                 check_with(
                     &world.engine,
-                    &world.agent,
+                    &world.session,
                     &request,
                     &counting,
                     context::hooks::usage_meter(),
@@ -1102,7 +1535,7 @@ mod tests {
         let counted = counting.counted.lock().unwrap().clone();
         assert_eq!(counting.calls.load(Ordering::SeqCst), checks);
         assert_eq!(counted.len(), checks);
-        let budget_key = format!("check-budget:{}:{}:", world.org, world.agent.id);
+        let budget_key = format!("check-budget:{}:{}:", world.org, world.session.id);
         for key in &counted {
             assert!(key.starts_with(&budget_key), "{key}");
         }
@@ -1126,7 +1559,7 @@ mod tests {
 
     /// A check reads no value. The stored value here is not a ciphertext,
     /// so a real resolve cannot read it and injects nothing. The check still
-    /// names the item: it never tried.
+    /// names the service: it never tried.
     #[tokio::test]
     async fn check_pg_never_reads_a_value() {
         let Some(world) = world("gwchk-n-", Some("not a ciphertext")).await else {
@@ -1134,7 +1567,7 @@ mod tests {
         };
         let resolved = world
             .engine
-            .resolve_uncached(&world.agent, HOST)
+            .resolve_naming(&world.session, HOST, &[])
             .await
             .unwrap();
         assert!(resolved.injection_rules.is_empty());
@@ -1144,7 +1577,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(answer.decision, CheckDecision::Allowed);
-        assert_eq!(answer.item, Some(ItemRef::secret(&world.secret)));
+        assert_eq!(answer.service, Some(ServiceRef::secret(&world.secret)));
     }
 
     /// No answer carries a stored value, in any field.
@@ -1156,7 +1589,7 @@ mod tests {
         // The value is really there: a real resolve injects it.
         let resolved = world
             .engine
-            .resolve_uncached(&world.agent, HOST)
+            .resolve_naming(&world.session, HOST, &[])
             .await
             .unwrap();
         let mut headers = hyper::HeaderMap::new();
@@ -1190,17 +1623,24 @@ mod tests {
              VALUES ($1, 'workspace', $2, 'salesforce', 'connected', 'x', now())",
         )
         .bind(&conn)
-        .bind(&world.agent.workspace_id)
+        .bind(&world.session.workspace_id)
         .execute(pool)
         .await
         .unwrap();
+        lists(
+            pool,
+            &world.session.id,
+            &world.org,
+            Listed::AppConnection(&conn),
+        )
+        .await;
         let rid = format!("{prefix}r-conn");
-        let profile = format!("{}-profile", world.agent.workspace_id);
+        let profile = format!("{}-profile", world.session.workspace_id);
         rule(
             pool,
             Rule {
                 id: &rid,
-                vault: &world.agent.workspace_id,
+                vault: &world.session.workspace_id,
                 profile: &profile,
                 priority: 60,
                 action: "allow",
@@ -1219,13 +1659,83 @@ mod tests {
         assert_eq!(answer, Err(CheckFailure::Undecided(NEEDS_THE_CREDENTIAL)));
     }
 
+    /// A service the vault holds and a rule picks, that the session does not
+    /// list: the check says no service would be used, and names the one to
+    /// ask for. Listed, the same call is allowed with it.
+    #[tokio::test]
+    async fn check_pg_names_a_service_the_session_does_not_list() {
+        const UNLISTED_HOST: &str = "api.unlisted.test";
+        let prefix = "gwchk-l-";
+        let Some(world) = world(prefix, None).await else {
+            return;
+        };
+        let pool = &world.engine.pool;
+        let vault = &world.session.workspace_id;
+        let (unlisted, rid) = (format!("{prefix}unlisted"), format!("{prefix}r-unlisted"));
+        let value = sealed(&world.engine, &world.org, &unlisted).await;
+        secret_on(pool, &unlisted, vault, &value, UNLISTED_HOST).await;
+        let profile = vault_profile_id(vault);
+        rule(
+            pool,
+            Rule {
+                id: &rid,
+                vault,
+                profile: &profile,
+                priority: 50,
+                action: "allow",
+                require_approval: false,
+                rate_limit: None,
+                target: ("secret", &[("secret_id", &unlisted)]),
+            },
+        )
+        .await;
+        let url = format!("https://{UNLISTED_HOST}/v1/things");
+
+        let answer = ask(&world, "GET", &url).await.unwrap();
+        assert_eq!(answer.decision, CheckDecision::NoService);
+        assert_eq!(answer.code.as_deref(), Some("not_in_session"));
+        assert_eq!(answer.service, Some(ServiceRef::secret(&unlisted)));
+        assert_eq!(
+            answer.url,
+            Some(crate::links::session(Some(&world.session.id), Some(vault)))
+        );
+        assert!(
+            answer
+                .reason
+                .contains("A person can add it on the session's page")
+                && !answer.reason.contains("onecli"),
+            "{}",
+            answer.reason
+        );
+        // The real request agrees: nothing is injected.
+        let resolved = world
+            .engine
+            .resolve_naming(&world.session, UNLISTED_HOST, &[])
+            .await
+            .expect("the real resolve");
+        assert!(resolved.injection_rules.is_empty());
+
+        lists(
+            pool,
+            &world.session.id,
+            &world.org,
+            Listed::Secret(&unlisted),
+        )
+        .await;
+        let answer = ask(&world, "GET", &url).await.unwrap();
+        assert_eq!(answer.decision, CheckDecision::Allowed);
+        assert_eq!(answer.code, None);
+        assert_eq!(answer.url, None);
+        assert_eq!(answer.service, Some(ServiceRef::secret(&unlisted)));
+    }
+
     /// Two agents, each on a vault of its own, that a rule each gives a
     /// secret of its own.
     /// A check names what the asking agent would use and nothing of the
-    /// other's: the other's secret is no item of its answer, and the
+    /// other's: the other's secret is no service of its answer, and the
     /// other's rule is no rule of it.
     #[tokio::test]
-    async fn check_pg_names_nothing_of_another_agent_of_the_vault() {
+    async fn check_pg_names_nothing_of_another_session_of_the_vault() {
         const OTHER_HOST: &str = "api.other-agent.test";
         let prefix = "gwchk-s-";
         let Some(world) = world(prefix, None).await else {
@@ -1233,13 +1743,20 @@ mod tests {
         };
         let pool = &world.engine.pool;
         let id = |s: &str| format!("{prefix}{s}");
-        let (vault, other_agent, other_secret, other_rule) =
+        let (vault, other_session, other_secret, other_rule) =
             (id("v2"), id("agent-two"), id("secret-two"), id("r-two"));
         // A vault has one profile, and its agents share what the profile's
-        // rules give. Agents with different access are on different vaults.
-        let profile = vault_with_agent(pool, &world.org, &vault, &other_agent).await;
+        // rules give. Sessions with different access are on different vaults.
+        let profile = vault_with_session(pool, &world.org, &vault, &other_session).await;
         let value = sealed(&world.engine, &world.org, &other_secret).await;
         secret_on(pool, &other_secret, &vault, &value, OTHER_HOST).await;
+        lists(
+            pool,
+            &other_session,
+            &world.org,
+            Listed::Secret(&other_secret),
+        )
+        .await;
         rule(
             pool,
             Rule {
@@ -1254,40 +1771,45 @@ mod tests {
             },
         )
         .await;
-        let other = db::find_agent_by_id_in_organization(pool, &world.org, &other_agent)
+        let other = db::find_session_by_id_in_organization(pool, &world.org, &other_session)
             .await
             .unwrap()
             .expect("the second agent");
-        async fn ask_as(engine: &PolicyEngine, agent: &db::AgentRow, host: &str) -> CheckAnswer {
+        async fn ask_as(
+            engine: &PolicyEngine,
+            session: &db::SessionRow,
+            host: &str,
+        ) -> CheckAnswer {
             let url = format!("https://{host}/v1/things");
             let request = CheckRequest {
                 method: "GET",
                 url: &url,
+                service_id: None,
             };
-            check(engine, agent, &request).await.unwrap()
+            check(engine, session, &request).await.unwrap()
         }
         let engine = &world.engine;
 
         // Each agent on its own host: its own secret.
         let own = ask_as(engine, &other, OTHER_HOST).await;
         assert_eq!(own.decision, CheckDecision::Allowed);
-        assert_eq!(own.item, Some(ItemRef::secret(&other_secret)));
-        let own = ask_as(engine, &world.agent, HOST).await;
-        assert_eq!(own.item, Some(ItemRef::secret(&world.secret)));
+        assert_eq!(own.service, Some(ServiceRef::secret(&other_secret)));
+        let own = ask_as(engine, &world.session, HOST).await;
+        assert_eq!(own.service, Some(ServiceRef::secret(&world.secret)));
 
-        // Each agent on the other's host: no item, and no word of the
+        // Each agent on the other's host: no service, and no word of the
         // other's secret or rule.
-        for (agent, host, foreign) in [
+        for (session, host, foreign) in [
             (
-                &world.agent,
+                &world.session,
                 OTHER_HOST,
                 [other_secret.as_str(), other_rule.as_str()],
             ),
             (&other, HOST, [world.secret.as_str(), "gwchk-s-r-secret"]),
         ] {
-            let answer = ask_as(engine, agent, host).await;
-            assert_eq!(answer.decision, CheckDecision::NoItem, "{host}");
-            assert_eq!(answer.item, None, "{host}");
+            let answer = ask_as(engine, session, host).await;
+            assert_eq!(answer.decision, CheckDecision::NoService, "{host}");
+            assert_eq!(answer.service, None, "{host}");
             let said = format!("{answer:?}");
             for name in foreign {
                 assert!(!said.contains(name), "{host}: {said}");
@@ -1295,22 +1817,26 @@ mod tests {
         }
     }
 
-    /// The count of an agent's checks stops at the budget, and another
-    /// agent's, or the same id in another organization, is not counted
+    /// The count of a session's checks stops at the budget, and another
+    /// session's, or the same id in another organization, is not counted
     /// with it.
     #[tokio::test]
-    async fn an_agent_has_its_own_budget_of_checks() {
+    async fn a_session_has_its_own_budget_of_checks() {
         let cache = cache::in_memory();
         for n in 1..=CHECKS_PER_WINDOW {
-            assert_eq!(budget_spent(&*cache, "o1", "a1").await, None, "check {n}");
+            assert_eq!(
+                budget_spent(&*cache, "o1", "session_1").await,
+                None,
+                "check {n}"
+            );
         }
-        let wait = budget_spent(&*cache, "o1", "a1").await;
+        let wait = budget_spent(&*cache, "o1", "session_1").await;
         assert!(
             wait.is_some_and(|secs| (1..=CHECK_WINDOW_SECS).contains(&secs)),
             "{wait:?}"
         );
         assert_eq!(budget_spent(&*cache, "o1", "a2").await, None);
-        assert_eq!(budget_spent(&*cache, "o2", "a1").await, None);
+        assert_eq!(budget_spent(&*cache, "o2", "session_1").await, None);
     }
 
     /// The budget of checks is no rule's counter. After more checks than
@@ -1320,10 +1846,9 @@ mod tests {
     async fn the_budget_of_checks_moves_no_rule_counter() {
         let cache = cache::in_memory();
         for _ in 0..CHECKS_PER_WINDOW + 5 {
-            budget_spent(&*cache, "o1", "a1").await;
+            budget_spent(&*cache, "o1", "session_1").await;
         }
-        let real =
-            || policy::check_rate_limit("o1", "w1", "r1", "one a day", 1, 86_400, "a1", &*cache);
+        let real = || policy::check_rate_limit("o1", "w1", "r1", "one a day", 1, 86_400, &*cache);
         let first = real().await;
         assert!(first.is_none(), "{first:?}");
         let second = real().await;
@@ -1333,7 +1858,7 @@ mod tests {
         );
     }
 
-    /// A rule of the agent's vault is named with its id. A rule set above
+    /// A rule of the session's vault is named with its id. A rule set above
     /// the vault is named only when it blocks, and never with its id.
     #[test]
     fn a_rule_set_above_the_vault_is_named_only_when_it_blocks() {
@@ -1342,7 +1867,7 @@ mod tests {
                 logical_id: "logical-1".to_string(),
                 name: "a rule".to_string(),
                 scope: scope.to_string(),
-                grant_tool: None,
+                always_allow_tool: None,
             })
         };
         let own = Some(CheckRule {
@@ -1363,9 +1888,9 @@ mod tests {
     }
 
     /// The agent is read by its id inside one organization: another
-    /// organization's name with the same agent id finds nothing.
+    /// organization's name with the same session id finds nothing.
     #[tokio::test]
-    async fn check_pg_an_agent_of_another_organization_is_not_found() {
+    async fn check_pg_a_session_of_another_organization_is_not_found() {
         let prefix = "gwchk-o-";
         let Some(world) = world(prefix, None).await else {
             return;
@@ -1376,12 +1901,12 @@ mod tests {
         let mut found = Vec::new();
         for organization in [world.org.as_str(), other.as_str(), ""] {
             found.push(
-                db::find_agent_by_id_in_organization(pool, organization, &world.agent.id)
+                db::find_session_by_id_in_organization(pool, organization, &world.session.id)
                     .await
                     .unwrap()
-                    .map(|agent| agent.id),
+                    .map(|session| session.id),
             );
         }
-        assert_eq!(found, [Some(world.agent.id.clone()), None, None]);
+        assert_eq!(found, [Some(world.session.id.clone()), None, None]);
     }
 }

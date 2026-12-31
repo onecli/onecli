@@ -12,10 +12,11 @@ use std::sync::Arc;
 use anyhow::Result;
 
 use approval::ApprovalStore;
+use ca::rotation::CaStore;
 use cache::flush::FlushSignal;
 use cache::CacheStore;
 use context::auth::{RoleCheck, SessionValidator};
-use context::hooks::{AppAccess, ExtraRoutes, Identity, RequestScope, SharedItems, UsageMeter};
+use context::hooks::{AppAccess, ExtraRoutes, Identity, RequestScope, SharedServices, UsageMeter};
 use crypto::{CryptoService, EnvelopeCrypto, WriteFormat};
 
 /// The setting that names the shared store several gateway instances use:
@@ -58,6 +59,7 @@ pub trait SharedStores: Send + Sync {
 #[derive(Default)]
 pub struct Hooks {
     envelope: Option<EnvelopeBackend>,
+    ca_store: Option<CaStoreBackend>,
     shared_stores: Option<Box<dyn SharedStores>>,
     session_check: Option<Box<dyn SessionValidator>>,
     role_check: Option<Box<dyn RoleCheck>>,
@@ -66,13 +68,20 @@ pub struct Hooks {
     identity: Option<Box<dyn Identity>>,
     app_access: Option<Box<dyn AppAccess>>,
     usage_meter: Option<Box<dyn UsageMeter>>,
-    shared_items: Option<Box<dyn SharedItems>>,
+    shared_services: Option<Box<dyn SharedServices>>,
     startup_check: Option<StartupCheck>,
     analytics: Option<telemetry::Analytics>,
     default_workspace_fallback: Option<bool>,
+    pinned_dashboard_origin: bool,
     keeps_model_calls: bool,
     build_label: Option<&'static str>,
 }
+
+/// Builds the store `--rotate-ca` works on. `None` for a deployment that keeps
+/// its CA on the gateway's disk.
+pub(crate) type CaStoreBackend = Box<
+    dyn FnOnce() -> Pin<Box<dyn Future<Output = Result<Option<Box<dyn CaStore>>>> + Send>> + Send,
+>;
 
 /// A build's own check of the deployment, run once at startup. An error
 /// refuses to start.
@@ -106,6 +115,33 @@ impl Hooks {
             })
         }));
         self
+    }
+
+    /// Where the build keeps the gateway's CA, for `--rotate-ca`. `build` runs
+    /// only in that mode, and answers `None` for a deployment that keeps it
+    /// in the gateway's data dir, which is where every other build does.
+    #[must_use]
+    pub fn with_ca_store<F, Fut, S>(mut self, build: F) -> Self
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<Option<S>>> + Send + 'static,
+        S: CaStore + 'static,
+    {
+        self.ca_store = Some(Box::new(move || {
+            Box::pin(async move {
+                Ok(build()
+                    .await?
+                    .map(|store| Box::new(store) as Box<dyn CaStore>))
+            })
+        }));
+        self
+    }
+
+    pub(crate) async fn ca_store(&mut self) -> Result<Option<Box<dyn CaStore>>> {
+        match self.ca_store.take() {
+            Some(build) => build().await,
+            None => Ok(None),
+        }
     }
 
     /// Stores to use when a shared store is configured. Without them such a
@@ -177,12 +213,12 @@ impl Hooks {
         self
     }
 
-    /// The organization items shared with a vault
-    /// (`context::hooks::SharedItems`). Without one, none: a vault draws from
+    /// The organization services shared with a vault
+    /// (`context::hooks::SharedServices`). Without one, none: a vault draws from
     /// its own rows only.
     #[must_use]
-    pub fn with_shared_items(mut self, items: impl SharedItems + 'static) -> Self {
-        self.shared_items = Some(Box::new(items));
+    pub fn with_shared_services(mut self, services: impl SharedServices + 'static) -> Self {
+        self.shared_services = Some(Box::new(services));
         self
     }
 
@@ -285,9 +321,31 @@ impl Hooks {
         self.default_workspace_fallback.unwrap_or(true)
     }
 
-    /// Install the session and role checks. Called once by `run`.
+    /// Answer browser CORS for the dashboard origin alone, as the API does
+    /// on a build that serves many organizations. Without it the gateway
+    /// answers every origin the API trusts: the dashboard, its loopback
+    /// twin, `ONECLI_TRUSTED_ORIGINS` and a split-host API
+    /// (`context::origins`).
+    #[must_use]
+    pub fn with_pinned_dashboard_origin(mut self, pinned: bool) -> Self {
+        self.pinned_dashboard_origin = pinned;
+        self
+    }
+
+    /// The answer `run` installs (see [`Self::with_pinned_dashboard_origin`]).
+    /// Unset, it is `false`: the public build is a self-host. The shared
+    /// code's own default when nothing is installed is the pin, which fails
+    /// closed if `run` is ever bypassed.
+    #[must_use]
+    pub fn pins_dashboard_origin(&self) -> bool {
+        self.pinned_dashboard_origin
+    }
+
+    /// Install the session and role checks, and which browser origins the
+    /// gateway's own routes answer. Called once by `run`.
     pub(crate) fn install_auth(&mut self) {
         context::auth::install_default_workspace_fallback(self.default_workspace_fallback());
+        context::origins::install_pinned_dashboard_origin(self.pins_dashboard_origin());
         if let Some(check) = self.session_check.take() {
             context::auth::install_session_validator(check);
         }
@@ -314,8 +372,8 @@ impl Hooks {
         if let Some(hook) = self.usage_meter.take() {
             context::hooks::install_usage_meter(hook);
         }
-        if let Some(hook) = self.shared_items.take() {
-            context::hooks::install_shared_items(hook);
+        if let Some(hook) = self.shared_services.take() {
+            context::hooks::install_shared_services(hook);
         }
     }
 
@@ -693,6 +751,14 @@ mod tests {
         assert!(Hooks::default()
             .with_default_workspace_fallback(true)
             .default_workspace_fallback());
+    }
+
+    #[test]
+    fn the_dashboard_origin_pin_is_a_build_choice() {
+        assert!(!Hooks::default().pins_dashboard_origin());
+        assert!(Hooks::default()
+            .with_pinned_dashboard_origin(true)
+            .pins_dashboard_origin());
     }
 
     #[test]

@@ -6,9 +6,9 @@
  * changed when the table is busy.
  *
  * `prisma migrate deploy` has already applied the migration to the proof
- * database, so the columns are gone there. Each case builds `agents` again in
- * a schema of its own, from today's table plus the two columns as they were,
- * and runs the file that ships. Nothing of it reaches the tables the other
+ * database, so the columns are gone there, and a later migration has taken
+ * the table itself. Each case builds `agents` again in a schema of its own,
+ * as it stood the moment before this migration, and runs the file that ships. Nothing of it reaches the tables the other
  * proof suites use.
  *
  * Env-gated (see `pg-proof.ts`).
@@ -38,15 +38,48 @@ const SHIPPED = readFileSync(MIGRATION, "utf8")
   .filter((statement) => statement !== "");
 
 /**
- * `agents` as a database upgrading to this release has it: today's table
- * (columns, defaults and indexes) and the two columns with the token's
- * unique index, as the earlier migrations left them.
+ * `agents` as a database upgrading to this release has it: the columns,
+ * defaults and indexes the earlier migrations left, read from a replay of
+ * them. Its key to `vaults` is left out, as the cases have no vault.
  */
 const UPGRADING_SHAPE: string[] = [
-  `CREATE TABLE "agents" (LIKE public."agents" INCLUDING ALL)`,
-  `ALTER TABLE "agents" ADD COLUMN "access_token" TEXT,
-     ADD COLUMN "is_default" BOOLEAN`,
+  `CREATE TABLE "agents" (
+     "id" TEXT NOT NULL,
+     "name" TEXT NOT NULL,
+     "access_token" TEXT,
+     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+     "updated_at" TIMESTAMP(3) NOT NULL,
+     "is_default" BOOLEAN,
+     "identifier" TEXT NOT NULL,
+     "vault_id" TEXT NOT NULL,
+     "image_data" BYTEA,
+     "image_mime" TEXT,
+     "image_key" TEXT,
+     "runtime" TEXT,
+     "provider" TEXT,
+     "kind" TEXT,
+     CONSTRAINT "agents_pkey" PRIMARY KEY ("id")
+   )`,
   `CREATE UNIQUE INDEX "agents_access_token_key" ON "agents"("access_token")`,
+  `CREATE UNIQUE INDEX "agents_vault_id_identifier_key"
+     ON "agents"("vault_id", "identifier")`,
+  `CREATE INDEX "agents_vault_id_idx" ON "agents"("vault_id")`,
+];
+
+/** The table's columns once the migration has run: the two are gone. */
+const AFTER_COLUMNS = [
+  "created_at",
+  "id",
+  "identifier",
+  "image_data",
+  "image_key",
+  "image_mime",
+  "kind",
+  "name",
+  "provider",
+  "runtime",
+  "updated_at",
+  "vault_id",
 ];
 
 /** An agent from before 3.0 with its token and the old default flag, and
@@ -147,18 +180,21 @@ describe.skipIf(!PROOF_URL)(
 
             await migrate(tx);
 
-            // Today's table exactly: nothing else went, nothing changed.
-            expect(await columns(tx, schema)).toEqual(
-              await columns(tx, "public"),
+            // The rest of the table exactly: nothing else went, nothing
+            // changed.
+            expect((await columns(tx, schema)).map((c) => c.name)).toEqual(
+              AFTER_COLUMNS,
             );
             expect(await columns(tx, schema)).toEqual(
               before.filter(
                 (c) => c.name !== "access_token" && c.name !== "is_default",
               ),
             );
-            expect(await indexes(tx, schema)).not.toContain(
-              "agents_access_token_key",
-            );
+            expect(await indexes(tx, schema)).toEqual([
+              "agents_pkey",
+              "agents_vault_id_identifier_key",
+              "agents_vault_id_idx",
+            ]);
             expect(await agentIds(tx, schema)).toEqual(["new", "old"]);
             throw new RolledBack();
           },

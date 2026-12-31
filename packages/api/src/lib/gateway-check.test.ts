@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { GatewayCheckInput } from "./gateway-check";
 
 // Built here, 32 characters (the floor), so no key-shaped literal sits in
 // the file.
@@ -25,7 +26,7 @@ const fetchMock = vi.fn<(...args: FetchArgs) => Promise<Response>>();
 
 const INPUT = {
   organizationId: "org-1",
-  agentId: "agent-1",
+  sessionId: "session-1",
   method: "GET",
   url: "https://api.example.com/v1/things",
 };
@@ -33,9 +34,9 @@ const INPUT = {
 const json = (status: number, body: unknown, headers?: HeadersInit) =>
   new Response(JSON.stringify(body), { status, headers });
 
-const ask = async () => {
+const ask = async (input: GatewayCheckInput = INPUT) => {
   const { checkWithGateway } = await import("./gateway-check");
-  return checkWithGateway(INPUT);
+  return checkWithGateway(input);
 };
 
 beforeEach(() => {
@@ -65,14 +66,26 @@ describe("checkWithGateway", () => {
     ).toEqual(INPUT);
   });
 
-  it("passes on each decision, with its item and rule", async () => {
+  it("names the service the call would name, and only when there is one", async () => {
+    fetchMock.mockResolvedValue(
+      json(200, { decision: "allowed", reason: "ok" }),
+    );
+    await ask({ ...INPUT, serviceId: "svc-1" });
+    await ask({ ...INPUT, serviceId: undefined });
+    const sent = fetchMock.mock.calls.map(([, init]) =>
+      typeof init?.body === "string" ? JSON.parse(init.body) : null,
+    );
+    expect(sent).toEqual([{ ...INPUT, serviceId: "svc-1" }, INPUT]);
+  });
+
+  it("passes on each decision, with its service and rule", async () => {
     const { CHECK_DECISIONS } = await import("./gateway-check");
     for (const decision of CHECK_DECISIONS) {
       fetchMock.mockResolvedValueOnce(
         json(200, {
           decision,
           reason: "why",
-          item: { id: "item-1", kind: "secret" },
+          service: { id: "service-1", kind: "secret" },
           rule: { id: null, name: "a rule" },
         }),
       );
@@ -80,22 +93,46 @@ describe("checkWithGateway", () => {
         kind: "decided",
         decision,
         reason: "why",
-        itemId: "item-1",
+        serviceId: "service-1",
         rule: { id: null, name: "a rule" },
         code: null,
+        url: null,
+        app: null,
       });
     }
     fetchMock.mockResolvedValueOnce(
-      json(200, { decision: "no_item", reason: "none" }),
+      json(200, { decision: "no_service", reason: "none" }),
     );
     expect(await ask()).toEqual({
       kind: "decided",
-      decision: "no_item",
+      decision: "no_service",
       reason: "none",
-      itemId: null,
+      serviceId: null,
       rule: null,
       code: null,
+      url: null,
+      app: null,
     });
+  });
+
+  it("passes on the link for a person and the app", async () => {
+    fetchMock.mockResolvedValueOnce(
+      json(200, {
+        decision: "no_service",
+        reason: "none",
+        url: "https://app.onecli.sh/v/v1?add=gmail",
+        app: { id: "gmail", name: "Gmail", extra: "dropped" },
+      }),
+    );
+    expect(await ask()).toMatchObject({
+      url: "https://app.onecli.sh/v/v1?add=gmail",
+      app: { id: "gmail", name: "Gmail" },
+    });
+    // A link that is not one is no answer.
+    fetchMock.mockResolvedValueOnce(
+      json(200, { decision: "no_service", reason: "none", url: "not a link" }),
+    );
+    expect((await ask()).kind).toBe("unknown");
   });
 
   it("passes on the code of a usage limit's refusal, and no code that is not one", async () => {
@@ -110,9 +147,11 @@ describe("checkWithGateway", () => {
       kind: "decided",
       decision: "blocked",
       reason: "The limit is used up.",
-      itemId: null,
+      serviceId: null,
       rule: null,
       code: "limit_used_up",
+      url: null,
+      app: null,
     });
     // A code is a short lower-case word. Anything else is not an answer.
     for (const code of ["", "Has Spaces", "<b>", "x".repeat(65), 7, null]) {
@@ -181,9 +220,25 @@ describe("checkWithGateway", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("says an address the gateway cannot read is not valid", async () => {
+  it("says an address that is not a full one is not valid, without asking", async () => {
+    for (const url of [
+      "",
+      "api.example.com/v1/things",
+      "/v1/things",
+      "ftp://api.example.com/v1/things",
+      "https://",
+    ]) {
+      expect(await ask({ ...INPUT, url })).toEqual({ kind: "invalid" });
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("is unknown, never a bad address, when the gateway refuses the question", async () => {
     fetchMock.mockResolvedValueOnce(json(400, { error: { code: "X" } }));
-    expect(await ask()).toEqual({ kind: "invalid" });
+    expect(await ask()).toEqual({
+      kind: "unknown",
+      reason: "The gateway refused the question.",
+    });
   });
 
   it("passes on a throttle, with a wait it can trust", async () => {

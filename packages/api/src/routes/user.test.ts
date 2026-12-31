@@ -91,7 +91,6 @@ vi.mock("@onecli/db", async () => {
         findFirst: async ({ where }: { where: { id: string } }) =>
           where.id === "ws-1" ? { id: "ws-1", organizationId: "org-1" } : null,
         // The access check asks whether a vault is one person's own.
-        findUnique: async () => ({ personalUserId: null }),
       },
     },
   };

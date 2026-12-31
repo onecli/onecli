@@ -26,7 +26,7 @@ import {
 import {
   withAuditTx,
   AUDIT_ACTIONS,
-  AUDIT_SERVICES,
+  AUDIT_RESOURCES,
   AUDIT_SOURCE,
 } from "../services/audit-service";
 
@@ -72,7 +72,7 @@ export const registerPolicyRoutes = (
     ...cfg.auditScope(auth),
     userId: auth.userId,
     userEmail: auth.userEmail,
-    service: AUDIT_SERVICES.POLICY,
+    resource: AUDIT_RESOURCES.POLICY,
     source: AUDIT_SOURCE.API,
   });
 
@@ -194,8 +194,7 @@ export const registerPolicyRoutes = (
   });
 };
 
-// The WORKSPACE mounting of this factory retired in attach-model step 6: workspace
-// scope has exactly one writer now, the grants API, and `/v1/policy/*` answers
-// 410 there (`removedWorkspacePolicyRoutes`). The factory itself stays — the ORG
-// mirror (`routes/org-policy.ts`) registers the identical ten handlers with
-// an organization scope.
+// This factory is mounted once, for the organization
+// (`routes/org-policy.ts`). A vault has no `/v1/policy` rule path: what
+// agents may do in a vault is its services' permissions, written through
+// `/v2`.

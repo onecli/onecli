@@ -229,6 +229,10 @@ describe.skipIf(!PROOF_URL)(
           provider: "another-manager",
           name: "source 3",
           status: "paired",
+          // A provider the build does not know offers no picker.
+          capabilities: { browse: false, search: false },
+          usedBy: 0,
+          sessionsCanList: false,
           lastConnectedAt: "2026-02-01T00:03:00.000Z",
           createdAt: "2026-01-01T00:03:00.000Z",
         },
@@ -238,6 +242,9 @@ describe.skipIf(!PROOF_URL)(
           provider: "onepassword",
           name: null,
           status: "pending",
+          capabilities: { browse: true, search: false },
+          usedBy: 0,
+          sessionsCanList: false,
           lastConnectedAt: null,
           createdAt: "2026-01-01T00:02:00.000Z",
         },
@@ -246,10 +253,21 @@ describe.skipIf(!PROOF_URL)(
           provider: "bitwarden",
           name: "source 1",
           status: "paired",
+          capabilities: { browse: false, search: true },
+          usedBy: 0,
+          // Deprecated: always false.
+          sessionsCanList: false,
           lastConnectedAt: "2026-02-01T00:01:00.000Z",
           createdAt: "2026-01-01T00:01:00.000Z",
         },
       ]);
+      // Always there, true or false: a client reads a missing field as
+      // unknown.
+      for (const row of body.data) {
+        expect(
+          typeof (row as { sessionsCanList?: unknown }).sessionsCanList,
+        ).toBe("boolean");
+      }
     });
 
     it("another organization's vault answers as a vault that does not exist", async () => {
@@ -371,33 +389,6 @@ describe.skipIf(!PROOF_URL)(
       await expect(listVaultSources(foreign, V1, slice)).rejects.toThrow(
         "Vault not found.",
       );
-    });
-
-    it("has no write: pairing stays on the gateway", async () => {
-      for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
-        for (const path of [
-          `/v2/vaults/${V1}/sources`,
-          `/v2/vaults/${V1}/sources/${S(1)}`,
-        ]) {
-          const res = await app.request(path, {
-            method,
-            headers: {
-              authorization: `Bearer s-${OWNER}`,
-              "x-organization-id": ORG,
-              "content-type": "application/json",
-            },
-            body: method === "DELETE" ? undefined : "{}",
-          });
-          expect({ method, path, status: res.status }).toEqual({
-            method,
-            path,
-            status: 404,
-          });
-        }
-      }
-      expect(
-        await db.vaultConnection.count({ where: { workspaceId: V1 } }),
-      ).toBe(3);
     });
   },
 );

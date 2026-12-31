@@ -1,36 +1,22 @@
 /**
- * For suites that mock `@onecli/db`: the `agentProfile.findMany` answer that
- * puts every asked agent on a vault profile of its own, `profileOf(agentId)`,
- * linked to the vault the read is fenced to. Since 3.0 an agent with no
- * profile row has no access, so a rule reaches an agent only through its
- * profile: fixtures name `profileOf(agentId)` where they once named the
- * agent.
+ * For suites that mock `@onecli/db`: the `accessProfileVault.findFirst`
+ * answer that gives the asked vault a profile of its own,
+ * `profileOf(vaultId)`, in `organizationId`. A rule reaches an agent session
+ * only through its vault's profile, so fixtures name `profileOf(vaultId)`.
  */
-export const profileOf = (agentId: string): string => `profile:${agentId}`;
+export const profileOf = (vaultId: string): string => `profile:${vaultId}`;
 
-interface ProfileRead {
-  where?: {
-    agentId?: string | { in?: string[] };
-    agent?: { workspaceId?: string };
-  };
+interface ProfileLinkRead {
+  where?: { vaultId?: string };
 }
 
-export const vaultProfileRows =
-  (organizationId: string, defaultWorkspaceId: string) => (args: unknown) => {
-    const where = (args as ProfileRead | undefined)?.where ?? {};
-    const ids =
-      typeof where.agentId === "string"
-        ? [where.agentId]
-        : (where.agentId?.in ?? []);
-    const vaultId = where.agent?.workspaceId ?? defaultWorkspaceId;
-    return ids.map((agentId) => ({
-      agentId,
+export const vaultProfileLink =
+  (organizationId: string, defaultVaultId: string) => (args: unknown) => {
+    const where = (args as ProfileLinkRead | undefined)?.where ?? {};
+    const vaultId = where.vaultId ?? defaultVaultId;
+    return {
       organizationId,
-      profileId: profileOf(agentId),
-      profile: {
-        id: profileOf(agentId),
-        organizationId,
-        vault: { vaultId, organizationId },
-      },
-    }));
+      vault: { organizationId },
+      profile: { id: profileOf(vaultId), organizationId },
+    };
   };

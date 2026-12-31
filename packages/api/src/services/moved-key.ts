@@ -25,7 +25,7 @@ export const KEY_ROUTE_GONE_MESSAGE =
   "signed-in session. Revoke a key on that same page.";
 
 /** True when this person has a live old key that reaches this workspace. */
-export const hasMovedKey = async (
+const hasMovedKey = async (
   userId: string,
   workspaceId: string,
 ): Promise<boolean> => {

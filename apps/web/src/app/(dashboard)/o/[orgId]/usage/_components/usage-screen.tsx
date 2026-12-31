@@ -2,126 +2,99 @@
 
 import { usePathname, useSearchParams } from "next/navigation";
 import { PageHeader } from "@dashboard/page-header";
-import { Skeleton } from "@onecli/ui/components/skeleton";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@onecli/ui/components/select";
-import {
-  useAgentNames,
-  useUsage,
-  useVaultNames,
-} from "@/hooks/use-v2-activity";
-import { ALL, withPicked } from "@/lib/screens/activity/activity-filters";
-import { logHref } from "@/lib/screens/activity/log-href";
-import { requestIdOf } from "@/lib/screens/refusals";
+import { useUsage, useVaultNames } from "@/hooks/use-v2-activity";
+import { logHref, type UsageChanges } from "@/lib/screens/activity/log-href";
+import { TabsAction, TabsActionRow } from "@/lib/components/tabs-action";
+import { NamedFilter } from "@/lib/screens/activity/named-filter";
+import { failedToShow, requestIdOf } from "@/lib/screens/refusals";
 import { ScreenError } from "@/lib/screens/screen-error";
+import { SessionPanel } from "@/lib/screens/sessions/session-panel";
+import { useSessionPanel } from "@/lib/screens/sessions/session-panel-place";
 import { UsageNav } from "@/lib/screens/usage/usage-nav";
 import { pushUrl } from "@/lib/shallow-url";
 import { UsageBody } from "./usage-body";
+import { UsageBodySkeleton } from "./usage-body-skeleton";
+import { usageDaysFrom, usageDaysParam } from "./usage-days";
+import { UsageTimeFilter } from "./usage-time-filter";
 
 export interface UsageScreenProps {
   orgId: string;
 }
 
-/** The span Usage counts over. */
-export const USAGE_DAYS = 30;
-
 /**
- * Usage: the requests agents made over the last 30 days. Filters Vault and
- * Agent (in the URL), tiles, a chart a day, and the counts by vault, agent
- * and result. Counts only. `extra` is typed and not drawn: it is empty in
- * both editions for now.
+ * Usage: the requests agent sessions made over the last 30 days, or a
+ * shorter span. Filters Vault and Time (in the URL, on the Summary |
+ * Activity line), tiles, a chart a day, and the counts by vault, session
+ * and result. A session opens in its panel over the page. Counts only.
+ * `extra` is typed and not drawn: it is empty in both editions for now.
  */
 export const UsageScreen = ({ orgId }: UsageScreenProps) => {
   const pathname = usePathname();
   const params = useSearchParams();
+  const panel = useSessionPanel();
   const vault = params.get("vault") || null;
-  const agent = params.get("agent") || null;
+  const days = usageDaysFrom(params.get("days"));
 
-  const usage = useUsage(USAGE_DAYS, { vault, agent });
+  const usage = useUsage(days, { vault });
   const vaults = useVaultNames();
-  const agents = useAgentNames();
 
   // In place: the counts are read in the browser, so a pick starts the new
   // read at once (the last counts stay on screen until it lands).
-  const pick = (key: "vault" | "agent") => (next: string) =>
-    pushUrl(logHref(pathname, params, { [key]: next === ALL ? null : next }));
+  const pick = (changes: UsageChanges) =>
+    pushUrl(logHref(pathname, params, changes));
 
   return (
     <div className="flex flex-col gap-6">
       <PageHeader title="Usage" />
-      <div className="-mt-2 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <UsageNav orgId={orgId} current="usage" filters={params} />
-        <div
-          className="flex flex-wrap items-center gap-2"
-          role="group"
-          aria-label="Filters"
+      <div className="flex flex-col gap-4">
+        <TabsActionRow
+          tabs={<UsageNav orgId={orgId} current="summary" filters={params} />}
         >
-          <Select value={vault ?? ALL} onValueChange={pick("vault")}>
-            <SelectTrigger className="w-40" aria-label="Vault">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value={ALL}>All vaults</SelectItem>
-              {withPicked(vaults.data ?? [], vault).map(({ id, name }) => (
-                <SelectItem key={id} value={id}>
-                  {name}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-          <Select value={agent ?? ALL} onValueChange={pick("agent")}>
-            <SelectTrigger className="w-40" aria-label="Agent">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value={ALL}>All agents</SelectItem>
-              {withPicked(agents.data ?? [], agent).map(({ id, name }) => (
-                <SelectItem key={id} value={id}>
-                  {name}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-          <span className="text-muted-foreground px-1 text-sm">
-            Last {USAGE_DAYS} days
-          </span>
-        </div>
+          <TabsAction>
+            <div
+              className="flex flex-wrap items-center gap-2"
+              role="group"
+              aria-label="Filters"
+            >
+              <NamedFilter
+                label="Vault"
+                allLabel="All vaults"
+                className="w-40"
+                items={vaults.data ?? []}
+                value={vault}
+                onChange={(next) => pick({ vault: next })}
+              />
+              <UsageTimeFilter
+                value={days}
+                onChange={(next) => pick({ days: usageDaysParam(next) })}
+              />
+            </div>
+          </TabsAction>
+          {failedToShow(usage) ? (
+            <ScreenError
+              title="Could not load usage"
+              requestId={requestIdOf(usage.error)}
+              onRetry={() => void usage.refetch()}
+              retrying={usage.isFetching}
+            />
+          ) : usage.data === undefined ? (
+            <div aria-busy="true">
+              <UsageBodySkeleton />
+              <span className="sr-only">Loading usage</span>
+            </div>
+          ) : (
+            <UsageBody
+              orgId={orgId}
+              usage={usage.data}
+              scope={{ vault }}
+              stale={usage.isPlaceholderData}
+              vaults={vaults.data}
+              sessionHref={panel.hrefOf}
+            />
+          )}
+        </TabsActionRow>
       </div>
-      {usage.isError ? (
-        <ScreenError
-          title="Could not load usage"
-          requestId={requestIdOf(usage.error)}
-          onRetry={() => void usage.refetch()}
-          retrying={usage.isFetching}
-        />
-      ) : usage.data === undefined ? (
-        <div className="flex flex-col gap-4" aria-busy="true">
-          <div className="grid gap-3 sm:grid-cols-3 sm:gap-4">
-            <Skeleton className="h-[86px] w-full" />
-            <Skeleton className="h-[86px] w-full" />
-            <Skeleton className="h-[86px] w-full" />
-          </div>
-          <Skeleton className="h-72 w-full" />
-          <div className="grid gap-4 lg:grid-cols-2">
-            <Skeleton className="h-40 w-full" />
-            <Skeleton className="h-40 w-full" />
-          </div>
-          <span className="sr-only">Loading usage</span>
-        </div>
-      ) : (
-        <UsageBody
-          orgId={orgId}
-          usage={usage.data}
-          scope={{ vault, agent }}
-          stale={usage.isPlaceholderData}
-          vaults={vaults.data}
-        />
-      )}
+      <SessionPanel orgId={orgId} />
     </div>
   );
 };

@@ -6,6 +6,7 @@ import {
   LEGACY_LOCAL_EMAIL,
 } from "./legacy-local-identity";
 import { logger } from "./logger";
+import { notSignupPlaceholder } from "./signup-placeholder";
 
 /**
  * Hand a pre-2.0 deployment's data to the operator's real account.
@@ -120,8 +121,11 @@ export const adoptWithinTransaction = async (
 
   // (2) Exactly two users: the legacy row and the registration. One means
   // there is nothing to adopt yet; three or more means this deployment has
-  // real accounts on it and is nobody's fresh upgrade.
-  if ((await tx.user.count()) !== 2) return false;
+  // real accounts on it and is nobody's fresh upgrade. A sign-up's
+  // placeholder person is not an account.
+  if ((await tx.user.count({ where: notSignupPlaceholder })) !== 2) {
+    return false;
+  }
 
   // (4) The legacy row was never a login. A credential or a linked provider
   // would make it somebody's actual account rather than the passwordless

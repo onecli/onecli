@@ -1,24 +1,26 @@
 import { z } from "@hono/zod-openapi";
 import type { OpenAPIHono } from "@hono/zod-openapi";
 import type { ApiEnv } from "../../types";
-import { KEY_PERMISSIONS } from "../../providers/types";
-import { getSessionFreshness } from "../../providers/session-freshness";
-import { requireRecentSignIn } from "../recent-sign-in";
+import { isKeyPermission, KEY_PERMISSIONS } from "../../providers/types";
+import { flushGatewayCache } from "../gateway-invalidate";
 import {
   AUDIT_ACTIONS,
-  AUDIT_SERVICES,
+  AUDIT_RESOURCES,
   AUDIT_SOURCE,
-  recordAuditEvent,
+  viaKeyOf,
   withAuditTx,
 } from "../../services/audit-service";
 import {
-  MAX_KEY_EXPIRY_DAYS,
   createManagingKey,
   getManagingKey,
-  keyExpiry,
   listManagingKeys,
   revokeManagingKey,
 } from "../../services/managing-key-service";
+import {
+  withAuthKeyCount,
+  withAuthKeyCounts,
+} from "../../services/auth-key-service";
+import { MAX_KEY_EXPIRY_DAYS, keyExpiry } from "../key-rules";
 import type { ManagingKeyView } from "../../services/managing-key-service";
 import {
   canHashCredentials,
@@ -38,7 +40,7 @@ const KEY_AUTH = { requireWorkspace: false } as const;
 
 const permissionSchema = z.enum(KEY_PERMISSIONS).openapi({
   description:
-    "manage: every call that takes a key, except listing and answering approvals. approve: listing and answering approvals only. A call that takes a signed-in session only refuses every key.",
+    "manage: every call that takes a key, except reading and answering what waits on a person. approve: reading and answering held calls (approvals), and nothing else. Neither includes the other. A call that takes a signed-in session only refuses every key.",
 });
 
 export const keySchema = z
@@ -46,12 +48,7 @@ export const keySchema = z
     id: z.string(),
     name: z.string(),
     permissions: z.array(permissionSchema),
-    createdVia: z.enum(["dashboard", "api", "cli_login", "migrated"]),
-    agentKind: z.string().nullable().openapi({
-      description:
-        "For a key `onecli login` made: which agent signed in (claude, codex, ...), as the CLI said. A label only. null: unknown.",
-      example: "claude",
-    }),
+    createdVia: z.enum(["dashboard", "api", "migrated"]),
     createdAt: z.string().openapi({ description: "ISO 8601." }),
     expiresAt: z
       .string()
@@ -59,6 +56,10 @@ export const keySchema = z
       .openapi({ description: "ISO 8601. null: no expiry." }),
     lastUsedAt: z.string().nullable().openapi({
       description: "ISO 8601, to the minute. null: never used.",
+    }),
+    authKeyCount: z.number().int().openapi({
+      description:
+        "The live auth keys of machine identities this key made. Revoking the key leaves them working, unless revokeAuthKeys=true.",
     }),
   })
   .openapi("Key");
@@ -94,10 +95,6 @@ export const createKeyBodySchema = z
   })
   .openapi("CreateKey");
 
-export const confirmBodySchema = z
-  .object({ password: z.string().min(1).max(1024) })
-  .openapi("ConfirmIdentity");
-
 const keyIdParams = z.object({
   id: z
     .string()
@@ -106,23 +103,20 @@ const keyIdParams = z.object({
     .openapi({ param: { name: "id", in: "path" } }),
 });
 
-const toWire = (key: ManagingKeyView): z.infer<typeof keySchema> => ({
+const toWire = (
+  key: ManagingKeyView & { authKeyCount: number },
+): z.infer<typeof keySchema> => ({
   id: key.id,
   name: key.name,
-  permissions: key.permissions.filter(
-    (p): p is (typeof KEY_PERMISSIONS)[number] =>
-      p === "manage" || p === "approve",
-  ),
+  permissions: key.permissions.filter(isKeyPermission),
   createdVia:
-    key.createdVia === "api" ||
-    key.createdVia === "cli_login" ||
-    key.createdVia === "migrated"
+    key.createdVia === "api" || key.createdVia === "migrated"
       ? key.createdVia
       : "dashboard",
-  agentKind: key.agentKind,
   createdAt: key.createdAt.toISOString(),
   expiresAt: key.expiresAt?.toISOString() ?? null,
   lastUsedAt: key.lastUsedAt?.toISOString() ?? null,
+  authKeyCount: key.authKeyCount,
 });
 
 export const listKeysRoute = v2Route({
@@ -150,7 +144,7 @@ export const createKeyRoute = v2Route({
   idempotency: "refuse",
   summary: "Make a key",
   description:
-    "Makes a managing key and returns it once. Needs a signed-in session that confirmed it's you in the last 10 minutes (403 with reauthentication_required otherwise). A key can never make a key.",
+    "Makes a managing key and returns it once. Needs a signed-in session: a key can never make a key (403 session_required).",
   request: {
     body: {
       required: true,
@@ -192,45 +186,31 @@ export const deleteKeyRoute = v2Route({
   auth: "user",
   authOptions: KEY_AUTH,
   summary: "Revoke one of your keys",
-  description: "Turns one of your own keys off for good. It stops at once.",
-  request: { params: keyIdParams },
+  description:
+    "Turns one of your own keys off for good. It stops at once, and the agent sessions it started end. The auth keys it made keep working, unless revokeAuthKeys=true.",
+  request: {
+    params: keyIdParams,
+    query: z.object({
+      revokeAuthKeys: z.enum(["true", "false"]).optional().openapi({
+        description:
+          "true: also revoke the auth keys this key made. Left out: false.",
+      }),
+    }),
+  },
   responses: {
     204: { description: "Revoked." },
     404: errorJson("No such key of yours."),
   },
 });
 
-export const confirmIdentityRoute = v2Route({
-  method: "post",
-  path: "/session/confirmation",
-  auth: "user",
-  authOptions: { ...KEY_AUTH, keys: false },
-  idempotency: "refuse",
-  summary: "Confirm it's you",
-  description:
-    "Checks your password again. For 10 minutes after, this session may make a key or approve a sign-up. Where the sign-in has no password here, sign in again instead.",
-  request: {
-    body: {
-      required: true,
-      content: { "application/json": { schema: confirmBodySchema } },
-    },
-  },
-  responses: {
-    204: { description: "Confirmed." },
-    429: errorJson("Too many wrong passwords. Wait and try again."),
-  },
-});
-
-const SESSION_ONLY_DETAIL = {
-  field: "",
-  issue: "session_required",
-  message: "Only a signed-in session can make a key.",
-};
-
-const REAUTH_DETAIL = {
-  field: "",
-  issue: "reauthentication_required",
-  message: "Confirm it's you, then try again.",
+/**
+ * Tells the gateway the sessions on these vaults ended with their key, so
+ * their tokens stop at once. Never rejects.
+ */
+const flushEndedSessions = async (vaultIds: readonly string[]) => {
+  await Promise.all(
+    vaultIds.map((workspaceId) => flushGatewayCache({ workspaceId })),
+  );
 };
 
 /** Mounts the key routes on the `/v2` app. */
@@ -245,24 +225,12 @@ export const registerKeyRoutes = (app: OpenAPIHono<ApiEnv>) => {
       pageArgs(query, scope),
     );
     const page = toPage(rows, query, scope);
-    return c.json(
-      { data: page.data.map(toWire), nextCursor: page.nextCursor },
-      200,
-    );
+    const data = await withAuthKeyCounts(auth.organizationId, page.data);
+    return c.json({ data: data.map(toWire), nextCursor: page.nextCursor }, 200);
   });
 
   app.openapi(createKeyRoute, async (c) => {
-    const fresh = await requireRecentSignIn(c.get("auth"), c.req.raw);
-    if (!fresh.ok) {
-      return errorResponse(
-        c,
-        "forbidden",
-        fresh.reason === "key"
-          ? SESSION_ONLY_DETAIL.message
-          : "Confirm it's you to make a key.",
-        [fresh.reason === "key" ? SESSION_ONLY_DETAIL : REAUTH_DETAIL],
-      );
-    }
+    // A key never gets here: `keys: false` refuses it in the auth step.
     const auth = c.get("auth");
     const body = c.req.valid("json");
     if (!canHashCredentials()) {
@@ -287,7 +255,7 @@ export const registerKeyRoutes = (app: OpenAPIHono<ApiEnv>) => {
         userId: auth.userId,
         userEmail: auth.userEmail,
         action: AUDIT_ACTIONS.CREATE,
-        service: AUDIT_SERVICES.API_KEY,
+        resource: AUDIT_RESOURCES.API_KEY,
         source: AUDIT_SOURCE.API,
         metadata: {
           keyId: made.key.id,
@@ -297,68 +265,47 @@ export const registerKeyRoutes = (app: OpenAPIHono<ApiEnv>) => {
         },
       }),
     );
-    return c.json({ ...toWire(key), key: token }, 201);
+    // A new key has made no auth key yet.
+    return c.json({ ...toWire({ ...key, authKeyCount: 0 }), key: token }, 201);
   });
 
   app.openapi(getKeyRoute, async (c) => {
     const auth = c.get("auth");
     const { id } = c.req.valid("param");
     const key = await getManagingKey(auth.organizationId, auth.userId, id);
-    return c.json(toWire(key), 200);
+    return c.json(
+      toWire(await withAuthKeyCount(auth.organizationId, key)),
+      200,
+    );
   });
 
   app.openapi(deleteKeyRoute, async (c) => {
     const auth = c.get("auth");
     const { id } = c.req.valid("param");
-    await withAuditTx(
-      (tx) => revokeManagingKey(auth.organizationId, auth.userId, id, tx),
+    const revokeAuthKeys = c.req.valid("query").revokeAuthKeys === "true";
+    const revoked = await withAuditTx(
+      (tx) =>
+        revokeManagingKey(auth.organizationId, auth.userId, id, tx, {
+          revokeAuthKeys,
+        }),
       (key) => ({
         organizationId: auth.organizationId,
         userId: auth.userId,
         userEmail: auth.userEmail,
         action: AUDIT_ACTIONS.DELETE,
-        service: AUDIT_SERVICES.API_KEY,
+        resource: AUDIT_RESOURCES.API_KEY,
         source: AUDIT_SOURCE.API,
         metadata: {
           keyId: key.id,
           name: key.name,
-          viaKeyId: auth.keyId ?? null,
+          ...viaKeyOf(auth),
+          endedSessionVaults: key.endedSessionVaultIds.length,
+          endedSessions: key.endedSessionCount,
+          revokedAuthKeys: key.revokedAuthKeyCount,
         },
       }),
     );
+    await flushEndedSessions(revoked.endedSessionVaultIds);
     return c.body(null, 204);
-  });
-
-  app.openapi(confirmIdentityRoute, async (c) => {
-    const auth = c.get("auth");
-    const { password } = c.req.valid("json");
-    const result = await getSessionFreshness().confirm(c.req.raw, password);
-    if (result === "confirmed") {
-      await recordAuditEvent({
-        organizationId: auth.organizationId,
-        userId: auth.userId,
-        userEmail: auth.userEmail,
-        action: AUDIT_ACTIONS.VERIFY,
-        service: AUDIT_SERVICES.AUTH,
-        source: AUDIT_SOURCE.API,
-        metadata: { check: "confirm_identity" },
-      });
-      return c.body(null, 204);
-    }
-    if (result === "too_many_attempts") {
-      return errorResponse(
-        c,
-        "rate_limited",
-        "Too many wrong passwords. Wait and try again.",
-      );
-    }
-    if (result === "wrong_password") {
-      return errorResponse(c, "forbidden", "That password is not right.", [
-        { field: "password", issue: "wrong_password", message: "Try again." },
-      ]);
-    }
-    return errorResponse(c, "forbidden", "Sign in again to confirm it's you.", [
-      REAUTH_DETAIL,
-    ]);
   });
 };

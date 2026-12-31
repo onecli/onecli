@@ -1,5 +1,6 @@
 import { V2ApiError } from "@/lib/api/v2-client";
 import type { Key, KeyPermission } from "@/lib/api/v2-keys";
+import { dateLabel } from "@/lib/screens/dates";
 
 /**
  * The words and small rules of the API keys screen, kept apart from the
@@ -64,35 +65,14 @@ export const isExpired = (
   return !Number.isNaN(at) && at <= now;
 };
 
-const DAY = new Intl.DateTimeFormat(undefined, { dateStyle: "medium" });
-
-/** A day, or `fallback` when there is none or it cannot be read. */
-export const dayOrWords = (iso: string | null, fallback: string): string => {
-  if (iso === null) return fallback;
-  const at = new Date(iso);
-  return Number.isNaN(at.getTime()) ? fallback : DAY.format(at);
-};
+/** A day as the design writes it (`dateLabel`), or `fallback` when there
+ *  is none or it cannot be read. */
+export const dayOrWords = (iso: string | null, fallback: string): string =>
+  (iso === null ? "" : dateLabel(iso)) || fallback;
 
 /** How a key came to be, for the one kind the person did not make here. */
 export const madeByWords = (key: Pick<Key, "createdVia">): string | null =>
-  key.createdVia === "migrated"
-    ? "Made before keys had names"
-    : key.createdVia === "cli_login"
-      ? "Made by onecli login"
-      : null;
-
-const hasIssue = (error: unknown, issue: string): boolean =>
-  error instanceof V2ApiError &&
-  error.details.some((detail) => detail.issue === issue);
-
-/**
- * The API will not make a key until the person confirms it's them. This is
- * the one refusal of "Create key" that is a next step and not an error.
- */
-export const needsConfirmation = (error: unknown): boolean =>
-  error instanceof V2ApiError &&
-  error.status === 403 &&
-  hasIssue(error, "reauthentication_required");
+  key.createdVia === "migrated" ? "Made before keys had names" : null;
 
 export interface KeyProblem {
   message: string;
@@ -148,30 +128,4 @@ export const revokeKeyProblem = (error: unknown): KeyProblem => {
   if (error.status === 403)
     return known("You do not have permission to revoke this key.");
   return { message: failed, aboutName: false, requestId: error.requestId };
-};
-
-export type ConfirmOutcome =
-  /** Shown under the password field: the person can try again. */
-  | { kind: "retry"; message: string }
-  /** This sign-in has no password to check: sign in again instead. */
-  | { kind: "sign-in-again" };
-
-/** What a refused "Confirm it's you" means for the person. */
-export const confirmProblem = (error: unknown): ConfirmOutcome => {
-  if (error instanceof V2ApiError) {
-    if (error.status === 429)
-      return {
-        kind: "retry",
-        message:
-          "Too many wrong passwords. Wait a few minutes, then try again.",
-      };
-    if (error.status === 403 && hasIssue(error, "wrong_password"))
-      return { kind: "retry", message: "That password is not right." };
-    if (error.status === 403 && hasIssue(error, "reauthentication_required"))
-      return { kind: "sign-in-again" };
-  }
-  return {
-    kind: "retry",
-    message: "Could not check your password. Try again.",
-  };
 };

@@ -21,10 +21,23 @@ export type AuthScope = "workspace" | "organization" | "session";
 /**
  * What a managing key may do. `manage`: every call that takes a key, except
  * listing and answering approvals. `approve`: listing and answering
- * approvals only. A session-only call (`keys: false`) refuses every key.
+ * approvals only. Neither includes the other. A session-only call
+ * (`keys: false`) refuses every key.
  */
 export const KEY_PERMISSIONS = ["manage", "approve"] as const;
 export type KeyPermission = (typeof KEY_PERMISSIONS)[number];
+
+const KEY_PERMISSION_SET: ReadonlySet<string> = new Set(KEY_PERMISSIONS);
+
+/** Whether a stored value names a permission this build knows. */
+export const isKeyPermission = (p: string): p is KeyPermission =>
+  KEY_PERMISSION_SET.has(p);
+
+/** Whether a key with `held` may make a call that needs `needed`. */
+export const keyAllows = (
+  held: readonly KeyPermission[],
+  needed: KeyPermission,
+): boolean => held.includes(needed);
 
 export interface AuthContext {
   userId: string;
@@ -35,6 +48,12 @@ export interface AuthContext {
   scope?: AuthScope;
   /** The managing key's id, when the caller used one. Safe to log. */
   keyId?: string;
+  /**
+   * The device the caller used, when a device key acted as its person:
+   * the device's identity id and its key's id. Safe to log. A session such
+   * a call starts is the device's.
+   */
+  device?: { identityId: string; keyId: string };
   /**
    * What the key may do, when the caller used a key. Unset for a signed-in
    * session, which may do everything its person can.
@@ -63,6 +82,11 @@ export interface SessionUser {
    * identity trust must scan this array. Empty/unset for native sign-ins.
    */
   identityProviders?: string[];
+  /**
+   * When the person signed in (an ID token's `auth_time`). Unset when the
+   * provider does not know.
+   */
+  authenticatedAt?: Date | null;
 }
 
 export interface SessionProvider {
@@ -101,12 +125,57 @@ export type SessionEnforcer = (
 export type SessionThrottle = import("hono").MiddlewareHandler;
 
 /**
- * Edition throttle in front of the `/v2/agent-signups` calls that need no
- * sign-in (start a sign-up, collect its credential). A refusal (429) comes
- * before the handler opens a transaction. The hosted build injects the
- * per-address Redis limiter. With no hook there is none.
+ * Edition throttle in front of the `/v2/signups` calls that need no sign-in
+ * (start a sign-up, look one up by its link). A refusal (429) comes before
+ * the handler opens a transaction. The hosted build injects the per-address
+ * Redis limiter. With no hook there is none.
  */
 export type SignupThrottle = import("hono").MiddlewareHandler;
+
+/**
+ * Edition limit on failed tries of an identity's key (`oc_auth_` or
+ * `oc_device_`), per client address.
+ * Only failures stay counted: a good key's try is held only while its
+ * lookup runs. Every try in flight counts against the limit too, so more
+ * than the limit's tries at once from one address (a build farm behind one
+ * NAT starting together) are refused, good keys included, with
+ * `Retry-After: 1`. No identity is ever locked: a stranger sending bad keys
+ * for it stops nobody but their own address.
+ * The hosted build injects the Redis counter. With no hook there is none.
+ */
+export interface AuthKeyFailureLimit {
+  /**
+   * Takes a try for this address before its key is looked up, in one step,
+   * so tries sent at the same instant cannot all pass a count read before
+   * any of them added to it. Refused when the address failed as often as
+   * the limit (wait for the rest of the window), or when its failures and
+   * the tries it has in flight reach the limit (wait a second).
+   */
+  reserve: (address: string) => Promise<AuthKeyTryReservation>;
+}
+
+/** Why a try of an identity's key was refused before its lookup. */
+export type AuthKeyRefusal = "failures" | "busy";
+
+/** The answer of {@link AuthKeyFailureLimit.reserve}. */
+export type AuthKeyTryReservation =
+  | {
+      is: "refused";
+      retryAfterSeconds: number;
+      /**
+       * `failures`: the address failed as often as the limit. `busy`: only
+       * its tries in flight are in the way, so a good key waits a second.
+       */
+      why: AuthKeyRefusal;
+    }
+  | {
+      is: "reserved";
+      /**
+       * Ends the try: `failed` counts it as a failure, anything else
+       * (a good key, or a lookup that threw) gives it back.
+       */
+      settle: (outcome: { failed: boolean }) => Promise<void>;
+    };
 
 export interface OAuthOrgHandlers {
   tryHandleOrgAuthorize: (

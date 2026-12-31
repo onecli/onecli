@@ -5,7 +5,7 @@ import { cleanup, render, screen } from "@testing-library/react";
 // ── /account/new-org at the org cap, open-source build ─────────────────────
 //
 // Pinned to the real stand-in: the hosted product's card, never a redirect. The other
-// arm (redirect home) is in src/private/create-org-cap.test.tsx.
+// arm (redirect home) is tested with the build that has it.
 
 vi.mock("next/navigation", () => ({
   redirect: (to: string) => {

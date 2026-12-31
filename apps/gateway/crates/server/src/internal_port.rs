@@ -6,7 +6,7 @@
 //! arrives: no PROXY header is read, a forwarded header is never trusted,
 //! and every route checks its own secret or key exactly as on the main
 //! port. Only the gateway's own routes are served: a proxy request and the
-//! address form are refused, so no agent credential is ever taken here.
+//! address form are refused, so no session token is ever taken here.
 //! Who may reach this port is the network's rule, and it must never be
 //! exposed beyond the API.
 

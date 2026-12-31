@@ -55,7 +55,6 @@ describe("the first-run steps' address", () => {
     const probes = new Set([
       "/onboarding",
       "/onboarding/team",
-      "/w/w1/onboarding",
       ...OLD_STYLE_EXCEPTIONS.keys(),
       ...rules
         .map((rule) => rule.source)

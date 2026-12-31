@@ -134,7 +134,7 @@ spec:
             # The proxy address agents are told to dial.
             - name: ONECLI_AGENT_PROXY_ADDRESS
               value: {{ include "onecli.agentProxyAddress" . | quote }}
-            # How new agents are told to reach it (http unless the gateway
+            # How agent sessions are told to reach it (http unless the gateway
             # ends TLS for agents; see values.yaml agentProxy).
             - name: ONECLI_AGENT_PROXY_SCHEME
               value: {{ .Values.agentProxy.scheme | default "http" | quote }}

@@ -45,7 +45,7 @@ const OTHER = `${P}other`;
 const USERS = [OWNER, MEMBER, OTHER];
 const V1 = `${P}v1`;
 const V2 = `${P}v2`;
-/** A vault with no agent on it. */
+/** A vault with no agent session on it. */
 const EMPTY = `${P}empty`;
 const OV = `${P}ov`;
 const VAULTS = [V1, V2, EMPTY, OV];
@@ -61,11 +61,14 @@ let app: Awaited<ReturnType<typeof import("../../app.js").createApiApp>>;
 interface Approval {
   id: string;
   vaultId: string;
-  agentId: string | null;
-  agentName: string | null;
+  sessionId: string | null;
+  sessionName: string | null;
   app: string | null;
-  itemId: string | null;
+  serviceId: string | null;
   tool: string | null;
+  command: string | null;
+  commandOnly: boolean;
+  commandReadsOnly: boolean;
   request: {
     method: string;
     host: string;
@@ -75,6 +78,9 @@ interface Approval {
   };
   createdAt: string | null;
   expiresAt: string | null;
+  kept: boolean;
+  state: string;
+  sendFailure: string | null;
   status: string;
 }
 interface Listed {
@@ -126,9 +132,43 @@ const refusal = async (res: Response) => {
   };
 };
 
+/** The audit rows of command approvals, the oldest first. */
+const commandAudits = () =>
+  db.auditLog.findMany({
+    where: { organizationId: ORG, resource: "agent-session" },
+    orderBy: { createdAt: "asc" },
+    select: {
+      workspaceId: true,
+      userId: true,
+      action: true,
+      status: true,
+      metadata: true,
+    },
+  });
+
+/** The row of one command approval. `request`: what the gateway listed of
+ * the request when it was asked, or null when it listed none. */
+const commandAudit = (
+  approval: { id: string; vault: string; by: string; status: string },
+  request: { session: string; readsOnly: boolean } | null,
+) => ({
+  workspaceId: approval.vault,
+  userId: approval.by,
+  action: "update",
+  status: approval.status,
+  metadata: {
+    sessionId: request?.session ?? null,
+    vaultId: approval.vault,
+    approvalId: approval.id,
+    commandApproved: true,
+    app: request ? "example" : null,
+    readsOnly: request?.readsOnly ?? null,
+  },
+});
+
 /** A held request as the gateway answers it, values planted where a
  * header, a body or a preview would be. */
-const held = (id: string, vault: string, agent: string, minute: number) => ({
+const held = (id: string, vault: string, session: string, minute: number) => ({
   id,
   workspaceId: vault,
   method: "POST",
@@ -144,15 +184,26 @@ const held = (id: string, vault: string, agent: string, minute: number) => ({
   },
   app: "example",
   ruleId: null,
-  grantTool: null,
-  agent: { id: agent, name: `bot-${agent}`, externalId: agent },
+  alwaysAllowTool: null,
+  session: { id: session, name: `bot-${session}` },
   createdAt: `2026-01-01T00:${String(minute).padStart(2, "0")}:00Z`,
   expiresAt: `2026-01-01T00:${String(minute + 3).padStart(2, "0")}:00Z`,
 });
 
 /** The stub gateway's state. */
-let pending: ReturnType<typeof held>[] = [];
+let pending: (ReturnType<typeof held> & {
+  kept?: boolean;
+  state?: string;
+  sendFailure?: string | null;
+  command?: unknown;
+  commandOnly?: boolean;
+  commandReadsOnly?: unknown;
+})[] = [];
+/** Requests the stub gateway answered or ended: it holds them no more. */
+const settledAtGateway = new Set<string>();
 let gatewayDown = false;
+/** What happens while the gateway answers a list, before a decision. */
+let afterList: (() => Promise<unknown>) | null = null;
 const calls: { kind: "list" | "decide"; vault: string | null }[] = [];
 const decisions: { id: string; vault: string | null; decision: string }[] = [];
 /** Calls that came through the door: who was named, and what was sent. */
@@ -204,17 +255,37 @@ const throughDoor = async (
     return new Response("{}", { status: 403 });
   }
   if (match[1]) {
-    return new Response(
-      JSON.stringify({
-        requests: pending.filter((row) => row.workspaceId === vault),
-      }),
-    );
+    const requests = pending.filter((row) => row.workspaceId === vault);
+    await afterList?.();
+    return new Response(JSON.stringify({ requests }));
   }
   const id = decodeURIComponent(match[2] ?? "");
   const row = pending.find((p) => p.id === id && p.workspaceId === vault);
+  // No longer waiting: answered, sent or ended. Every approval of it is
+  // late, the approval of its command too.
+  if (!row && settledAtGateway.has(id)) {
+    return Response.json({ error: "approval_expired" }, { status: 410 });
+  }
   if (!row) return new Response("{}", { status: 404 });
+  // Being sent: the gateway has the call, as when another answer won.
+  if (row.state === "sending") {
+    return Response.json({ error: "approval_expired" }, { status: 410 });
+  }
+  // A card with no command: nothing is decided.
+  if (body.decision === "approve_command" && typeof row.command !== "string") {
+    return Response.json({ error: "no_command" }, { status: 409 });
+  }
+  // A card the gateway could not keep: it has nothing to send.
+  if (body.decision === "approve" && row.commandOnly) {
+    return Response.json({ error: "command_only" }, { status: 409 });
+  }
   decisions.push({ id, vault, decision: body.decision ?? "" });
-  pending = pending.filter((p) => p !== row);
+  // A command approved ends every waiting card of its session and command.
+  pending = pending.filter((p) =>
+    body.decision === "approve_command"
+      ? p.session.id !== row.session.id || p.command !== row.command
+      : p !== row,
+  );
   return new Response(JSON.stringify({ success: true }));
 };
 
@@ -295,7 +366,7 @@ describe.skipIf(!PROOF_URL)("/v2/approvals (real PostgreSQL)", () => {
       where: { OR: [{ workspaceId }, { userId: { in: USERS } }] },
     });
     await db.managingKey.deleteMany({ where: { userId: { in: USERS } } });
-    await db.agent.deleteMany({ where: { workspaceId } });
+    // Deleting a vault deletes its agent sessions with it.
     await db.workspace.deleteMany({ where: { id: workspaceId } });
     await db.organizationMember.deleteMany({
       where: { organizationId: { in: [ORG, OTHER_ORG] } },
@@ -310,11 +381,13 @@ describe.skipIf(!PROOF_URL)("/v2/approvals (real PostgreSQL)", () => {
     await clean();
     pending = [];
     gatewayDown = false;
+    afterList = null;
     calls.length = 0;
     decisions.length = 0;
     doorCalls.length = 0;
     keyedCalls.length = 0;
     refusedByGateway.clear();
+    settledAtGateway.clear();
     door.open = true;
     // Built here, 40 characters, so no key-shaped literal sits in the file.
     door.secret = "pg-door-".repeat(5);
@@ -361,17 +434,23 @@ describe.skipIf(!PROOF_URL)("/v2/approvals (real PostgreSQL)", () => {
         },
       });
     }
-    for (const [id, vault] of [
-      [A1, V1],
-      [A2, V2],
-      [OA, OV],
+    // Each session has a starter who can use its vault: a held call
+    // waits only while its session works.
+    for (const [id, vault, org, starter] of [
+      [A1, V1, ORG, OWNER],
+      [A2, V2, ORG, OWNER],
+      [OA, OV, OTHER_ORG, OTHER],
     ] as const) {
-      await db.agent.create({
+      await db.agentSession.create({
         data: {
           id,
-          workspaceId: vault,
+          organizationId: org,
+          vaultId: vault,
           name: `bot-${id}`,
-          identifier: id,
+          tokenId: `${id}-token`,
+          secretHash: `${id}-hash`,
+          startedVia: "dashboard",
+          startedByUserId: starter,
         },
       });
     }
@@ -411,11 +490,14 @@ describe.skipIf(!PROOF_URL)("/v2/approvals (real PostgreSQL)", () => {
     expect(body.data[0]).toEqual({
       id: "ap-3",
       vaultId: V1,
-      agentId: A1,
-      agentName: `bot-${A1}`,
+      sessionId: A1,
+      sessionName: `bot-${A1}`,
       app: "example",
-      itemId: null,
+      serviceId: null,
       tool: null,
+      command: null,
+      commandOnly: false,
+      commandReadsOnly: false,
       request: {
         method: "POST",
         host: "api.example.com:443",
@@ -425,12 +507,305 @@ describe.skipIf(!PROOF_URL)("/v2/approvals (real PostgreSQL)", () => {
       },
       createdAt: "2026-01-01T00:03:00Z",
       expiresAt: "2026-01-01T00:06:00Z",
+      // A row that says nothing of how it stands is a held call that waits.
+      kept: false,
+      state: "waiting",
+      sendFailure: null,
       status: "pending",
     });
     expect(calls).toEqual([{ kind: "list", vault: V1 }]);
   });
 
-  it("with no vault named, asks each vault of the organization that has an agent", async () => {
+  it("says how each waiting request stands: kept or held, on its way, and a send that failed", async () => {
+    pending = [
+      {
+        ...held("ap-kept", V1, A1, 2),
+        kept: true,
+        state: "sending",
+        sendFailure: null,
+      },
+      {
+        ...held("ap-again", V1, A1, 1),
+        kept: true,
+        state: "waiting",
+        sendFailure: "unreachable",
+      },
+    ];
+    const { data } = await listed(`?vault=${V1}`);
+    expect(
+      data.map(({ id, kept, state, sendFailure }) => ({
+        id,
+        kept,
+        state,
+        sendFailure,
+      })),
+    ).toEqual([
+      { id: "ap-kept", kept: true, state: "sending", sendFailure: null },
+      {
+        id: "ap-again",
+        kept: true,
+        state: "waiting",
+        sendFailure: "unreachable",
+      },
+    ]);
+  });
+
+  it("shows the command a request came from as the gateway gives it, and null for anything else", async () => {
+    const longest = "x".repeat(512);
+    pending = [
+      { ...held("ap-cmd", V1, A1, 5), command: "gh pr list --limit 5" },
+      { ...held("ap-longest", V1, A1, 4), command: longest },
+      { ...held("ap-none", V1, A1, 3), command: null },
+      { ...held("ap-too-long", V1, A1, 2), command: `${longest}x` },
+      { ...held("ap-odd", V1, A1, 1), command: { text: "gh pr list" } },
+      { ...held("ap-empty", V1, A1, 0), command: "" },
+    ];
+    const { data } = await listed(`?vault=${V1}`);
+    expect(data.map(({ id, command }) => ({ id, command }))).toEqual([
+      { id: "ap-cmd", command: "gh pr list --limit 5" },
+      { id: "ap-longest", command: longest },
+      { id: "ap-none", command: null },
+      { id: "ap-too-long", command: null },
+      { id: "ap-odd", command: null },
+      { id: "ap-empty", command: null },
+    ]);
+  });
+
+  it("approves a command: a member decides it, the gateway is told approve_command, and the answer is approved", async () => {
+    pending = [
+      { ...held("ap-cmd", V2, A2, 2), command: "gh pr list" },
+      { ...held("ap-same", V2, A2, 1), command: "gh pr list" },
+      { ...held("ap-else", V2, A2, 0), command: "gh pr view 1" },
+    ];
+    const res = await patch(
+      "ap-cmd",
+      { decision: "approve_command", vault: V2 },
+      session(MEMBER, ORG),
+    );
+    expect(res.status).toBe(200);
+    const text = await res.text();
+    expect(JSON.parse(text)).toEqual({
+      id: "ap-cmd",
+      vaultId: V2,
+      status: "approved",
+    });
+    // The answer names the request, never the command.
+    expect(text).not.toContain("gh pr list");
+    expect(decisions).toEqual([
+      { id: "ap-cmd", vault: V2, decision: "approve_command" },
+    ]);
+    // Its audit row names the request, the session and the person, never
+    // the command.
+    const rows = await commandAudits();
+    expect(rows).toEqual([
+      commandAudit(
+        { id: "ap-cmd", vault: V2, by: MEMBER, status: "success" },
+        { session: A2, readsOnly: false },
+      ),
+    ]);
+    expect(JSON.stringify(rows)).not.toContain("gh pr list");
+    expect(
+      (await listed(`?vault=${V2}`, session(MEMBER, ORG))).data.map(
+        (row) => row.id,
+      ),
+    ).toEqual(["ap-else"]);
+  });
+
+  it("a command's approval the gateway refuses is followed by a failure row, and approve and deny write no row", async () => {
+    pending = [held("ap-plain", V1, A1, 2), held("ap-denied", V1, A1, 1)];
+    settledAtGateway.add("ap-late");
+    const by = { vault: V1, by: OWNER };
+    const listedAs = { session: A1, readsOnly: false };
+    for (const [id, status] of [
+      ["ap-plain", 409],
+      ["ap-late", 410],
+    ] as const) {
+      const res = await patch(id, { decision: "approve_command", vault: V1 });
+      expect(res.status, id).toBe(status);
+    }
+    expect(decisions).toEqual([]);
+    expect(await commandAudits()).toEqual([
+      commandAudit({ id: "ap-plain", ...by, status: "success" }, listedAs),
+      commandAudit({ id: "ap-plain", ...by, status: "failure" }, listedAs),
+      commandAudit({ id: "ap-late", ...by, status: "success" }, null),
+      commandAudit({ id: "ap-late", ...by, status: "failure" }, null),
+    ]);
+
+    // One request answered by itself: its own row in the request log says
+    // who answered it.
+    for (const [id, decision] of [
+      ["ap-plain", "approve"],
+      ["ap-denied", "deny"],
+    ] as const) {
+      const res = await patch(id, { decision, vault: V1 });
+      expect(res.status, decision).toBe(200);
+    }
+    expect(await commandAudits()).toHaveLength(4);
+  });
+
+  it("with no audit row no command is approved: the gateway is not asked, and the request still waits", async () => {
+    pending = [{ ...held("ap-cmd", V2, A2, 1), command: "gh pr list" }];
+    // The member is removed while the gateway is read, so a row in their
+    // name is refused.
+    afterList = () =>
+      db.organizationMember.deleteMany({
+        where: { organizationId: ORG, userId: MEMBER },
+      });
+    const res = await patch(
+      "ap-cmd",
+      { decision: "approve_command", vault: V2 },
+      session(MEMBER, ORG),
+    );
+    expect(res.status).toBe(403);
+    expect(decisions).toEqual([]);
+    expect(await commandAudits()).toEqual([]);
+    afterList = null;
+    expect((await listed(`?vault=${V2}`)).data.map((row) => row.id)).toEqual([
+      "ap-cmd",
+    ]);
+  });
+
+  it("a request with no command is 409 for approve_command, and nothing is decided", async () => {
+    const res = await patch("ap-1", { decision: "approve_command", vault: V1 });
+    expect(await refusal(res)).toEqual({
+      status: 409,
+      code: "conflict",
+      message: "This request has no command to approve. Approve it by itself.",
+    });
+    expect(decisions).toEqual([]);
+    expect((await listed(`?vault=${V1}`)).data.map((row) => row.id)).toEqual([
+      "ap-3",
+      "ap-1",
+    ]);
+  });
+
+  it("a request OneCLI could not keep says so, and only with a command", async () => {
+    pending = [
+      {
+        ...held("ap-only", V1, A1, 2),
+        kept: true,
+        command: "git push",
+        commandOnly: true,
+      },
+      { ...held("ap-kept", V1, A1, 1), kept: true, command: "gh pr list" },
+      { ...held("ap-no-command", V1, A1, 0), kept: true, commandOnly: true },
+    ];
+    const { data } = await listed(`?vault=${V1}`);
+    expect(data.map(({ id, commandOnly }) => ({ id, commandOnly }))).toEqual([
+      { id: "ap-only", commandOnly: true },
+      { id: "ap-kept", commandOnly: false },
+      { id: "ap-no-command", commandOnly: false },
+    ]);
+  });
+
+  it("a request says whether it only reads as the gateway judged it, never by its method, and only with a command", async () => {
+    pending = [
+      // A Git fetch: a POST that only reads.
+      {
+        ...held("ap-fetch", V1, A1, 4),
+        command: "git fetch",
+        commandReadsOnly: true,
+      },
+      // A request the gateway judged to change something.
+      {
+        ...held("ap-acts", V1, A1, 3),
+        command: "gh pr merge 1",
+        commandReadsOnly: false,
+      },
+      // An older gateway says nothing of it.
+      { ...held("ap-older", V1, A1, 2), command: "gh pr list" },
+      {
+        ...held("ap-odd", V1, A1, 1),
+        command: "gh pr list",
+        commandReadsOnly: 1,
+      },
+      // No command, so there is no command whose reads it could cover.
+      { ...held("ap-no-command", V1, A1, 0), commandReadsOnly: true },
+    ];
+    const { data } = await listed(`?vault=${V1}`);
+    expect(
+      data.map(({ id, commandReadsOnly }) => ({ id, commandReadsOnly })),
+    ).toEqual([
+      { id: "ap-fetch", commandReadsOnly: true },
+      { id: "ap-acts", commandReadsOnly: false },
+      { id: "ap-older", commandReadsOnly: false },
+      { id: "ap-odd", commandReadsOnly: false },
+      { id: "ap-no-command", commandReadsOnly: false },
+    ]);
+  });
+
+  it("a request that no longer waits is 410 for approve_command, as for a late approve, and nothing is decided", async () => {
+    pending = [{ ...held("ap-other", V1, A1, 1), command: "gh pr list" }];
+    settledAtGateway.add("ap-late");
+    for (const decision of ["approve", "approve_command"]) {
+      const res = await patch("ap-late", { decision, vault: V1 });
+      expect(await refusal(res), decision).toEqual({
+        status: 410,
+        code: "gone",
+        message: "This request was already answered, or its time ran out.",
+      });
+    }
+    expect(decisions).toEqual([]);
+    // The command's other request still waits.
+    expect((await listed(`?vault=${V1}`)).data.map((row) => row.id)).toEqual([
+      "ap-other",
+    ]);
+  });
+
+  it("a request OneCLI could not keep is 409 for approve, and nothing is decided: its command is approved, or it is denied", async () => {
+    const only = (id: string) => ({
+      ...held(id, V1, A1, 2),
+      kept: true,
+      command: `git push ${id}`,
+      commandOnly: true,
+    });
+    pending = [only("ap-a"), only("ap-b")];
+    const res = await patch("ap-a", { decision: "approve", vault: V1 });
+    expect(await refusal(res)).toEqual({
+      status: 409,
+      code: "conflict",
+      message:
+        "OneCLI could not keep this request, so it cannot send it. Approve the command, or deny it.",
+    });
+    expect(decisions).toEqual([]);
+    expect((await listed(`?vault=${V1}`)).data).toHaveLength(2);
+
+    for (const [id, decision, status] of [
+      ["ap-a", "approve_command", "approved"],
+      ["ap-b", "deny", "denied"],
+    ] as const) {
+      const answered = await patch(id, { decision, vault: V1 });
+      expect(answered.status, decision).toBe(200);
+      expect(await answered.json(), decision).toEqual({
+        id,
+        vaultId: V1,
+        status,
+      });
+    }
+    expect(decisions).toEqual([
+      { id: "ap-a", vault: V1, decision: "approve_command" },
+      { id: "ap-b", vault: V1, decision: "deny" },
+    ]);
+  });
+
+  it("a request that is being sent cannot be answered: 410 for approve and deny, and nothing is decided", async () => {
+    pending = [{ ...held("ap-kept", V1, A1, 2), kept: true, state: "sending" }];
+    for (const decision of ["approve", "deny", "approve_command"]) {
+      const res = await patch("ap-kept", { decision, vault: V1 });
+      expect(await refusal(res), decision).toEqual({
+        status: 410,
+        code: "gone",
+        message: "This request was already answered, or its time ran out.",
+      });
+    }
+    expect(decisions).toEqual([]);
+    // It is still listed, on its way.
+    expect((await listed(`?vault=${V1}`)).data.map((row) => row.state)).toEqual(
+      ["sending"],
+    );
+  });
+
+  it("with no vault named, asks each vault of the organization that has an agent session", async () => {
     const own = [
       ["ap-3", V1],
       ["ap-2", V2],
@@ -438,7 +813,7 @@ describe.skipIf(!PROOF_URL)("/v2/approvals (real PostgreSQL)", () => {
     ];
     const owner = await listed();
     expect(owner.data.map((row) => [row.id, row.vaultId])).toEqual(own);
-    // The vault with no agent was not asked about, nor the other
+    // The vault with no session was not asked about, nor the other
     // organization's.
     expect(calls.map((call) => call.vault).sort()).toEqual([V1, V2]);
     const member = await listed("", session(MEMBER, ORG));
@@ -545,7 +920,7 @@ describe.skipIf(!PROOF_URL)("/v2/approvals (real PostgreSQL)", () => {
 
     const keyAudits = () =>
       db.auditLog.count({
-        where: { userId: { in: USERS }, service: "api-key" },
+        where: { userId: { in: USERS }, resource: "api-key" },
       });
 
     it("lists and answers by naming the caller, and makes no key", async () => {
@@ -570,9 +945,13 @@ describe.skipIf(!PROOF_URL)("/v2/approvals (real PostgreSQL)", () => {
       ]);
 
       // Each call named the vault it was checked against and the caller.
+      // An answer reads what is held first, to know whose call it is, and
+      // then decides.
       expect(doorCalls.map((call) => [call.user, call.vault])).toEqual([
         [OWNER, V1],
         [OWNER, V1],
+        [OWNER, V1],
+        [MEMBER, V2],
         [MEMBER, V2],
       ]);
       // The secret travelled, and nothing of a person: no key was sent,
@@ -651,9 +1030,11 @@ describe.skipIf(!PROOF_URL)("/v2/approvals (real PostgreSQL)", () => {
       expect((await get(`?vault=${V1}`)).status).toBe(503);
       const res = await patch("ap-1", { decision: "approve", vault: V1 });
       expect(res.status).toBe(503);
+      // The answer stops at its own read of what is held: with no
+      // answer about whose call it is, the gateway is not told to decide.
       expect(calls.map((call) => call.vault)).toEqual([
         expect.stringContaining("/internal/approvals/pending"),
-        expect.stringContaining("/internal/approvals/ap-1/decision"),
+        expect.stringContaining("/internal/approvals/pending"),
       ]);
       expect(await keysMade()).toBe(0);
     });
@@ -693,6 +1074,314 @@ describe.skipIf(!PROOF_URL)("/v2/approvals (real PostgreSQL)", () => {
     ]);
     // Every call that reached the gateway named V1.
     expect(calls.every((call) => call.vault === V1)).toBe(true);
+  });
+
+  describe("a held call whose agent session no longer works (F17)", () => {
+    const OVER = "This agent session is over, so its held call was dropped.";
+    const PAUSED =
+      "This agent session is paused, so its held call cannot be answered.";
+    const NO_SERVICE =
+      "This agent session no longer has this service, so its held call was dropped.";
+    const KEY = `${P}key-1`;
+    const SECRET = `${P}secret`;
+    const SOURCE = `${P}source`;
+
+    afterEach(async () => {
+      await db.secret.deleteMany({ where: { id: SECRET } });
+      await db.vaultConnection.deleteMany({ where: { id: SOURCE } });
+    });
+
+    /**
+     * Each way the session of ap-1 and ap-3 stops, as the product does it.
+     * A third member names the answer when it is not OVER: a paused session
+     * comes back, so its held call is not said to be over.
+     */
+    const STOPS: [string, () => Promise<unknown>, string?][] = [
+      [
+        "a person ended it",
+        () =>
+          db.agentSession.update({
+            where: { id: A1 },
+            data: { endedAt: new Date(), endedByUserId: OWNER },
+          }),
+      ],
+      [
+        "it ran out",
+        () =>
+          db.agentSession.update({
+            where: { id: A1 },
+            data: { expiresAt: new Date(Date.now() - 1_000) },
+          }),
+      ],
+      [
+        "the key that started it was revoked",
+        async () => {
+          // A key of the owner started it. The key is then turned off,
+          // through the one write that does it.
+          await db.managingKey.create({
+            data: {
+              id: KEY,
+              organizationId: ORG,
+              userId: OWNER,
+              secretHash: `${KEY}-hash`,
+              name: "starter",
+              permissions: ["manage"],
+              createdVia: "api",
+            },
+          });
+          await db.agentSession.update({
+            where: { id: A1 },
+            data: { startedVia: "key", startedByKeyId: KEY },
+          });
+          const { turnOffKeysInTx } =
+            await import("../../services/agent-session-end.js");
+          await db.$transaction((tx) =>
+            turnOffKeysInTx(tx, { id: KEY, organizationId: ORG }, new Date()),
+          );
+          // The row has done its work: the suite counts keys below to
+          // show an answer makes none.
+          await db.managingKey.delete({ where: { id: KEY } });
+        },
+      ],
+      [
+        "its starter was removed from the organization",
+        async () => {
+          await db.agentSession.update({
+            where: { id: A1 },
+            data: { startedByUserId: MEMBER },
+          });
+          const { endSessionsOfUserInOrgInTx } =
+            await import("../../services/agent-session-end.js");
+          await db.$transaction((tx) =>
+            endSessionsOfUserInOrgInTx(tx, ORG, MEMBER, new Date()),
+          );
+        },
+      ],
+      [
+        "its starter's account is gone",
+        async () => {
+          await db.agentSession.update({
+            where: { id: A1 },
+            data: { startedByUserId: MEMBER },
+          });
+          await db.organizationMember.deleteMany({
+            where: { userId: MEMBER },
+          });
+          await db.user.delete({ where: { id: MEMBER } });
+        },
+      ],
+      [
+        "its starter is suspended, so can no longer use the vault",
+        async () => {
+          await db.agentSession.update({
+            where: { id: A1 },
+            data: { startedByUserId: MEMBER },
+          });
+          await db.organizationMember.update({
+            where: {
+              organizationId_userId: { organizationId: ORG, userId: MEMBER },
+            },
+            data: { status: "suspended" },
+          });
+        },
+        PAUSED,
+      ],
+      [
+        "the session is deleted",
+        () => db.agentSession.delete({ where: { id: A1 } }),
+      ],
+    ];
+
+    it("control: while the session works, the call is listed and an approval releases it", async () => {
+      expect((await listed(`?vault=${V1}`)).data.map((row) => row.id)).toEqual([
+        "ap-3",
+        "ap-1",
+      ]);
+      const res = await patch("ap-1", { vault: V1, decision: "approve" });
+      expect(res.status).toBe(200);
+      expect(decisions).toEqual([
+        { id: "ap-1", vault: V1, decision: "approve" },
+      ]);
+    });
+
+    it("a session paused and working again before the gateway let its call go: the call can be answered", async () => {
+      await db.agentSession.update({
+        where: { id: A1 },
+        data: { startedByUserId: MEMBER },
+      });
+      const member = {
+        organizationId_userId: { organizationId: ORG, userId: MEMBER },
+      };
+      await db.organizationMember.update({
+        where: member,
+        data: { status: "suspended" },
+      });
+      const refused = await patch("ap-1", { vault: V1, decision: "approve" });
+      expect(await refusal(refused)).toEqual({
+        status: 409,
+        code: "conflict",
+        message: PAUSED,
+      });
+      expect(decisions).toEqual([]);
+      await db.organizationMember.update({
+        where: member,
+        data: { status: "active" },
+      });
+      const res = await patch("ap-1", { vault: V1, decision: "approve" });
+      expect(res.status).toBe(200);
+      expect(decisions).toEqual([
+        { id: "ap-1", vault: V1, decision: "approve" },
+      ]);
+    });
+
+    it.each(STOPS)(
+      "%s: not listed, and approve, deny and always allow are 409 with nothing released",
+      async (_how, stop, message = OVER) => {
+        await stop();
+
+        // Not waiting on that vault, and not in the list of every vault.
+        expect((await listed(`?vault=${V1}`)).data).toEqual([]);
+        expect((await listed()).data.map((row) => row.id)).toEqual(["ap-2"]);
+
+        calls.length = 0;
+        for (const decision of ["approve", "deny", "always_allow"]) {
+          const res = await patch("ap-1", { vault: V1, decision });
+          expect({ decision, ...(await refusal(res)) }).toEqual({
+            decision,
+            status: 409,
+            code: "conflict",
+            message,
+          });
+        }
+        // The gateway was read and never told to decide: the call is
+        // still held there, for the gateway's own guard to drop.
+        expect(calls.filter((call) => call.kind === "decide")).toEqual([]);
+        expect(decisions).toEqual([]);
+        expect(pending.map((row) => row.id)).toContain("ap-1");
+        expect(await keysMade()).toBe(0);
+      },
+    );
+
+    it("a held call that names no session, a session of another vault, or another organization's session, is over too", async () => {
+      pending = [
+        Object.assign(held("ap-n", V1, A1, 5), { session: null }),
+        // A2 is a live session, on V2.
+        held("ap-x", V1, A2, 6),
+        // OA is a live session of the other organization. A session row
+        // cannot name a vault of another organization (the table's own
+        // key on vault and organization), so this is the one way a held
+        // call of this vault can name a foreign session.
+        held("ap-y", V1, OA, 7),
+        held("ap-1", V1, A1, 1),
+      ];
+      expect((await listed(`?vault=${V1}`)).data.map((row) => row.id)).toEqual([
+        "ap-1",
+      ]);
+      for (const id of ["ap-n", "ap-x", "ap-y"]) {
+        const res = await patch(id, { vault: V1, decision: "approve" });
+        expect({ id, ...(await refusal(res)) }).toEqual({
+          id,
+          status: 409,
+          code: "conflict",
+          message: OVER,
+        });
+      }
+      expect(decisions).toEqual([]);
+    });
+
+    it("a held call for a service taken out of the session is not listed, and is 409", async () => {
+      await db.secret.create({
+        data: {
+          id: SECRET,
+          name: SECRET,
+          type: "generic",
+          hostPattern: "api.example.com",
+          valueSource: "inline",
+          encryptedValue: `enc:${SECRET}`,
+          scope: "workspace",
+          workspaceId: V1,
+        },
+      });
+      // Named as the gateway names a held call's service: by the app tool
+      // an Always allow would change.
+      pending = [
+        Object.assign(held("ap-s", V1, A1, 5), {
+          alwaysAllowTool: { serviceId: SECRET, toolId: "things.list" },
+        }),
+        Object.assign(held("ap-t", V1, A1, 6), {
+          alwaysAllowTool: { serviceId: SECRET, toolId: "things.create" },
+        }),
+        held("ap-1", V1, A1, 1),
+      ];
+
+      // The session does not have the service.
+      expect((await listed(`?vault=${V1}`)).data.map((row) => row.id)).toEqual([
+        "ap-1",
+      ]);
+      for (const id of ["ap-s", "ap-t"]) {
+        for (const decision of ["approve", "deny"]) {
+          const res = await patch(id, { vault: V1, decision });
+          expect({ id, decision, ...(await refusal(res)) }).toEqual({
+            id,
+            decision,
+            status: 409,
+            code: "conflict",
+            message: NO_SERVICE,
+          });
+        }
+      }
+      expect(decisions).toEqual([]);
+
+      // Control: with the service in the session, both wait and one is
+      // released.
+      await db.agentSessionAccess.create({
+        data: { organizationId: ORG, sessionId: A1, secretId: SECRET },
+      });
+      expect((await listed(`?vault=${V1}`)).data.map((row) => row.id)).toEqual([
+        "ap-t",
+        "ap-s",
+        "ap-1",
+      ]);
+      const res = await patch("ap-s", { vault: V1, decision: "approve" });
+      expect(res.status).toBe(200);
+      expect(decisions).toEqual([
+        { id: "ap-s", vault: V1, decision: "approve" },
+      ]);
+    });
+
+    it("an old row naming a secret manager does not stand in for a service", async () => {
+      // Left by an earlier build, which gave sessions sources: no read
+      // counts it now.
+      await db.vaultConnection.create({
+        data: {
+          id: SOURCE,
+          workspaceId: V1,
+          provider: "bitwarden",
+          status: "connected",
+        },
+      });
+      await db.agentSessionAccess.create({
+        data: { organizationId: ORG, sessionId: A1, externalSourceId: SOURCE },
+      });
+      pending = [
+        Object.assign(held("ap-s", V1, A1, 5), {
+          alwaysAllowTool: {
+            serviceId: `${P}from-the-source`,
+            toolId: "things.list",
+          },
+        }),
+      ];
+      expect((await listed(`?vault=${V1}`)).data.map((row) => row.id)).toEqual(
+        [],
+      );
+      const res = await patch("ap-s", { vault: V1, decision: "approve" });
+      expect(await refusal(res)).toEqual({
+        status: 409,
+        code: "conflict",
+        message: NO_SERVICE,
+      });
+      expect(decisions).toEqual([]);
+    });
   });
 
   it("refuses a body it does not know, before the gateway is asked", async () => {
@@ -751,7 +1440,7 @@ describe.skipIf(!PROOF_URL)("/v2/approvals (real PostgreSQL)", () => {
     // It still stops at the organization's edge.
     expect((await get(`?vault=${OV}`, approve)).status).toBe(404);
     // And nothing else answers it.
-    for (const path of ["/v2/vaults", "/v2/agents", "/v2/activity"]) {
+    for (const path of ["/v2/vaults", "/v2/agent-sessions", "/v2/activity"]) {
       const other = await app.request(path, { headers: approve });
       expect({ path, status: other.status }).toEqual({ path, status: 403 });
     }

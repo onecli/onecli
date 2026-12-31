@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, type RefObject } from "react";
 import type { LucideIcon } from "lucide-react";
+import { prefersReducedMotion } from "@/lib/reduced-motion";
 import { playLoop, type IconLoop } from "./nav-icon-loop";
 import { navIconLoop } from "./nav-icon-loops";
 
@@ -11,13 +12,6 @@ export const HOVER_INTENT_MS = 150;
 
 /** A loop at least this far through may start over on the next hover. */
 export const REPLAY_FROM = 0.9;
-
-/** How fast a reversible loop runs back once the pointer leaves. */
-export const REWIND_RATE = 1.8;
-
-const prefersReducedMotion = () =>
-  typeof window.matchMedia === "function" &&
-  window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 /** How far through `loop` its animations are, 0 to 1 (1 once finished). */
 const progressOf = (anims: readonly Animation[], loop: IconLoop) => {
@@ -43,8 +37,6 @@ export interface NavIconHover {
  * - A loop that has started always finishes, wherever the pointer goes, and
  *   hovering again mid-loop does not restart it. Only an icon at rest, or
  *   {@link REPLAY_FROM} of the way through, plays again.
- * - A reversible loop (the gear) instead plays from the first moment of the
- *   hover and runs back at {@link REWIND_RATE}x when the pointer leaves.
  * - With reduced motion asked for, nothing plays.
  *
  * Returns the props for the row (`onMouseEnter`, `onMouseLeave`) and the
@@ -75,14 +67,6 @@ export const useNavIconLoop = (icon: LucideIcon): NavIconHover | undefined => {
 
   const onMouseEnter = useCallback(() => {
     if (!loop || prefersReducedMotion()) return;
-    if (loop.reversible) {
-      if (anims.current.length === 0) return play();
-      for (const a of anims.current) {
-        a.updatePlaybackRate(1);
-        a.play();
-      }
-      return;
-    }
     const idle = anims.current.length === 0;
     if (!idle && progressOf(anims.current, loop) < REPLAY_FROM) return;
     clearTimeout(intent.current);
@@ -92,12 +76,7 @@ export const useNavIconLoop = (icon: LucideIcon): NavIconHover | undefined => {
   const onMouseLeave = useCallback(() => {
     clearTimeout(intent.current);
     intent.current = undefined;
-    if (!loop?.reversible || prefersReducedMotion()) return;
-    for (const a of anims.current) {
-      a.updatePlaybackRate(-REWIND_RATE);
-      a.play();
-    }
-  }, [loop]);
+  }, []);
 
   return loop
     ? { loop, svgRef, rowProps: { onMouseEnter, onMouseLeave } }

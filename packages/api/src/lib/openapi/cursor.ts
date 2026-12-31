@@ -1,7 +1,7 @@
-import { createHmac, hkdfSync, timingSafeEqual } from "node:crypto";
+import { createHmac, timingSafeEqual } from "node:crypto";
 import { z } from "@hono/zod-openapi";
-import { OAUTH_STATE_SECRET, SECRET_ENCRYPTION_KEY } from "../env";
 import { ServiceError } from "../../services/errors";
+import { derivedKey } from "./derived-key";
 
 /**
  * Cursor paging for every `/v2` list.
@@ -23,27 +23,8 @@ export const PAGE_LIMIT_MAX = 100;
 /** The HKDF label: this key is for cursors only, never shared with another use. */
 const CURSOR_KEY_LABEL = "onecli/v2/cursor";
 
-let cachedKey: Buffer | undefined;
-
-/**
- * A key of its own, derived with HKDF-SHA256 from the server secret the API
- * already holds for signing (the OAuth state secret, else the secret
- * encryption key, the same order the OAuth state signer reads them in). No
- * new setting. Fails closed when neither is set.
- */
-const cursorKey = (): Buffer => {
-  if (cachedKey) return cachedKey;
-  const secret = OAUTH_STATE_SECRET || SECRET_ENCRYPTION_KEY;
-  if (!secret) {
-    throw new Error(
-      "Cursor signing needs OAUTH_STATE_SECRET or SECRET_ENCRYPTION_KEY.",
-    );
-  }
-  cachedKey = Buffer.from(
-    hkdfSync("sha256", secret, Buffer.alloc(0), CURSOR_KEY_LABEL, 32),
-  );
-  return cachedKey;
-};
+/** A key of its own (`derivedKey`). Fails closed with no server secret. */
+const cursorKey = (): Buffer => derivedKey(CURSOR_KEY_LABEL, "Cursor signing");
 
 /** `?limit=` and `?cursor=`, the query every list takes. */
 export const pageQuerySchema = z.object({
@@ -77,6 +58,16 @@ export interface PageScope {
   filters?: Record<string, string | undefined>;
 }
 
+/**
+ * A scope with no key outside {@link PageScope}. A key beside `filters`
+ * would not be signed into the cursor, so a cursor made for one vault or
+ * identity would page another: what narrows a list goes in `filters`, and
+ * anything else fails to compile.
+ */
+export type ExactPageScope<S extends PageScope> = S & {
+  [K in Exclude<keyof S, keyof PageScope>]: never;
+};
+
 /** Where a page starts: strictly after this row. */
 export interface PagePosition {
   createdAt: Date;
@@ -109,8 +100,8 @@ const canonicalFilters = (
 const sign = (body: string): Buffer =>
   createHmac("sha256", cursorKey()).update(body).digest();
 
-export const encodeCursor = (
-  scope: PageScope,
+export const encodeCursor = <S extends PageScope>(
+  scope: ExactPageScope<S>,
   position: PagePosition,
 ): string => {
   const payload: Payload = {
@@ -133,7 +124,10 @@ const badCursor = () =>
  * `bad_request` on `/v2`) when the signature, the list, the organization or
  * the filters do not match.
  */
-export const decodeCursor = (raw: string, scope: PageScope): PagePosition => {
+export const decodeCursor = <S extends PageScope>(
+  raw: string,
+  scope: ExactPageScope<S>,
+): PagePosition => {
   const [body, sig, extra] = raw.split(".");
   if (!body || !sig || extra !== undefined) throw badCursor();
   const expected = sign(body);
@@ -227,10 +221,13 @@ export interface PageArgs<D extends PageDirection = "desc"> {
  * cursor made for the other direction is refused (400) and never walks the
  * wrong way.
  */
-export function pageArgs(query: PageQuery, scope: PageScope): PageArgs;
-export function pageArgs<D extends PageDirection>(
+export function pageArgs<S extends PageScope>(
   query: PageQuery,
-  scope: PageScope,
+  scope: ExactPageScope<S>,
+): PageArgs;
+export function pageArgs<S extends PageScope, D extends PageDirection>(
+  query: PageQuery,
+  scope: ExactPageScope<S>,
   direction: D,
 ): PageArgs<D>;
 export function pageArgs(
@@ -255,10 +252,10 @@ export function pageArgs(
 }
 
 /** Turns the `take: limit + 1` rows into `{ data, nextCursor }`. */
-export const toPage = <T extends PagePosition>(
+export const toPage = <T extends PagePosition, S extends PageScope>(
   rows: T[],
   query: PageQuery,
-  scope: PageScope,
+  scope: ExactPageScope<S>,
 ): { data: T[]; nextCursor: string | null } => {
   const data = rows.slice(0, query.limit);
   const last = data[data.length - 1];

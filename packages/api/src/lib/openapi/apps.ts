@@ -13,7 +13,7 @@ import { v2Route } from "./route";
 import { errorJson } from "./errors";
 
 /**
- * `/v2/apps`: the apps that can be connected, for the "Add item" picker.
+ * `/v2/apps`: the apps that can be connected, for the "Add service" picker.
  * The list is code, the same for every organization. One thing differs per
  * organization: whether an app that signs in with OAuth has an OAuth app
  * to sign in with.
@@ -33,7 +33,7 @@ const SETUPS = ["ready", "needs_setup"] as const;
 export const appSchema = z
   .object({
     id: z.string().openapi({
-      description: "The app's id, for example github. An item names it.",
+      description: "The app's id, for example github. A service names it.",
     }),
     name: z.string(),
     description: z.string(),

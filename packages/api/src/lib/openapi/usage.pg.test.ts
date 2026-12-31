@@ -50,9 +50,9 @@ interface Usage {
     byResult: { allowed: number; approval: number; blocked: number };
   }[];
   byVault: { vaultId: string; count: number }[];
-  byAgent: { agentId: string; agentName: string | null; count: number }[];
+  bySession: { sessionId: string; sessionName: string | null; count: number }[];
   byResult: { result: string | null; count: number }[];
-  byItem: { itemId: string; name: string; count: number }[];
+  byService: { serviceId: string; name: string; count: number }[];
   extra: Record<string, number>;
 }
 
@@ -90,13 +90,13 @@ const LAST = "T23:59:59.999Z";
 const log = (
   n: number,
   vault: string,
-  agent: string,
+  session: string,
   decision: string | null,
   at: string,
 ) => ({
   id: `${P}log-${String(n).padStart(2, "0")}`,
   workspaceId: vault,
-  agentId: agent,
+  agentSessionId: session,
   method: "GET",
   host: "api.example.com",
   path: `/things/${n}`,
@@ -158,7 +158,7 @@ describe.skipIf(!PROOF_URL)("GET /v2/usage (real PostgreSQL)", () => {
     await db.requestLog.deleteMany({
       where: { workspaceId: { in: VAULTS } },
     });
-    await db.agent.deleteMany({ where: { workspaceId: { in: VAULTS } } });
+    // Deleting a vault below deletes its agent sessions with it.
     await db.secret.deleteMany({ where: { id: { startsWith: P } } });
     await db.appConnection.deleteMany({ where: { id: { startsWith: P } } });
     await db.workspace.deleteMany({ where: { id: { in: VAULTS } } });
@@ -216,17 +216,20 @@ describe.skipIf(!PROOF_URL)("GET /v2/usage (real PostgreSQL)", () => {
         },
       });
     }
-    for (const [id, vault] of [
-      [A1, V1],
-      [A2, V2],
-      [OA, OV],
+    for (const [id, vault, org] of [
+      [A1, V1, ORG],
+      [A2, V2, ORG],
+      [OA, OV, OTHER_ORG],
     ] as const) {
-      await db.agent.create({
+      await db.agentSession.create({
         data: {
           id,
-          workspaceId: vault,
+          organizationId: org,
+          vaultId: vault,
           name: `bot-${id}`,
-          identifier: id,
+          tokenId: `${id}-token`,
+          secretHash: `${id}-hash`,
+          startedVia: "dashboard",
         },
       });
     }
@@ -245,8 +248,8 @@ describe.skipIf(!PROOF_URL)("GET /v2/usage (real PostgreSQL)", () => {
         // The last instant of the day before: never counted.
         log(8, V1, A1, "allowed", day(30) + LAST),
         log(9, OV, OA, "allowed", day(0) + FIRST),
-        // A row that names this organization's agent on the other
-        // organization's vault: the vault decides, never the agent.
+        // A row that names this organization's session on the other
+        // organization's vault: the vault decides, never the session.
         log(10, OV, A1, "allowed", day(0) + FIRST),
         // A word the answer does not know is counted with the older rows.
         log(11, V1, A1, "something-else", day(1) + NOON),
@@ -263,7 +266,7 @@ describe.skipIf(!PROOF_URL)("GET /v2/usage (real PostgreSQL)", () => {
     await db?.$disconnect();
   });
 
-  it("counts the last 4 days by day, vault, agent and result", async () => {
+  it("counts the last 4 days by day, vault, session and result", async () => {
     const expected: Usage = {
       days: 4,
       total: 6,
@@ -272,9 +275,9 @@ describe.skipIf(!PROOF_URL)("GET /v2/usage (real PostgreSQL)", () => {
         { vaultId: V1, count: 4 },
         { vaultId: V2, count: 2 },
       ],
-      byAgent: [
-        { agentId: A1, agentName: `bot-${A1}`, count: 4 },
-        { agentId: A2, agentName: `bot-${A2}`, count: 2 },
+      bySession: [
+        { sessionId: A1, sessionName: `bot-${A1}`, count: 4 },
+        { sessionId: A2, sessionName: `bot-${A2}`, count: 2 },
       ],
       byResult: [
         { result: null, count: 2 },
@@ -282,7 +285,7 @@ describe.skipIf(!PROOF_URL)("GET /v2/usage (real PostgreSQL)", () => {
         { result: "approval", count: 1 },
         { result: "blocked", count: 1 },
       ],
-      byItem: [],
+      byService: [],
       extra: {},
     };
     expect(await usage("?days=4")).toEqual(expected);
@@ -327,11 +330,11 @@ describe.skipIf(!PROOF_URL)("GET /v2/usage (real PostgreSQL)", () => {
     const other = await usage("?days=4", OTHER, OTHER_ORG);
     expect(other.total).toBe(2);
     expect(other.byVault).toEqual([{ vaultId: OV, count: 2 }]);
-    // This organization's agent, on the other one's log: counted there,
+    // This organization's session, on the other one's log: counted there,
     // and never named there.
-    expect(other.byAgent).toEqual([
-      { agentId: A1, agentName: null, count: 1 },
-      { agentId: OA, agentName: `bot-${OA}`, count: 1 },
+    expect(other.bySession).toEqual([
+      { sessionId: A1, sessionName: null, count: 1 },
+      { sessionId: OA, sessionName: `bot-${OA}`, count: 1 },
     ]);
     expect(JSON.stringify(other)).not.toContain(`bot-${A1}`);
     const text = await (await get("?days=30")).text();
@@ -339,39 +342,72 @@ describe.skipIf(!PROOF_URL)("GET /v2/usage (real PostgreSQL)", () => {
     expect(text).not.toContain(OA);
   });
 
-  it("an agent removed since keeps its count, with no name", async () => {
-    await db.agent.delete({ where: { id: A2 } });
-    expect((await usage("?days=4")).byAgent).toEqual([
-      { agentId: A1, agentName: `bot-${A1}`, count: 4 },
-      { agentId: A2, agentName: null, count: 2 },
+  it("a session deleted since keeps its count, with no name", async () => {
+    await db.agentSession.delete({ where: { id: A2 } });
+    expect((await usage("?days=4")).bySession).toEqual([
+      { sessionId: A1, sessionName: `bot-${A1}`, count: 4 },
+      { sessionId: A2, sessionName: null, count: 2 },
     ]);
   });
 
-  it("?vault= and ?agent= narrow inside the caller's vaults only", async () => {
+  it("bySession is the 50 busiest sessions, busiest first, ties by id, and the total still counts every request", async () => {
+    // 51 more sessions on V1 beside A1 (4 requests in these 4 days): one
+    // with 3, one with 2, and 49 with 1 each. 52 in all, so two are cut,
+    // and the cut falls inside the tie.
+    const many = (i: number) => `${P}many-${String(i).padStart(2, "0")}`;
+    const requests = [3, 2, ...Array.from({ length: 49 }, () => 1)];
+    let n = 100;
+    await db.requestLog.createMany({
+      data: requests.flatMap((count, i) =>
+        Array.from({ length: count }, () =>
+          log(n++, V1, many(i), "allowed", day(0) + NOON),
+        ),
+      ),
+    });
+
+    const answer = await usage(`?days=4&vault=${V1}`);
+
+    expect(answer.bySession).toHaveLength(50);
+    expect(answer.bySession).toEqual([
+      { sessionId: A1, sessionName: `bot-${A1}`, count: 4 },
+      { sessionId: many(0), sessionName: null, count: 3 },
+      { sessionId: many(1), sessionName: null, count: 2 },
+      // The tie, by id: 47 of its 49, so the last two are left out.
+      ...Array.from({ length: 47 }, (_, i) => ({
+        sessionId: many(i + 2),
+        sessionName: null,
+        count: 1,
+      })),
+    ]);
+    // Every request, not the sum of the 50 rows (which is 56).
+    expect(answer.total).toBe(4 + 3 + 2 + 49);
+  });
+
+  it("?vault= and ?session= narrow inside the caller's vaults only", async () => {
     const vault = await usage(`?days=4&vault=${V2}`);
     expect(vault.total).toBe(2);
     expect(vault.byVault).toEqual([{ vaultId: V2, count: 2 }]);
-    expect(vault.byAgent).toEqual([
-      { agentId: A2, agentName: `bot-${A2}`, count: 2 },
+    expect(vault.bySession).toEqual([
+      { sessionId: A2, sessionName: `bot-${A2}`, count: 2 },
     ]);
     expect(vault.byDay.map((d) => d.count)).toEqual([1, 0, 1, 0]);
-    expect(await usage(`?days=4&agent=${A2}`)).toEqual(vault);
-    // Another organization's agent: zeros, with every day still there.
-    const foreign = await usage(`?days=4&agent=${OA}`);
+    expect(await usage(`?days=4&session=${A2}`)).toEqual(vault);
+    // Another organization's session: zeros, with every day still there.
+    const foreign = await usage(`?days=4&session=${OA}`);
     expect(foreign).toEqual({
       days: 4,
       total: 0,
       byDay: [3, 2, 1, 0].map((ago) => d(ago, 0)),
       byVault: [],
-      byAgent: [],
+      bySession: [],
       byResult: [],
-      byItem: [],
+      byService: [],
       extra: {},
     });
-    // This organization's agent named on the other one's vault: that row
+    // This organization's session named on the other one's vault: that row
     // is the other organization's.
-    expect((await usage(`?days=4&agent=${A1}`)).total).toBe(4);
-    expect((await usage(`?days=4&agent=${A1}`, OTHER, OTHER_ORG)).total).toBe(
+    expect((await usage(`?days=4&session=${A1}`)).total).toBe(4);
+    expect((await usage(`?days=4&session=${A1}`, OTHER, OTHER_ORG)).total).toBe(
       1,
     );
   });
@@ -404,11 +440,11 @@ describe.skipIf(!PROOF_URL)("GET /v2/usage (real PostgreSQL)", () => {
       expect(asked).toEqual([]);
       // Positive control: the same counters see a read that is let through.
       await usage(`?vault=${V1}`);
-      // Two SQL reads: the count by day and today's items.
+      // Two SQL reads: the count by day and today's services.
       expect(rawCalls).toBe(2);
       expect(asked).toHaveLength(1);
       // The count by day is bound to the vault and to the start of the
-      // span. Today's items to the vault (each join fenced too), to the
+      // span. Today's services to the vault (each join fenced too), to the
       // start of today. Nothing else.
       expect(bound).toEqual([
         [V1, `${day(29)}T00:00:00.000`],
@@ -426,20 +462,20 @@ describe.skipIf(!PROOF_URL)("GET /v2/usage (real PostgreSQL)", () => {
     const asked: {
       organizationId: string;
       vaultIds: string[];
-      agentId?: string;
+      sessionId?: string;
       since: string;
     }[] = [];
     hooks.initUsageExtraCounts(async (scope) => {
       asked.push({
         organizationId: scope.organizationId,
         vaultIds: [...scope.vaultIds].sort(),
-        agentId: scope.agentId,
+        sessionId: scope.sessionId,
         since: scope.since.toISOString(),
       });
       return { widgets: 7 };
     });
     expect((await usage("?days=4")).extra).toEqual({ widgets: 7 });
-    expect((await usage(`?days=30&vault=${V2}&agent=${A2}`)).extra).toEqual({
+    expect((await usage(`?days=30&vault=${V2}&session=${A2}`)).extra).toEqual({
       widgets: 7,
     });
     expect((await usage("?days=4", OTHER, OTHER_ORG)).extra).toEqual({
@@ -449,19 +485,19 @@ describe.skipIf(!PROOF_URL)("GET /v2/usage (real PostgreSQL)", () => {
       {
         organizationId: ORG,
         vaultIds: [V1, V2],
-        agentId: undefined,
+        sessionId: undefined,
         since: day(3) + FIRST,
       },
       {
         organizationId: ORG,
         vaultIds: [V2],
-        agentId: A2,
+        sessionId: A2,
         since: day(29) + FIRST,
       },
       {
         organizationId: OTHER_ORG,
         vaultIds: [OV],
-        agentId: undefined,
+        sessionId: undefined,
         since: day(3) + FIRST,
       },
     ]);
@@ -518,7 +554,7 @@ describe.skipIf(!PROOF_URL)("GET /v2/usage (real PostgreSQL)", () => {
     );
   });
 
-  describe("byItem: today's most used items", () => {
+  describe("byService: today's most used services", () => {
     const S = (n: number) => `${P}s${n}`;
     const APP = `${P}app`;
     const OS = `${P}os`;
@@ -532,10 +568,10 @@ describe.skipIf(!PROOF_URL)("GET /v2/usage (real PostgreSQL)", () => {
     const used = (
       n: number,
       vault: string,
-      items: string[],
+      services: string[],
       at: string,
-      agent = vault === V1 ? A1 : A2,
-    ) => ({ ...log(n, vault, agent, "allowed", at), itemIds: items });
+      session = vault === V1 ? A1 : A2,
+    ) => ({ ...log(n, vault, session, "allowed", at), serviceIds: services });
 
     beforeEach(async () => {
       await db.secret.createMany({
@@ -568,56 +604,56 @@ describe.skipIf(!PROOF_URL)("GET /v2/usage (real PostgreSQL)", () => {
           // The last instant of yesterday: not today.
           used(28, V1, [S(6), S(6), S(6)], day(1) + LAST),
           used(29, V1, [S(6)], day(1) + LAST),
-          // Another organization's vault, naming this one's item: never.
+          // Another organization's vault, naming this one's service: never.
           used(30, OV, [S(1), OS], day(0) + NOON, OA),
         ],
       });
     });
 
     it("names the top 5 of today, most first, with their names", async () => {
-      const { byItem } = await usage("?days=4");
-      expect(byItem).toEqual([
-        { itemId: S(1), name: "GitHub token", count: 3 },
-        { itemId: S(2), name: "Linear key", count: 2 },
+      const { byService } = await usage("?days=4");
+      expect(byService).toEqual([
+        { serviceId: S(1), name: "GitHub token", count: 3 },
+        { serviceId: S(2), name: "Linear key", count: 2 },
         // An app with no label is named after its provider.
-        { itemId: APP, name: "GitHub", count: 1 },
-        { itemId: S(5), name: "OpenAI key", count: 1 },
-        { itemId: S(3), name: "Sentry token", count: 1 },
+        { serviceId: APP, name: "GitHub", count: 1 },
+        { serviceId: S(5), name: "OpenAI key", count: 1 },
+        { serviceId: S(3), name: "Sentry token", count: 1 },
       ]);
       // Today only, and the same with ?days=30.
-      expect((await usage("?days=30")).byItem).toEqual(byItem);
-      // The other organization sees its own item only.
-      expect((await usage("?days=4", OTHER, OTHER_ORG)).byItem).toEqual([
-        { itemId: OS, name: "Other org key", count: 1 },
+      expect((await usage("?days=30")).byService).toEqual(byService);
+      // The other organization sees its own service only.
+      expect((await usage("?days=4", OTHER, OTHER_ORG)).byService).toEqual([
+        { serviceId: OS, name: "Other org key", count: 1 },
       ]);
     });
 
-    it("narrows with ?vault= and ?agent=", async () => {
+    it("narrows with ?vault= and ?session=", async () => {
       const v2 = [
-        { itemId: APP, name: "GitHub", count: 1 },
-        { itemId: S(3), name: "Sentry token", count: 1 },
-        { itemId: S(4), name: "Stripe test key", count: 1 },
+        { serviceId: APP, name: "GitHub", count: 1 },
+        { serviceId: S(3), name: "Sentry token", count: 1 },
+        { serviceId: S(4), name: "Stripe test key", count: 1 },
       ];
-      expect((await usage(`?days=4&vault=${V2}`)).byItem).toEqual(v2);
-      expect((await usage(`?days=4&agent=${A2}`)).byItem).toEqual(v2);
+      expect((await usage(`?days=4&vault=${V2}`)).byService).toEqual(v2);
+      expect((await usage(`?days=4&session=${A2}`)).byService).toEqual(v2);
     });
 
-    it("a deleted item drops out", async () => {
+    it("a deleted service drops out", async () => {
       // Control: it is there first.
-      expect((await usage("?days=4")).byItem[0]?.itemId).toBe(S(1));
+      expect((await usage("?days=4")).byService[0]?.serviceId).toBe(S(1));
       await db.secret.update({
         where: { id: S(1) },
         data: { deletedAt: new Date() },
       });
-      const ids = (await usage("?days=4")).byItem.map((i) => i.itemId);
+      const ids = (await usage("?days=4")).byService.map((i) => i.serviceId);
       expect(ids).not.toContain(S(1));
       expect(ids[0]).toBe(S(2));
     });
 
-    it("a moved item counts only where the caller can use it now", async () => {
+    it("a moved service counts only where the caller can use it now", async () => {
       // Control: there before the move, asking for the vault it is in.
       expect(
-        (await usage(`?days=4&vault=${V1}`)).byItem.map((i) => i.itemId),
+        (await usage(`?days=4&vault=${V1}`)).byService.map((i) => i.serviceId),
       ).toContain(S(1));
       // Moved to another vault: asking for the vault it left, it is gone.
       await db.secret.update({
@@ -625,7 +661,7 @@ describe.skipIf(!PROOF_URL)("GET /v2/usage (real PostgreSQL)", () => {
         data: { workspaceId: V2 },
       });
       expect(
-        (await usage(`?days=4&vault=${V1}`)).byItem.map((i) => i.itemId),
+        (await usage(`?days=4&vault=${V1}`)).byService.map((i) => i.serviceId),
       ).not.toContain(S(1));
       // Moved out of every vault the caller can use: gone, though its
       // requests were on this organization's vault.
@@ -634,23 +670,23 @@ describe.skipIf(!PROOF_URL)("GET /v2/usage (real PostgreSQL)", () => {
         data: { workspaceId: OV },
       });
       expect(
-        (await usage("?days=4")).byItem.map((i) => i.itemId),
+        (await usage("?days=4")).byService.map((i) => i.serviceId),
       ).not.toContain(S(1));
       // The other organization counts only rows on its own vaults: the
       // one request there that named it.
-      expect((await usage("?days=4", OTHER, OTHER_ORG)).byItem).toEqual([
-        { itemId: S(1), name: "GitHub token", count: 1 },
-        { itemId: OS, name: "Other org key", count: 1 },
+      expect((await usage("?days=4", OTHER, OTHER_ORG)).byService).toEqual([
+        { serviceId: S(1), name: "GitHub token", count: 1 },
+        { serviceId: OS, name: "Other org key", count: 1 },
       ]);
     });
 
     it("the old fields keep their shape next to the new ones", async () => {
       const answer = await usage("?days=4");
       expect(Object.keys(answer).sort()).toEqual([
-        "byAgent",
         "byDay",
-        "byItem",
         "byResult",
+        "byService",
+        "bySession",
         "byVault",
         "days",
         "extra",

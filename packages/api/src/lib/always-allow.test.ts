@@ -111,23 +111,23 @@ describe("reachesSomeone", () => {
 });
 
 describe("offersAlwaysAllow", () => {
-  const tool = { connectionId: "conn-1", toolId: "update_record" };
+  const tool = { serviceId: "service-1", toolId: "update_record" };
   const update = {
     method: "PATCH",
     path: "/v2/objects/people/records/1",
-    grantTool: tool,
+    alwaysAllowTool: tool,
   };
   const remove = {
     method: "DELETE",
     path: "/v2/objects/people/records/1",
-    grantTool: { ...tool, toolId: "delete_record" },
+    alwaysAllowTool: { ...tool, toolId: "delete_record" },
   };
 
   it("a card offers it only when no request on it reaches someone", () => {
     const send = {
       method: "POST",
       path: "/gmail/v1/users/me/messages/send",
-      grantTool: { connectionId: "conn-2", toolId: "send_email" },
+      alwaysAllowTool: { serviceId: "service-2", toolId: "send_email" },
     };
     expect(offersAlwaysAllow([update])).toBe(true);
     expect(offersAlwaysAllow([update, remove])).toBe(true);
@@ -135,17 +135,19 @@ describe("offersAlwaysAllow", () => {
     expect(offersAlwaysAllow([])).toBe(false);
   });
 
-  it("and only when every request names a grant tool the click can flip", () => {
-    // A request the catalog does not describe (a grant's "all other
-    // writes" catch-all, a custom rule, the Default Rule, a secret) has
-    // no permission row to flip: the click would change nothing the user
-    // can see, so it is not offered.
+  it("and only when every request names a tool the click can flip", () => {
+    // A request the catalog does not describe (an "all other writes"
+    // catch-all, a custom rule, the Default Rule, a secret) has no
+    // permission row to flip: the click would change nothing the user can
+    // see, so it is not offered.
     const unlisted = {
       method: "POST",
       path: "/services/data/v62.0/composite/sobjects",
     };
     expect(offersAlwaysAllow([unlisted])).toBe(false);
-    expect(offersAlwaysAllow([{ ...unlisted, grantTool: null }])).toBe(false);
+    expect(offersAlwaysAllow([{ ...unlisted, alwaysAllowTool: null }])).toBe(
+      false,
+    );
     expect(offersAlwaysAllow([update, unlisted])).toBe(false);
   });
 });

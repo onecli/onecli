@@ -64,8 +64,8 @@ describe("GET /auth.md", () => {
       headers: { Host: "evil.example.test", "X-Forwarded-Host": "evil.test" },
     });
     const text = await res.text();
-    expect(text).toContain(`POST ${API}/v2/agent-signups`);
-    expect(text).toContain(`${APP}/connect-agent`);
+    expect(text).toContain(`POST ${API}/v2/signups`);
+    expect(text).toContain(`${APP}/claim`);
     expect(text).toContain(WWW_AUTHENTICATE);
     expect(text).not.toContain("evil");
   });
@@ -73,8 +73,10 @@ describe("GET /auth.md", () => {
   it("names only calls the API serves", async () => {
     const text = await (await app.request("/auth.md")).text();
     for (const path of [
-      "/v2/agent-signups",
-      "/v2/agents/me",
+      "/v2/signups",
+      "/v2/signups/me/key",
+      "/v2/agent-sessions",
+      "/v2/agent-sessions/me",
       "/v2/skill",
       "/v1/gateway/ca",
     ]) {
@@ -88,7 +90,7 @@ describe("GET /auth.md", () => {
     for (const kind of ["identity_assertion", "service_auth", "anonymous"]) {
       expect(text).toContain(`\`${kind}\``);
     }
-    expect(text).toContain("A person approves every new agent");
+    expect(text).toContain("There is no anonymous access to them.");
   });
 
   it("holds no token and no long opaque string", async () => {
@@ -116,6 +118,48 @@ describe("GET /.well-known/oauth-protected-resource", () => {
   });
 });
 
+// Pages that named these calls live on in searches and caches. An assistant
+// read one, got a bare 404, and told its person our docs were ahead of our
+// deployment.
+describe("a call that is gone", () => {
+  it.each([
+    ["POST", "/v2/agent-session-requests"],
+    ["GET", "/v2/agent-session-requests"],
+    ["POST", "/v2/agent-session-requests/some-id/token"],
+    ["POST", "/v2/agent-signups"],
+    ["POST", "/v2/agent-signups/some-id/token"],
+  ])("%s %s answers 410 and names auth.md", async (method, path) => {
+    lookups.count = 0;
+    const res = await app.request(path, { method });
+    expect(res.status).toBe(410);
+    const { error } = errorBodySchema.parse(await res.json());
+    expect(error.code).toBe("gone");
+    expect(error.docUrl).toBe(`${API}/auth.md`);
+    expect(error.message).toBe(
+      `This call was removed, and the page that named it is old. Fetch ${API}/auth.md for how an agent gets a session now.`,
+    );
+    expect(lookups.count).toBe(0);
+  });
+
+  it("takes no path beside it", async () => {
+    for (const path of ["/v2/agent-signups-x", "/v2/agent-session"]) {
+      expect((await app.request(path)).status, path).toBe(404);
+    }
+    expect((await app.request("/v2/agent-sessions")).status).toBe(401);
+  });
+
+  it("is in no document of the API", async () => {
+    const { REMOVED_V2_PATHS } = await import("../lib/openapi/removed");
+    const { default: spec } = await import("../../openapi/v2.json");
+    for (const gone of REMOVED_V2_PATHS) {
+      const named = Object.keys(spec.paths).filter((path) =>
+        path.startsWith(`/v2${gone}`),
+      );
+      expect(named).toEqual([]);
+    }
+  });
+});
+
 describe("a 401", () => {
   it("on /v2 names the metadata and auth.md, in headers and body", async () => {
     const res = await app.request("/v2/vaults");
@@ -128,8 +172,8 @@ describe("a 401", () => {
   });
 
   it("reads the same for no credential and a wrong one", async () => {
-    const none = await app.request("/v2/agents/me");
-    const wrong = await app.request("/v2/agents/me", {
+    const none = await app.request("/v2/agent-sessions/me");
+    const wrong = await app.request("/v2/agent-sessions/me", {
       headers: { Authorization: "Bearer not-a-credential" },
     });
     expect(none.status).toBe(401);
@@ -158,7 +202,8 @@ describe("a 401", () => {
     expect(missing.status).toBe(404);
     expect(missing.headers.get("www-authenticate")).toBeNull();
     const body = errorBodySchema.parse(await missing.json());
-    expect(body.error.docUrl).toBeUndefined();
+    // Not `auth.md`: a wrong path says nothing about the caller's sign-in.
+    expect(body.error.docUrl).toBe("https://onecli.sh/docs/llms.txt");
   });
 
   it("leaves a route's own WWW-Authenticate as it is", async () => {

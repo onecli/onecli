@@ -93,6 +93,8 @@ export interface PublicOriginsEnvBag {
   agentProxyScheme?: string;
   agentProxyTlsAddress?: string;
   gatewayBaseUrl?: string;
+  mcpUrl?: string;
+  mcpGatewayUrl?: string;
 }
 
 export type OriginsMode = "ports" | "proxy";
@@ -114,6 +116,18 @@ export interface ResolvedPublicOrigins {
   api: string;
   /** Gateway HTTP origin; in proxy mode `external + "/gw"` (prefix-strip). */
   gateway: string;
+  /**
+   * Where chat apps connect over MCP (`/mcp` on it) and sign in. The api
+   * origin, unless `ONECLI_MCP_URL` names another: a deployment that serves
+   * MCP on a host of its own.
+   */
+  mcp: string;
+  /**
+   * The gateway origin the MCP endpoint sends agent sessions' calls to,
+   * when `ONECLI_MCP_GATEWAY_URL` names one. Unset: the endpoint chooses
+   * (mcp/gateway-call.ts).
+   */
+  mcpGateway?: string;
   /**
    * Scheme-less `host:port`, the gateway's PLAIN proxy address. Agents use
    * it with http, unless ONECLI_AGENT_PROXY_SCHEME is https (see
@@ -140,6 +154,7 @@ export interface ResolvedPublicOrigins {
     external: ResolvedOriginSource;
     api: ResolvedOriginSource;
     gateway: ResolvedOriginSource;
+    mcp: ResolvedOriginSource;
     agentProxyAddress: ResolvedOriginSource;
     agentProxyScheme: ResolvedOriginSource;
     agentProxyTlsAddress: ResolvedOriginSource;
@@ -266,6 +281,25 @@ const validateAgentProxyAddress = (
     ]);
   }
   return trimmed;
+};
+
+/**
+ * The MCP addresses are new names, so they are read strictly: a plain
+ * origin. `fixedPath`: why no path can be given.
+ */
+const validateMcpOrigin = (
+  name: string,
+  raw: string,
+  fixedPath: string,
+): string => {
+  const normalized = normalizeOrigin(raw);
+  if (!normalized) {
+    throw new OriginConfigError(`${name}="${raw}" is not a plain origin.`, [
+      "Use scheme://host[:port] with no path, query, or credentials:",
+      fixedPath,
+    ]);
+  }
+  return normalized;
 };
 
 /**
@@ -428,12 +462,35 @@ export const resolvePublicOrigins = (
     ? { source: "set", envVar: "ONECLI_AGENT_PROXY_TLS_ADDRESS" }
     : { source: "default" };
 
+  // ── mcp ───────────────────────────────────────────────────────────────
+  const mcpSet = firstConfigured(env.mcpUrl);
+  const mcp = mcpSet
+    ? validateMcpOrigin(
+        "ONECLI_MCP_URL",
+        mcpSet,
+        "the MCP endpoint is always /mcp on it.",
+      )
+    : api;
+  const mcpSource: ResolvedOriginSource = mcpSet
+    ? { source: "set", envVar: "ONECLI_MCP_URL" }
+    : { source: "derived" };
+  const mcpGatewaySet = firstConfigured(env.mcpGatewayUrl);
+  const mcpGateway = mcpGatewaySet
+    ? validateMcpOrigin(
+        "ONECLI_MCP_GATEWAY_URL",
+        mcpGatewaySet,
+        "a call is always /r/<host>/<path> on it.",
+      )
+    : undefined;
+
   return {
     external,
     mode,
     app: external,
     api,
     gateway,
+    mcp,
+    mcpGateway,
     agentProxyAddress: agentProxy,
     agentGateway,
     externalConfigured,
@@ -441,6 +498,7 @@ export const resolvePublicOrigins = (
       external: externalSource,
       api: apiSource,
       gateway: gatewaySource,
+      mcp: mcpSource,
       agentProxyAddress: agentProxySource,
       agentProxyScheme: agentProxySchemeSource,
       agentProxyTlsAddress: agentProxyTlsSource,
@@ -465,6 +523,29 @@ const loopbackTwin = (origin: string): string | undefined => {
 
 const originHost = (origin: string) => parseOrigin(origin)?.[2];
 
+/**
+ * A configured origin spelled the way a browser sends `Origin`: lowercase
+ * host, no default port, compressed IP literal. The trusted set is matched
+ * exactly, so `HTTPS://OneCLI.Example.com:443` would otherwise never match its
+ * own dashboard. Only values `normalizeOrigin` accepts are respelled; anything
+ * else (a legacy alias with a path, a port `URL` rejects) stays as written, so
+ * no origin that wasn't configured can join the set, the opaque "null" least
+ * of all. Advertised URLs keep the operator's spelling; only matching changes.
+ *
+ * The gateway's `browser_origin` (`apps/gateway/crates/context/src/origins.rs`)
+ * spells them the same way, by the same URL standard, so a dashboard the API
+ * trusts is one the gateway answers (`trusted-origins-vectors.json`).
+ */
+const browserOrigin = (origin: string): string => {
+  const normalized = normalizeOrigin(origin);
+  if (!normalized) return origin;
+  try {
+    return new URL(normalized).origin;
+  } catch {
+    return origin;
+  }
+};
+
 export interface TrustedOrigins {
   origins: string[];
   warnings: string[];
@@ -481,8 +562,10 @@ export const buildTrustedOrigins = (
   extraCsv?: string,
 ): TrustedOrigins => {
   const warnings: string[] = [];
-  const origins = [resolved.app];
-  const appTwin = loopbackTwin(resolved.app);
+  const app = browserOrigin(resolved.app);
+  const api = browserOrigin(resolved.api);
+  const origins = [app];
+  const appTwin = loopbackTwin(app);
   if (appTwin) origins.push(appTwin);
 
   for (const entry of extraCsv?.split(",") ?? []) {
@@ -490,7 +573,7 @@ export const buildTrustedOrigins = (
     if (!trimmed) continue;
     const normalized = normalizeOrigin(trimmed);
     if (normalized) {
-      origins.push(normalized);
+      origins.push(browserOrigin(normalized));
     } else {
       warnings.push(
         `ONECLI_TRUSTED_ORIGINS entry "${trimmed}" is not a valid ` +
@@ -504,10 +587,10 @@ export const buildTrustedOrigins = (
   // config — and better-auth already trusts its own baseURL origin.
   if (
     resolved.sources.api.source !== "default" &&
-    originHost(resolved.api) !== originHost(resolved.app)
+    originHost(api) !== originHost(app)
   ) {
-    origins.push(resolved.api);
-    const apiTwin = loopbackTwin(resolved.api);
+    origins.push(api);
+    const apiTwin = loopbackTwin(api);
     if (apiTwin) origins.push(apiTwin);
   }
 
@@ -566,6 +649,7 @@ export const formatOriginsBanner = (
   `  external     ${resolved.external} ${sourceTag(resolved.sources.external)}`,
   `  api          ${resolved.api} ${sourceTag(resolved.sources.api)}`,
   `  gateway      ${resolved.gateway} ${sourceTag(resolved.sources.gateway)}`,
+  `  mcp          ${resolved.mcp} ${sourceTag(resolved.sources.mcp)}`,
   `  agent proxy  ${resolved.agentProxyAddress} ${sourceTag(resolved.sources.agentProxyAddress)}`,
   `  agents told  ${resolved.agentGateway.scheme}://${resolved.agentGateway.address} scheme ${sourceTag(resolved.sources.agentProxyScheme)} tls address ${sourceTag(resolved.sources.agentProxyTlsAddress)}`,
 ];
@@ -591,6 +675,8 @@ const readEnvBag = (): PublicOriginsEnvBag => ({
   agentProxyScheme: process.env.ONECLI_AGENT_PROXY_SCHEME,
   agentProxyTlsAddress: process.env.ONECLI_AGENT_PROXY_TLS_ADDRESS,
   gatewayBaseUrl: process.env.GATEWAY_BASE_URL,
+  mcpUrl: process.env.ONECLI_MCP_URL,
+  mcpGatewayUrl: process.env.ONECLI_MCP_GATEWAY_URL,
 });
 
 export const resolveOriginsFromEnv = (): ResolvedPublicOrigins =>
@@ -599,11 +685,25 @@ export const resolveOriginsFromEnv = (): ResolvedPublicOrigins =>
 /** The dashboard origin — where a browser opens OneCLI. */
 export const appOrigin = (): string => resolveOriginsFromEnv().app;
 
+/**
+ * The dashboard origin as a browser sends it in `Origin`: the spelling the
+ * trusted set holds, for an allow-list pinned to the dashboard alone. Links
+ * keep {@link appOrigin}'s spelling.
+ */
+export const browserAppOrigin = (): string => browserOrigin(appOrigin());
+
 /** The api-server origin — OAuth redirect base, CLI api-host, /v1 calls. */
 export const apiOrigin = (): string => resolveOriginsFromEnv().api;
 
 /** The gateway HTTP origin (approvals, vault status) — NOT the CONNECT proxy. */
 export const gatewayHttpOrigin = (): string => resolveOriginsFromEnv().gateway;
+
+/** The MCP origin: where chat apps connect and sign in. */
+export const mcpOrigin = (): string => resolveOriginsFromEnv().mcp;
+
+/** The gateway origin named for the MCP endpoint's calls, when one is. */
+export const mcpGatewayOrigin = (): string | undefined =>
+  resolveOriginsFromEnv().mcpGateway;
 
 /** Scheme-less host:port agent containers use as their CONNECT proxy target. */
 export const agentProxyAddress = (): string =>

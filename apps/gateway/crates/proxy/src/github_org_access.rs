@@ -30,7 +30,7 @@ use hyper::{Method, StatusCode};
 /// The provider whose OAuth token these refusals concern. A GitHub App
 /// (`github-app`) installation token is authorized by the installation
 /// itself, so neither refusal applies to it.
-pub const GITHUB_OAUTH_PROVIDER: &str = "github";
+pub const GITHUB_OAUTH_PROVIDER: &str = apps::GITHUB_PROVIDER;
 
 /// The REST API host the refusals are read from.
 const GITHUB_API_HOST: &str = "api.github.com";
@@ -340,24 +340,24 @@ pub fn record_writes(
 
 /// The agent-facing message. Names the organization, says the request was not
 /// retried, and gives the user's next step for this reason.
-pub fn message(refusal: &OrgRefusal, connect_url: &str) -> String {
+pub fn message(refusal: &OrgRefusal, url: &str) -> String {
     let org = &refusal.org;
     match refusal.reason {
         Reason::ApprovalRequired => format!(
             "The GitHub organization {org} has not approved OneCLI yet, so GitHub refused \
              this request. This is not something a retry or a new authorization link can \
-             fix: the user must request access and an owner of {org} must grant it. Do not \
-             retry and do not share GitHub authorization links. Give the user this link, \
+             fix: your person must request access and an owner of {org} must grant it. Do not \
+             retry and do not share GitHub authorization links. Give your person this link, \
              which explains both steps and gives them a message to send their admin: \
-             {connect_url}. Retry once the user confirms access was granted."
+             {url}. Retry once your person confirms access was granted."
         ),
         Reason::SsoRequired => format!(
-            "The GitHub organization {org} requires SAML single sign-on, and the user's \
+            "The GitHub organization {org} requires SAML single sign-on, and your person's \
              GitHub connection was authorized without an active {org} SSO session, so \
              GitHub refused this request. Following GitHub's SSO link does not fix the \
              saved connection. Do not retry and do not share GitHub authorization links. \
-             Give the user this link, which walks them through signing in to {org} SSO \
-             and reconnecting GitHub: {connect_url}. Retry once the user confirms they \
+             Give your person this link, which walks them through signing in to {org} SSO \
+             and reconnecting GitHub: {url}. Retry once your person confirms they \
              reconnected."
         ),
     }
@@ -761,7 +761,7 @@ mod tests {
                     org: "acme".into(),
                     reason,
                 },
-                "https://app.example.com/connections/apps/github?org_access=acme",
+                "https://app.example.com/v/v1?add=github&org_access=acme",
             );
             assert!(m.contains("acme"));
             assert!(m.contains("org_access=acme"));

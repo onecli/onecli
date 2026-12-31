@@ -55,16 +55,16 @@ describe("PROXY protocol v2", () => {
         gw.port,
         Buffer.concat([
           proxyHeaderV4(CLIENT, 40_001),
-          plainProxyGet(upstream.url("/v1/models"), "aoc_not_a_real_token"),
+          plainProxyGet(upstream.url("/v1/models"), "tok_not_a_real_token"),
         ]),
       );
 
       expect(reply.startsWith("HTTP/1.1 407")).toBe(true);
-      await gw.waitForLog("HTTP proxy rejected: invalid agent token");
+      await gw.waitForLog("HTTP proxy rejected: invalid session token");
       const line = gw
         .logs()
         .split("\n")
-        .find((l) => l.includes("HTTP proxy rejected: invalid agent token"));
+        .find((l) => l.includes("HTTP proxy rejected: invalid session token"));
       const peer: unknown = (
         JSON.parse(line ?? "{}") as Record<string, unknown>
       )["peer"];
@@ -157,11 +157,11 @@ describe("PROXY protocol v2", () => {
         gw.port,
         Buffer.concat([
           proxyHeaderV4("198.51.100.78", 43_000),
-          // Not exactly an agent credential: refused with no lookup.
+          // Not exactly a session's token: refused with no lookup.
           plainProxyGet("http://127.0.0.1:9/x", "oc_agent_not_a_real_token"),
         ]),
       );
-      await gw.waitForLog("HTTP proxy rejected: invalid agent token");
+      await gw.waitForLog("HTTP proxy rejected: invalid session token");
       // Only what the probes wrote: the boot lines come before
       // "listening for connections".
       const lines = gw.logs().split("\n");
@@ -169,7 +169,7 @@ describe("PROXY protocol v2", () => {
         l.includes("listening for connections"),
       );
       const marker = lines.findIndex((l) =>
-        l.includes("HTTP proxy rejected: invalid agent token"),
+        l.includes("HTTP proxy rejected: invalid session token"),
       );
       expect(start).toBeGreaterThanOrEqual(0);
       expect(marker).toBeGreaterThan(start);
@@ -198,7 +198,7 @@ describe("PROXY protocol v2", () => {
         gw.port,
         Buffer.concat([
           proxyHeaderV4(probe, 42_000),
-          plainProxyGet(upstream.url("/v1/models"), "aoc_not_a_real_token"),
+          plainProxyGet(upstream.url("/v1/models"), "tok_not_a_real_token"),
         ]),
       );
       expect(reply.startsWith("HTTP/1.1 407")).toBe(true);
@@ -208,7 +208,7 @@ describe("PROXY protocol v2", () => {
         gw.port,
         Buffer.concat([
           proxyHeaderV4("127.0.0.1", 42_001),
-          plainProxyGet(upstream.url("/v1/models"), "aoc_not_a_real_token"),
+          plainProxyGet(upstream.url("/v1/models"), "tok_not_a_real_token"),
         ]),
       );
       expect(node.reply.startsWith("HTTP/1.1 407")).toBe(true);
@@ -226,7 +226,7 @@ describe("PROXY protocol v2", () => {
       gw.port,
       Buffer.concat([
         proxyHeaderV4(CLIENT, 40_003),
-        plainProxyGet(upstream.url("/v1/models"), "aoc_not_a_real_token"),
+        plainProxyGet(upstream.url("/v1/models"), "tok_not_a_real_token"),
       ]),
       2_000,
     );
@@ -236,7 +236,7 @@ describe("PROXY protocol v2", () => {
     // And plain traffic works as it always did.
     const res = await throughProxy(gw.origin, {
       url: upstream.url("/v1/models"),
-      token: "aoc_not_a_real_token",
+      token: "tok_not_a_real_token",
     });
     expect(res.status).toBe(407);
   });

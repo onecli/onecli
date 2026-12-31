@@ -30,9 +30,9 @@ vi.hoisted(() => {
 });
 
 const services = vi.hoisted(() => ({
-  updateAgent: vi.fn(),
-  getAgentDetail: vi.fn(),
-  setAgentImage: vi.fn(),
+  updateSecret: vi.fn(),
+  listSecrets: vi.fn(),
+  setOrganizationLogo: vi.fn(),
 }));
 
 vi.mock("@onecli/db", async () => {
@@ -77,16 +77,17 @@ vi.mock("@onecli/db", async () => {
   return mock;
 });
 
-vi.mock("../services/agent-service", () => ({
-  getAgentDetail: services.getAgentDetail,
-  updateAgent: services.updateAgent,
-  deleteAgent: vi.fn(),
+vi.mock("../services/secret-service", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../services/secret-service")>()),
+  listSecrets: services.listSecrets,
+  updateSecret: services.updateSecret,
 }));
 
-vi.mock("../services/agent-image-service", () => ({
-  setAgentImage: services.setAgentImage,
-  clearAgentImage: vi.fn(),
-  MAX_AGENT_IMAGE_BYTES: 1024 * 1024,
+vi.mock("../services/organization-logo-service", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("../services/organization-logo-service")
+  >()),
+  setOrganizationLogo: services.setOrganizationLogo,
 }));
 
 const ORIGIN = "https://app.example.com";
@@ -96,6 +97,8 @@ const AUTH = {
   "x-workspace-id": "p1",
 };
 const JSON_AUTH = { ...AUTH, "content-type": "application/json" };
+// The organization's logo takes a signed-in person, never a key.
+const SIGNED_IN = { "x-signed-in": "user-1", "x-organization-id": "org-1" };
 const URL_BASE = "http://api.test";
 
 // The sizes are written out here, not read from the constant, so a change
@@ -104,8 +107,8 @@ const TEN_MB = 10 * 1024 * 1024;
 
 let server: Hono;
 
-/** A JSON body of exactly `bytes` bytes that would rename an agent. */
-const agentBody = (bytes: number) => {
+/** A JSON body of exactly `bytes` bytes that would rename a secret. */
+const secretBody = (bytes: number) => {
   const head = '{"name":"big","pad":"';
   const tail = '"}';
   return head + "a".repeat(bytes - head.length - tail.length) + tail;
@@ -136,7 +139,12 @@ beforeAll(async () => {
   const { createApiApp } = await import("../app");
   const { requestBodyLimit } = await import("./request-body");
   const apiApp = createApiApp(
-    { getSession: async () => null },
+    {
+      getSession: async (request) =>
+        request.headers.has("x-signed-in")
+          ? { id: "ext-1", email: "admin@example.com" }
+          : null,
+    },
     {
       hooks: {
         // A stand-in access check, so both editions run one law here:
@@ -149,7 +157,7 @@ beforeAll(async () => {
         },
         // No plan limits: they are not this suite's.
         resourceHooks: {
-          beforeCreateAgent: async () => {},
+          beforeStartAgentSession: async () => {},
           beforeCreateSecret: async () => {},
           beforeCreateWorkspace: async () => {},
           workspaceLimit: async () => ({
@@ -171,8 +179,8 @@ beforeAll(async () => {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  services.updateAgent.mockResolvedValue(undefined);
-  services.getAgentDetail.mockResolvedValue({ id: "a1", name: "big" });
+  services.updateSecret.mockResolvedValue(undefined);
+  services.listSecrets.mockResolvedValue([]);
 });
 
 describe("the cap on a request body", () => {
@@ -184,39 +192,39 @@ describe("the cap on a request body", () => {
   });
 
   it("refuses a body over the cap that says its length, before the route", async () => {
-    const body = agentBody(TEN_MB + 1);
-    const res = await server.request("/v1/agents/a1", {
+    const body = secretBody(TEN_MB + 1);
+    const res = await server.request("/v1/secrets/s1", {
       method: "PATCH",
       headers: { ...JSON_AUTH, "content-length": String(body.length) },
       body,
     });
     await refused(res);
-    expect(services.updateAgent).not.toHaveBeenCalled();
+    expect(services.updateSecret).not.toHaveBeenCalled();
   });
 
   it("refuses the same body sent in chunks with no length", async () => {
-    const req = new Request(`${URL_BASE}/v1/agents/a1`, {
+    const req = new Request(`${URL_BASE}/v1/secrets/s1`, {
       method: "PATCH",
       headers: JSON_AUTH,
-      body: streamed(agentBody(TEN_MB + 1)),
+      body: streamed(secretBody(TEN_MB + 1)),
       duplex: "half",
     } as RequestInit);
     expect(req.headers.has("content-length")).toBe(false);
     await refused(await server.request(req));
-    expect(services.updateAgent).not.toHaveBeenCalled();
+    expect(services.updateSecret).not.toHaveBeenCalled();
   });
 
   it("a body of exactly the cap reaches its route, either way of sending", async () => {
-    const body = agentBody(TEN_MB);
-    const withLength = await server.request("/v1/agents/a1", {
+    const body = secretBody(TEN_MB);
+    const withLength = await server.request("/v1/secrets/s1", {
       method: "PATCH",
       headers: { ...JSON_AUTH, "content-length": String(body.length) },
       body,
     });
     expect(withLength.status).toBe(200);
-    expect(services.updateAgent).toHaveBeenCalledTimes(1);
+    expect(services.updateSecret).toHaveBeenCalledTimes(1);
     const inChunks = await server.request(
-      new Request(`${URL_BASE}/v1/agents/a1`, {
+      new Request(`${URL_BASE}/v1/secrets/s1`, {
         method: "PATCH",
         headers: JSON_AUTH,
         body: streamed(body),
@@ -224,12 +232,12 @@ describe("the cap on a request body", () => {
       } as RequestInit),
     );
     expect(inChunks.status).toBe(200);
-    expect(services.updateAgent).toHaveBeenCalledTimes(2);
+    expect(services.updateSecret).toHaveBeenCalledTimes(2);
   });
 
   it("covers a path outside the API's own, and one no route owns", async () => {
-    const body = agentBody(TEN_MB + 1);
-    for (const path of ["/beside-the-api", "/v2/agents", "/nowhere"]) {
+    const body = secretBody(TEN_MB + 1);
+    for (const path of ["/beside-the-api", "/v2/agent-sessions", "/nowhere"]) {
       const res = await server.request(path, {
         method: "POST",
         headers: { ...JSON_AUTH, "content-length": String(body.length) },
@@ -237,11 +245,11 @@ describe("the cap on a request body", () => {
       });
       await refused(res);
     }
-    expect(services.updateAgent).not.toHaveBeenCalled();
+    expect(services.updateSecret).not.toHaveBeenCalled();
   });
 
   it("a request with no body is not touched", async () => {
-    const res = await server.request("/v1/agents/a1", { headers: AUTH });
+    const res = await server.request("/v1/secrets", { headers: AUTH });
     expect(res.status).toBe(200);
     const none = await server.request("/v1/nothing-here");
     expect(none.status).toBe(404);
@@ -259,25 +267,25 @@ describe("the cap on a request body", () => {
 
   it("a route with a smaller cap of its own still gives its own refusal", async () => {
     const image = new Uint8Array(1024 * 1024 + 1);
-    const res = await server.request("/v1/agents/a1/image", {
+    const res = await server.request("/v2/org/logo", {
       method: "PUT",
       headers: {
-        ...AUTH,
+        ...SIGNED_IN,
         "content-type": "image/png",
         "content-length": String(image.length),
       },
       body: image,
     });
-    expect(res.status).toBe(413);
+    expect(res.status).toBe(422);
     const body = (await res.json()) as { error: { message: string } };
-    expect(body.error.message).toBe("Images are capped at 1MB.");
+    expect(body.error.message).toBe("Use an image of at most 1 MB.");
     expect(body.error.message).not.toBe(REQUEST_BODY_TOO_LARGE);
-    expect(services.setAgentImage).not.toHaveBeenCalled();
+    expect(services.setOrganizationLogo).not.toHaveBeenCalled();
   });
 
   it("a browser can read the refusal: it carries the CORS headers", async () => {
-    const body = agentBody(TEN_MB + 1);
-    const res = await server.request("/v1/agents/a1", {
+    const body = secretBody(TEN_MB + 1);
+    const res = await server.request("/v1/secrets/s1", {
       method: "PATCH",
       headers: {
         ...JSON_AUTH,

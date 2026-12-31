@@ -20,10 +20,9 @@ import {
   findMembershipRole,
   findSessionUserByExternalId,
   findSessionUserById,
-  findUserIdentityByEmail,
   findWorkspaceInOrgs,
-  upsertSessionUser,
 } from "@onecli/api/services/web-session-user";
+import { syncSessionUserRow } from "@onecli/api/services/user-identity-service";
 import { joinSignInOrganization } from "@private/server";
 
 export interface UserContext {
@@ -50,20 +49,12 @@ const resolveAuthenticatedUser = async () => {
   let user = await findSessionUserByExternalId(session.id);
 
   if (!user && session.email) {
-    const existedByEmail = await findUserIdentityByEmail(session.email);
-
-    if (existedByEmail && existedByEmail.externalAuthId !== session.id) {
-      const decision = await resolveIdentityConflict(existedByEmail, session);
-      if (decision === "reject") {
-        throw new Error(IDENTITY_CONFLICT_ERROR);
-      }
-    }
-
-    const dbUser = await upsertSessionUser({
-      id: session.id,
-      email: session.email,
-      name: session.name,
-    });
+    const synced = await syncSessionUserRow(
+      { ...session, email: session.email },
+      resolveIdentityConflict,
+    );
+    if (synced === "conflict") throw new Error(IDENTITY_CONFLICT_ERROR);
+    const { user: dbUser, firstSignIn } = synced;
 
     // Mirror the /v1/auth/session ordering: the sign-in organization's
     // membership is granted before the default-workspace check so a
@@ -71,7 +62,7 @@ const resolveAuthenticatedUser = async () => {
     // self-skips.
     await joinSignInOrganization(session, dbUser);
 
-    if (!existedByEmail) {
+    if (firstSignIn) {
       const defaultWorkspace = await findUserDefaultWorkspace(dbUser.id);
       if (!defaultWorkspace) {
         await ensureUserOrganization(dbUser.id, dbUser.email);
@@ -85,7 +76,7 @@ const resolveAuthenticatedUser = async () => {
 
   // Apply the build's session policy, as /v1/auth/session does. It sits
   // OUTSIDE the slow-path block above, so existing users (found directly by
-  // externalAuthId) are covered too. Server actions/RSC surface the message
+  // externalAuthId) are covered too. A server component surfaces the message
   // as a thrown error; the login page owns the richer 401 UX.
   const denial = await getSessionEnforcer()?.(session, {
     id: user.id,
@@ -135,8 +126,8 @@ export const resolveWorkspaceContext = async (
     // workspace shared with them (directly or via a
     // group); admins/owners may target any workspace in their org. Bindings are the
     // sole usage gate since step 13b — the creator arm was dropped. Keeping this
-    // in lockstep is what lets workspace sharing work for server actions, not just
-    // API-client calls. (`memberOrgIds` is active-only, so suspension is already
+    // in lockstep is what lets workspace sharing work for server components, not
+    // just API-client calls. (`memberOrgIds` is active-only, so suspension is already
     // handled upstream.)
     const workspace = await findWorkspaceInOrgs(
       headerWorkspaceId,
@@ -174,12 +165,12 @@ export const resolveWorkspaceContext = async (
     }
   }
 
-  // Distinguish "no header" from "header pointed at a workspace this user can't
+  // Distinguish "no header" from "header pointed at a vault this user can't
   // access" — the old message claimed the header was missing in both cases,
   // which made an access-denied look like a plumbing bug.
   throw new Error(
     headerWorkspaceId
-      ? "Forbidden: no access to the requested workspace"
+      ? "Forbidden: no access to the requested vault"
       : "X-Workspace-Id header is required",
   );
 };
@@ -254,12 +245,13 @@ export const resolveOrgContextWithRole =
     return { ...ctx, role };
   };
 
-// Org-admin gate for server actions. Admin-screen data flows through server
-// actions, which compile to POST endpoints any authenticated user can invoke —
-// so an admin-only action must authenticate the caller's *role*, not just
-// membership, exactly like the API auth middleware does. requireStanding throws
-// (ServiceError FORBIDDEN) for members and non-members, mirroring the API's
-// 403. Drop-in replacement for resolveOrgContext in any admin-only action.
+// Org-admin gate for a server-side read (a route guard, a server component).
+// The dashboard has no server actions: its data flows through `/v2`, which
+// checks the caller's role itself. A server-side caller that is admin-only
+// must check the *role* too, not just membership, exactly like the API auth
+// middleware does. requireStanding throws (ServiceError FORBIDDEN) for members
+// and non-members, mirroring the API's 403. Drop-in replacement for
+// resolveOrgContext in any admin-only caller.
 export const requireOrgAdminContext = async (): Promise<OrgContext> => {
   const ctx = await resolveOrgContext();
   await requireStanding(ctx.userId, ctx.organizationId, "admin");

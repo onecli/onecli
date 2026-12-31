@@ -1,7 +1,9 @@
 // install.sh's networking provisioning, driven through its hidden hooks
 // (--provision-url-env writes to $HOME/.onecli/.env with no Docker;
-// --print-resolved prints the addresses the stack would advertise). Each
-// case runs against a scratch HOME, so nothing touches a real install.
+// --print-resolved prints the addresses the stack would advertise), and its
+// upgrade of a database from before 3.2 (--upgrade-database and
+// --fix-gateway-data-owner, against a stub docker on PATH). Each case runs
+// against a scratch HOME, so nothing touches a real install.
 
 import { execFileSync } from "node:child_process";
 import {
@@ -325,4 +327,264 @@ test("an IPv6 bind with no host name refuses, after freezing a URL that parses",
   });
   assert.equal(set.status, 0, set.stderr);
   rmSync(set.home, { recursive: true, force: true });
+});
+
+test("only 3.2 and later (and latest) refuse a database the vault move skipped", () => {
+  const cases = {
+    latest: "yes",
+    "3.3.1": "yes",
+    "3.2.0": "yes",
+    "v3.2": "yes",
+    3: "yes",
+    "4.0.0": "yes",
+    "3.1.0": "no",
+    "3.0": "no",
+    "2.20.0": "no",
+    1.45: "no",
+    "v1.44.2": "no",
+  };
+  for (const [version, expected] of Object.entries(cases)) {
+    const r = run(["--print-needs-moved-database"], {
+      ONECLI_VERSION: version,
+    });
+    assert.equal(r.stdout.trim(), expected, version);
+    rmSync(r.home, { recursive: true, force: true });
+  }
+});
+
+/**
+ * A `docker` and a `curl` on PATH that act out an install's database.
+ * `docker` logs each call (with the ONECLI_VERSION it ran under) to
+ * calls.log and answers the database's questions from the fixture: `tables`
+ * is the to_regclass row (migrations|vaults|profiles), `anyTable` whether
+ * the schema holds any table (asked only with no migrations table),
+ * `applied` whether the 3.2 migration ran, `unmoved` the vaults with no
+ * profile.
+ * Once the vault move has run, `after` (a moved database by default)
+ * answers instead.
+ */
+const stubDatabase = (fixture) => {
+  const bin = mkdtempSync(join(tmpdir(), "onecli-db-stub-"));
+  const log = join(bin, "calls.log");
+  const marker = join(bin, "moved");
+  const after = fixture.after ?? { tables: "t|t|t", unmoved: 0 };
+  const answers = (f) => `case "$sql" in
+      *to_regclass*) echo "${f.tables}" ;;
+      *pg_tables*) echo "sql:any-table" >> "${log}"; echo "${f.anyTable ?? "f"}" ;;
+      *_prisma_migrations*) echo "${f.applied ?? 0}" ;;
+      *access_profile_vaults*) echo "sql:unmoved" >> "${log}"; echo "${f.unmoved ?? 0}" ;;
+      *'"vaults"'*) echo "sql:vaults" >> "${log}"; echo "${f.unmoved ?? 0}" ;;
+    esac`;
+  writeFileSync(
+    join(bin, "docker"),
+    `#!/bin/sh
+echo "ONECLI_VERSION=\${ONECLI_VERSION:-} $*" >> "${log}"
+case "$*" in
+  *"exec -T postgres"*)
+    sql=$(cat)
+    if [ -f "${marker}" ]; then
+    ${answers(after)}
+    else
+    ${answers(fixture)}
+    fi
+    ;;
+  *"vault-move.mjs"*) echo "agents moved: 2"; : > "${marker}"; exit ${fixture.move ?? 0} ;;
+  *"up -d --wait api"*) exit ${fixture.apiUp ?? 0} ;;
+esac
+exit 0
+`,
+    { mode: 0o755 },
+  );
+  writeFileSync(
+    join(bin, "curl"),
+    `#!/bin/sh
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift ;;
+    http*) echo "curl $1" >> "${log}" ;;
+  esac
+  shift
+done
+echo "services: {}" > "$out"
+`,
+    { mode: 0o755 },
+  );
+  const calls = () => readFileSync(log, "utf8").trim().split("\n");
+  return { bin, PATH: `${bin}:${process.env.PATH}`, calls };
+};
+
+const stepCalls = (calls) =>
+  calls.filter((line) => line.startsWith("ONECLI_VERSION=3.1.0 "));
+
+test("a database past the 3.2 migration, moved, or empty skips the vault move", () => {
+  for (const fixture of [
+    { tables: "t|t|t", applied: 1 },
+    { tables: "t|t|t", applied: 0, unmoved: 0 },
+    { tables: "f|f|f", anyTable: "f" },
+  ]) {
+    const db = stubDatabase(fixture);
+    const r = run(["--upgrade-database"], { PATH: db.PATH });
+    assert.equal(r.status, 0, r.stderr);
+    assert.doesNotMatch(r.stdout, /Moving it to vaults/);
+    assert.deepEqual(stepCalls(db.calls()), [], JSON.stringify(fixture));
+    assert.ok(!db.calls().some((c) => c.startsWith("curl ")));
+    rmSync(r.home, { recursive: true, force: true });
+    rmSync(db.bin, { recursive: true, force: true });
+  }
+});
+
+test("a database from before 3.0 steps through 3.1.0 and its vault move, then cleans up", () => {
+  // No vaults table yet: 1.x named them projects, 2.x workspaces.
+  const db = stubDatabase({ tables: "t|f|f", applied: 0 });
+  const r = run(["--upgrade-database"], {
+    PATH: db.PATH,
+    ONECLI_VERSION: "3.3.1",
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /Moving it to vaults with 3\.1\.0 first/);
+  assert.match(r.stdout, /agents moved: 2/);
+  assert.match(r.stdout, /Vaults moved\./);
+  const calls = db.calls();
+  // Before 3.0 there are no vaults to count: the only count is the check
+  // after the move.
+  const moveAt = calls.findIndex((c) => c.includes("vault-move.mjs"));
+  assert.deepEqual(
+    calls.filter((c, i) => c.startsWith("sql:") && i < moveAt),
+    [],
+  );
+  assert.ok(calls.slice(moveAt).includes("sql:unmoved"));
+  assert.ok(
+    calls.includes(
+      "curl https://raw.githubusercontent.com/onecli/onecli/bd105989a1bb92aeccbc6cd914eaf9909fc59c40/docker/docker-compose.yml",
+    ),
+  );
+  const move = join(r.home, ".onecli", "docker-compose.vault-move.yml");
+  assert.deepEqual(
+    stepCalls(calls).map((c) => c.replace(`-f ${move} `, "")),
+    [
+      "ONECLI_VERSION=3.1.0 compose -p onecli pull migrations api",
+      "ONECLI_VERSION=3.1.0 compose -p onecli up -d --wait api",
+      "ONECLI_VERSION=3.1.0 compose -p onecli exec -T api node apps/api-server/dist/vault-move.mjs --apply",
+      "ONECLI_VERSION=3.1.0 compose -p onecli down",
+    ],
+  );
+  assert.throws(() => readFileSync(move));
+  rmSync(r.home, { recursive: true, force: true });
+  rmSync(db.bin, { recursive: true, force: true });
+});
+
+test("a 3.0 database whose vaults never moved takes the step too", () => {
+  for (const [tables, query] of [
+    ["t|t|t", "sql:unmoved"],
+    ["t|t|f", "sql:vaults"],
+  ]) {
+    const db = stubDatabase({ tables, applied: 0, unmoved: 1 });
+    const r = run(["--upgrade-database"], { PATH: db.PATH });
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(db.calls().includes(query), tables);
+    assert.equal(stepCalls(db.calls()).length, 4, tables);
+    rmSync(r.home, { recursive: true, force: true });
+    rmSync(db.bin, { recursive: true, force: true });
+  }
+});
+
+test("a database from before the migration history takes the step too", () => {
+  // Early 1.x: tables, but no _prisma_migrations. 3.2 and later would
+  // baseline it (P3005) and then refuse its unmoved vaults.
+  const db = stubDatabase({ tables: "f|f|f", anyTable: "t" });
+  const r = run(["--upgrade-database"], {
+    PATH: db.PATH,
+    ONECLI_VERSION: "3.3.1",
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /Moving it to vaults with 3\.1\.0 first/);
+  assert.match(r.stdout, /Vaults moved\./);
+  const calls = db.calls();
+  const moveAt = calls.findIndex((c) => c.includes("vault-move.mjs"));
+  const askedAt = calls.indexOf("sql:any-table");
+  assert.ok(askedAt >= 0 && askedAt < moveAt, "asked before the move");
+  assert.equal(stepCalls(calls).length, 4);
+  rmSync(r.home, { recursive: true, force: true });
+  rmSync(db.bin, { recursive: true, force: true });
+});
+
+test("a move that refuses stops the upgrade at 3.1.0, saying how to run it", () => {
+  const db = stubDatabase({ tables: "t|f|f", move: 1 });
+  const r = run(["--upgrade-database"], { PATH: db.PATH });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /The vault move did not finish/);
+  assert.match(r.stderr, /ONECLI_VERSION=3\.1\.0 sh/);
+  assert.doesNotMatch(r.stdout, /Vaults moved/);
+  assert.match(stepCalls(db.calls()).at(-1), / down$/);
+  assert.throws(() =>
+    readFileSync(join(r.home, ".onecli", "docker-compose.vault-move.yml")),
+  );
+  rmSync(r.home, { recursive: true, force: true });
+  rmSync(db.bin, { recursive: true, force: true });
+});
+
+test("a move that leaves a vault without a profile still stops the upgrade", () => {
+  const db = stubDatabase({
+    tables: "t|f|f",
+    after: { tables: "t|t|t", unmoved: 1 },
+  });
+  const r = run(["--upgrade-database"], { PATH: db.PATH });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /The vault move did not finish/);
+  assert.doesNotMatch(r.stdout, /Vaults moved/);
+  assert.ok(db.calls().includes("sql:unmoved"));
+  rmSync(r.home, { recursive: true, force: true });
+  rmSync(db.bin, { recursive: true, force: true });
+});
+
+test("3.1.0 failing to start stops the upgrade before any move", () => {
+  const db = stubDatabase({ tables: "t|f|f", apiUp: 1 });
+  const r = run(["--upgrade-database"], { PATH: db.PATH });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /OneCLI 3\.1\.0 did not start/);
+  assert.ok(!db.calls().some((c) => c.includes("vault-move.mjs")));
+  rmSync(r.home, { recursive: true, force: true });
+  rmSync(db.bin, { recursive: true, force: true });
+});
+
+test("a database that cannot be read stops the upgrade instead of guessing", () => {
+  for (const fixture of [
+    { tables: "ERROR" },
+    { tables: "f|f|f", anyTable: "ERROR" },
+    { tables: "t|t|t", applied: "ERROR" },
+    { tables: "t|t|t", unmoved: "ERROR" },
+  ]) {
+    const db = stubDatabase(fixture);
+    const r = run(["--upgrade-database"], { PATH: db.PATH });
+    assert.equal(r.status, 1, JSON.stringify(fixture));
+    assert.match(r.stderr, /Could not read the database/);
+    assert.deepEqual(stepCalls(db.calls()), []);
+    rmSync(r.home, { recursive: true, force: true });
+    rmSync(db.bin, { recursive: true, force: true });
+  }
+});
+
+test("the gateway's files are checked with the target gateway image, as root", () => {
+  const db = stubDatabase({ tables: "f|f|f" });
+  const r = run(["--fix-gateway-data-owner"], {
+    PATH: db.PATH,
+    ONECLI_VERSION: "3.3.1",
+  });
+  assert.equal(r.status, 0, r.stderr);
+  const log = db.calls().join("\n");
+  assert.match(
+    log,
+    /run --rm --user 0 --entrypoint sh -v onecli_app-data:\/app\/data ghcr\.io\/onecli\/onecli-gateway:3\.3\.1 -c /,
+  );
+  assert.match(log, /find "\$d" ! -user onecli/);
+  assert.match(log, /chown -R onecli:onecli "\$d"/);
+  rmSync(r.home, { recursive: true, force: true });
+  rmSync(db.bin, { recursive: true, force: true });
+
+  // No data volume yet (a fresh install): nothing runs.
+  const none = stubDocker(1);
+  const fresh = run(["--fix-gateway-data-owner"], { PATH: none.PATH });
+  assert.equal(fresh.status, 0);
+  rmSync(fresh.home, { recursive: true, force: true });
+  rmSync(none.bin, { recursive: true, force: true });
 });

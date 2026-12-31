@@ -165,10 +165,10 @@ export const buildCapability = <K extends keyof BuildCapabilities>(
 };
 
 /**
- * What `/v1/instance` tells the browser this build does, as booleans named
- * for what the dashboard does with each. Read from the installed answers, so
- * private code that did not install takes the public ones: no plans, no
- * role screens, the password sign-in.
+ * What `/v1/instance` tells the browser, and a CLI, this build does, as
+ * booleans named for what each does with it. Read from the installed
+ * answers, so private code that did not install takes the public ones: no
+ * plans, no role screens, the password sign-in.
  */
 export interface DashboardCapabilities {
   /** Show plan usage, limits and the screens to pay for a plan. */

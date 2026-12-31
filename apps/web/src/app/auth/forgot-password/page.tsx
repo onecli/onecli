@@ -2,9 +2,10 @@ import type { Metadata } from "next";
 import { redirect } from "next/navigation";
 import { isEmailConfigured } from "@onecli/api/services/email-service";
 import { buildCapability } from "@onecli/api/lib/build-capabilities";
+import { FORGOT_PASSWORD_PREVIEW } from "@/lib/link-previews";
 import { ForgotPasswordContent } from "./_components/forgot-password-content";
 
-export const metadata: Metadata = { title: "Reset your password" };
+export const metadata: Metadata = FORGOT_PASSWORD_PREVIEW;
 
 /**
  * Requesting a password-reset link. Only where this server runs the local

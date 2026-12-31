@@ -23,8 +23,8 @@ vi.mock("@/lib/api/v2-vaults", async (original) => ({
   ...(await original<typeof import("@/lib/api/v2-vaults")>()),
   get: api.get,
 }));
-vi.mock("@/lib/api/v2-items", async (original) => ({
-  ...(await original<typeof import("@/lib/api/v2-items")>()),
+vi.mock("@/lib/api/v2-services", async (original) => ({
+  ...(await original<typeof import("@/lib/api/v2-services")>()),
   list: api.list,
 }));
 
@@ -77,13 +77,13 @@ afterEach(() => {
 });
 
 describe("useVaultIntent", () => {
-  it("a pointer that rests reads the vault and its first page of items", async () => {
+  it("a pointer that rests reads the vault and its first page of services", async () => {
     show();
     fireEvent.pointerEnter(screen.getByText("One"));
     expect(api.get).not.toHaveBeenCalled();
     await act(() => vi.advanceTimersByTimeAsync(VAULT_INTENT_MS));
     expect(api.get).toHaveBeenCalledWith("v1");
-    expect(api.list).toHaveBeenCalledWith("v1", null);
+    expect(api.list).toHaveBeenCalledWith("v1");
   });
 
   it("a pointer sweeping past asks for nothing", async () => {

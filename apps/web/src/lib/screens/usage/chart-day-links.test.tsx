@@ -24,7 +24,7 @@ describe("ChartDayLinks", () => {
       within(list)
         .getAllByRole("link")
         .map((link) => link.getAttribute("aria-label")),
-    ).toEqual(["1 Nov, 3 requests", "3 Nov, 1 requests"]);
+    ).toEqual(["1 Nov, 3 requests", "3 Nov, 1 request"]);
     // The empty day still holds its column, so the links line up with bars.
     expect(list.children).toHaveLength(3);
   });

@@ -1,12 +1,12 @@
 import { db, type Prisma } from "@onecli/db";
-import { getItemLinkHooks } from "../providers/hooks/item-link-hooks";
+import { getServiceLinkHooks } from "../providers/hooks/service-link-hooks";
 import { grantedSecretSelection } from "./policy-reflect/injection";
 import { loadInjectionRules } from "./policy-simulate/load-rules";
 import {
-  agentProfilesOf,
   credentialPoolWhere,
-  principalsForAgent,
+  principalsForVault,
   resolvePrincipalSet,
+  vaultProfileOf,
 } from "./policy-simulate/principal-set";
 
 /**
@@ -36,25 +36,20 @@ import {
  * rather than through it.
  */
 export const injectableSecretWhere = async (
-  agent: { id: string },
   workspaceId: string,
   organizationId: string,
 ): Promise<Prisma.SecretWhereInput> => {
-  const [workspacePrincipals, profiles, orgRules, workspaceRules] =
+  const [workspacePrincipals, profileId, orgRules, workspaceRules] =
     await Promise.all([
       resolvePrincipalSet(workspaceId, organizationId),
-      agentProfilesOf(workspaceId, organizationId, [agent.id]),
+      vaultProfileOf(workspaceId, organizationId),
       loadInjectionRules(
         { scope: "organization", organizationId },
         "published",
       ),
       loadInjectionRules({ scope: "workspace", workspaceId }, "published"),
     ]);
-  const principals = principalsForAgent(
-    workspacePrincipals,
-    profiles,
-    agent.id,
-  );
+  const principals = principalsForVault(workspacePrincipals, profileId);
   const granted = grantedSecretSelection(
     [...orgRules, ...workspaceRules],
     principals,
@@ -63,7 +58,7 @@ export const injectableSecretWhere = async (
   // Never outside the vault: an agent draws from its vault's own secrets
   // and the organization secrets shared with the vault, as the gateway
   // does. Read with `db`: no caller runs inside a transaction.
-  const linkedIds = await getItemLinkHooks().linkedItemIds(db, {
+  const linkedIds = await getServiceLinkHooks().linkedServiceIds(db, {
     organizationId,
     vaultId: workspaceId,
     table: "secret",
@@ -79,37 +74,3 @@ export const injectableSecretWhere = async (
   if (arms.length === 0) return { id: { in: [] } };
   return { AND: [pool, { OR: arms }] };
 };
-
-/**
- * Which secret wins when several of a type are reachable. The gateway keeps
- * ONE credential per LLM provider type, workspace over organization
- * (`one_credential_per_llm_provider` in `secret_inject.rs`), so the WORKSPACE
- * one is what actually gets injected. Descending `scope` orders "workspace" >
- * "organization", reproducing that; an unordered `findFirst` returns whichever
- * row Postgres reaches first, which can hand the container an org secret's
- * auth mode while the gateway injects the workspace's.
- *
- * The order must be TOTAL, because two keys of one type at the same scope
- * are a real state: the id breaks the tie exactly as the gateway's
- * `llm_rank` does, so the auth mode the container is told and the key the
- * gateway injects are the same key's. Ids are lowercase UUIDs, so byte
- * order and the database collation agree.
- */
-const SCOPE_PRECEDENCE: Prisma.SecretOrderByWithRelationInput[] = [
-  { scope: "desc" },
-  { id: "asc" },
-];
-
-/** Pick the secret of `type` this agent would actually be handed: the injectable
- * set, narrowed to the type, resolved in the gateway's precedence order. Both
- * LLM lookups go through here so the ordering can't drift between them. */
-export const findInjectableSecretOfType = async <S extends Prisma.SecretSelect>(
-  where: Prisma.SecretWhereInput,
-  type: string,
-  select: S,
-) =>
-  db.secret.findFirst({
-    where: { deletedAt: null, AND: [where, { type }] },
-    select,
-    orderBy: SCOPE_PRECEDENCE,
-  });

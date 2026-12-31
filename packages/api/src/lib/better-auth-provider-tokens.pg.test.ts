@@ -20,20 +20,27 @@ vi.mock("./build-features", () => ({
   markBuildFeaturesOn: () => undefined,
 }));
 
-import { proofDatabaseUrl } from "../testing/pg-proof.js";
 import {
-  BETTER_AUTH_BASE_PATH,
-  PROVIDER_TOKEN_PATHS,
-} from "./better-auth-contract";
+  GOOGLE_ACCESS_TOKEN,
+  GOOGLE_REFRESH_TOKEN,
+  GOOGLE_TOKEN_ENDPOINT,
+  SESSION_COOKIE,
+  authBrowser,
+  cookieJar,
+  stubGoogle,
+  type CookieJar,
+} from "../testing/google-sign-in";
+import { proofDatabaseUrl } from "../testing/pg-proof.js";
+import { PROVIDER_TOKEN_PATHS } from "./better-auth-contract";
 
 /**
  * A provider's sign-in tokens are not stored and not handed back, proved on
  * the real library over real PostgreSQL.
  *
- * The provider is the only stand-in: its token endpoint is answered here, with
- * tokens this file can recognise. Everything else is the library's own code,
- * through the same `handler` the server mounts: the redirect, the state check,
- * the callback, the account row.
+ * The provider is the only stand-in (`testing/google-sign-in.ts`): its token
+ * endpoint answers with tokens this file can recognise. Everything else is the
+ * library's own code, through the same `handler` the server mounts: the
+ * redirect, the state check, the callback, the account row.
  *
  * Env-gated like the other proof suites; see pg-proof.ts.
  */
@@ -45,131 +52,16 @@ type Auth = ReturnType<typeof import("./better-auth").createOnpremAuth>;
 
 const SECRET = "pg-proof-provider-tokens-secret-pg-proof-provider";
 const BASE_URL = "http://127.0.0.1:10256";
-const TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token";
 const PASSWORD = "correct horse battery staple";
 
 const GOOGLE_EMAIL = "provider-tokens-google@example.invalid";
 const LINK_EMAIL = "provider-tokens-link@example.invalid";
 const EMAILS = [GOOGLE_EMAIL, LINK_EMAIL];
 
-/** Recognisable, so a stored copy cannot be mistaken for anything else. */
-const ACCESS = "proof-access-token-must-not-be-stored";
-const REFRESH = "proof-refresh-token-must-not-be-stored";
-
 let db: Db;
 let auth: Auth;
 
-const base64url = (value: object): string =>
-  Buffer.from(JSON.stringify(value)).toString("base64url");
-
-/** An id token as the provider's token endpoint returns it. */
-const idTokenFor = (sub: string, email: string): string =>
-  [
-    base64url({ alg: "RS256", kid: "proof", typ: "JWT" }),
-    base64url({
-      iss: "https://accounts.google.com",
-      sub,
-      email,
-      email_verified: true,
-      name: "Provider Tokens",
-    }),
-    "signature",
-  ].join(".");
-
-/** Answers the provider's token endpoint; anything else is a test bug. */
-const stubProvider = (sub: string, email: string) => {
-  const idToken = idTokenFor(sub, email);
-  const calls: string[] = [];
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async (input: RequestInfo | URL) => {
-      const url = input instanceof Request ? input.url : String(input);
-      calls.push(url);
-      if (url !== TOKEN_ENDPOINT) {
-        throw new Error(`unexpected outbound call in a proof suite: ${url}`);
-      }
-      return Response.json({
-        access_token: ACCESS,
-        refresh_token: REFRESH,
-        id_token: idToken,
-        token_type: "Bearer",
-        expires_in: 3600,
-        scope: "openid email profile",
-      });
-    }),
-  );
-  return { idToken, calls };
-};
-
-/** The cookies a browser would hold, across several responses. */
-const cookieJar = () => {
-  const cookies = new Map<string, string>();
-  return {
-    take: (response: Response) => {
-      for (const line of response.headers.getSetCookie()) {
-        const pair = line.split(";")[0] ?? "";
-        const at = pair.indexOf("=");
-        const name = pair.slice(0, at);
-        const value = pair.slice(at + 1);
-        if (/max-age=0/i.test(line) || value === "") cookies.delete(name);
-        else cookies.set(name, value);
-      }
-    },
-    header: () =>
-      [...cookies.entries()]
-        .map(([name, value]) => `${name}=${value}`)
-        .join("; "),
-    has: (name: string) => cookies.has(name),
-  };
-};
-
-type Jar = ReturnType<typeof cookieJar>;
-
-const call = async (
-  jar: Jar,
-  method: "GET" | "POST",
-  path: string,
-  body?: object,
-): Promise<Response> => {
-  const headers = new Headers({ origin: BASE_URL });
-  const cookie = jar.header();
-  if (cookie) headers.set("cookie", cookie);
-  if (body) headers.set("content-type", "application/json");
-  const response = await auth.handler(
-    new Request(`${BASE_URL}${BETTER_AUTH_BASE_PATH}${path}`, {
-      method,
-      headers,
-      body: body ? JSON.stringify(body) : undefined,
-    }),
-  );
-  jar.take(response);
-  return response;
-};
-
-/**
- * One whole trip through the provider: start (sign-in or link), then the
- * callback the provider would send the browser back to.
- */
-const throughProvider = async (
-  jar: Jar,
-  start: "/sign-in/social" | "/link-social",
-) => {
-  const started = await call(jar, "POST", start, {
-    provider: "google",
-    callbackURL: "/",
-  });
-  expect(started.status).toBe(200);
-  const { url } = (await started.json()) as { url: string };
-  const state = new URL(url).searchParams.get("state");
-  expect(state).toBeTruthy();
-  return call(
-    jar,
-    "GET",
-    `/callback/google?code=proof-code&state=${encodeURIComponent(state ?? "")}`,
-  );
-};
-
-const SESSION_COOKIE = "better-auth.session_token";
+const { call, throughGoogle } = authBrowser(() => auth, BASE_URL);
 
 const accountsOf = async (email: string) => {
   const user = await db.user.findUniqueOrThrow({ where: { email } });
@@ -188,8 +80,8 @@ const expectNoTokenStored = async (idToken: string) => {
     )`;
   expect(rows.length).toBeGreaterThan(0);
   for (const { row } of rows) {
-    expect(row).not.toContain(ACCESS);
-    expect(row).not.toContain(REFRESH);
+    expect(row).not.toContain(GOOGLE_ACCESS_TOKEN);
+    expect(row).not.toContain(GOOGLE_REFRESH_TOKEN);
     expect(row).not.toContain(idToken);
   }
 };
@@ -232,10 +124,10 @@ describe.skipIf(!PROOF_URL)("a provider's sign-in tokens", () => {
   });
 
   it("signs a new person in through the provider and stores no token", async () => {
-    const provider = stubProvider("google-sub-1", GOOGLE_EMAIL);
+    const provider = stubGoogle({ sub: "google-sub-1", email: GOOGLE_EMAIL });
     const jar = cookieJar();
 
-    const done = await throughProvider(jar, "/sign-in/social");
+    const done = await throughGoogle(jar, "/sign-in/social");
 
     // The sign-in itself worked: a redirect to where it was asked to land,
     // not to the error page, and a session cookie.
@@ -243,7 +135,7 @@ describe.skipIf(!PROOF_URL)("a provider's sign-in tokens", () => {
     expect(done.headers.get("location")).not.toContain("error=");
     expect(jar.has(SESSION_COOKIE)).toBe(true);
     // The provider was really asked, so the tokens really arrived.
-    expect(provider.calls).toEqual([TOKEN_ENDPOINT]);
+    expect(provider.calls).toEqual([GOOGLE_TOKEN_ENDPOINT]);
 
     const [account, ...rest] = await accountsOf(GOOGLE_EMAIL);
     expect(rest).toEqual([]);
@@ -275,9 +167,9 @@ describe.skipIf(!PROOF_URL)("a provider's sign-in tokens", () => {
       },
     });
 
-    const provider = stubProvider("google-sub-1", GOOGLE_EMAIL);
+    const provider = stubGoogle({ sub: "google-sub-1", email: GOOGLE_EMAIL });
     const jar = cookieJar();
-    const done = await throughProvider(jar, "/sign-in/social");
+    const done = await throughGoogle(jar, "/sign-in/social");
 
     expect(done.status).toBe(302);
     expect(done.headers.get("location")).not.toContain("error=");
@@ -295,9 +187,9 @@ describe.skipIf(!PROOF_URL)("a provider's sign-in tokens", () => {
   });
 
   it("signs out, and the cookie stops working", async () => {
-    stubProvider("google-sub-1", GOOGLE_EMAIL);
+    stubGoogle({ sub: "google-sub-1", email: GOOGLE_EMAIL });
     const jar = cookieJar();
-    await throughProvider(jar, "/sign-in/social");
+    await throughGoogle(jar, "/sign-in/social");
     const cookie = jar.header();
     expect(jar.has(SESSION_COOKIE)).toBe(true);
 
@@ -321,14 +213,14 @@ describe.skipIf(!PROOF_URL)("a provider's sign-in tokens", () => {
     });
     expect(signUp.status).toBe(200);
 
-    const provider = stubProvider(
-      "google-sub-2",
-      "another-address@example.invalid",
-    );
-    const done = await throughProvider(jar, "/link-social");
+    const provider = stubGoogle({
+      sub: "google-sub-2",
+      email: "another-address@example.invalid",
+    });
+    const done = await throughGoogle(jar, "/link-social");
     expect(done.status).toBe(302);
     expect(done.headers.get("location")).not.toContain("error=");
-    expect(provider.calls).toEqual([TOKEN_ENDPOINT]);
+    expect(provider.calls).toEqual([GOOGLE_TOKEN_ENDPOINT]);
 
     const accounts = await accountsOf(LINK_EMAIL);
     expect(accounts.map((a) => a.providerId).sort()).toEqual([
@@ -403,10 +295,10 @@ describe.skipIf(!PROOF_URL)("a provider's sign-in tokens", () => {
   });
 
   describe("the three token routes", () => {
-    const signedIn = async (): Promise<Jar> => {
-      stubProvider("google-sub-1", GOOGLE_EMAIL);
+    const signedIn = async (): Promise<CookieJar> => {
+      stubGoogle({ sub: "google-sub-1", email: GOOGLE_EMAIL });
       const jar = cookieJar();
-      await throughProvider(jar, "/sign-in/social");
+      await throughGoogle(jar, "/sign-in/social");
       expect(jar.has(SESSION_COOKIE)).toBe(true);
       vi.unstubAllGlobals();
       return jar;
@@ -433,8 +325,8 @@ describe.skipIf(!PROOF_URL)("a provider's sign-in tokens", () => {
             );
             expect(res.status, `${method} ${path}`).toBe(404);
             const text = await res.text();
-            expect(text).not.toContain(ACCESS);
-            expect(text).not.toContain(REFRESH);
+            expect(text).not.toContain(GOOGLE_ACCESS_TOKEN);
+            expect(text).not.toContain(GOOGLE_REFRESH_TOKEN);
           }
         }
         expect(outbound).not.toHaveBeenCalled();

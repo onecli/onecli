@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   OriginConfigError,
+  browserAppOrigin,
   buildTrustedOrigins,
   configuredApiUrl,
   configuredAppUrl,
@@ -199,6 +200,53 @@ describe("resolvePublicOrigins — ONECLI_EXTERNAL_URL validation", () => {
   });
 });
 
+describe("resolvePublicOrigins: the MCP addresses", () => {
+  it("the MCP origin is the api's unless one is named", () => {
+    const api = resolvePublicOrigins({
+      externalUrl: "https://onecli.acme.com",
+    });
+    expect(api.mcp).toBe(api.api);
+    expect(api.sources.mcp).toEqual({ source: "derived" });
+    const named = resolvePublicOrigins({
+      externalUrl: "https://onecli.acme.com",
+      mcpUrl: "https://MCP.acme.com/",
+    });
+    expect(named.mcp).toBe("https://MCP.acme.com");
+    expect(named.sources.mcp).toEqual({
+      source: "set",
+      envVar: "ONECLI_MCP_URL",
+    });
+  });
+
+  it("no gateway is named for MCP calls unless the operator names one", () => {
+    expect(resolvePublicOrigins({}).mcpGateway).toBeUndefined();
+    expect(resolvePublicOrigins({ mcpGatewayUrl: "  " }).mcpGateway).toBe(
+      undefined,
+    );
+    expect(
+      resolvePublicOrigins({ mcpGatewayUrl: "http://gateway:10255/" })
+        .mcpGateway,
+    ).toBe("http://gateway:10255");
+  });
+
+  it.each([
+    ["ONECLI_MCP_URL", "mcpUrl"],
+    ["ONECLI_MCP_GATEWAY_URL", "mcpGatewayUrl"],
+  ] as const)("%s is read strictly: a plain origin", (name, field) => {
+    for (const value of [
+      "mcp.acme.com",
+      "https://mcp.acme.com/mcp",
+      "https://mcp.acme.com?x=1",
+      "https://user:pass@mcp.acme.com",
+      "ftp://mcp.acme.com",
+    ]) {
+      const refused = () => resolvePublicOrigins({ [field]: value });
+      expect(refused).toThrowError(OriginConfigError);
+      expect(refused).toThrowError(`${name}="${value}" is not a plain origin.`);
+    }
+  });
+});
+
 describe("resolvePublicOrigins — agent proxy address", () => {
   it("prefers the new name and validates it", () => {
     const r = resolvePublicOrigins({
@@ -386,6 +434,50 @@ describe("buildTrustedOrigins", () => {
       "http://localhost:10254",
       "http://127.0.0.1:10254",
     ]);
+  });
+
+  // Browsers send `Origin` with a lowercase host, no default port and a
+  // compressed IPv6 literal. The set is matched exactly, so it has to use that
+  // spelling whatever the operator typed.
+  it("spells configured origins the way a browser sends them", () => {
+    const { origins } = buildTrustedOrigins(
+      resolvePublicOrigins({ externalUrl: "HTTPS://OneCLI.Acme.com:443" }),
+      "http://Extra.Acme.com:80,http://[0:0:0:0:0:0:0:1]:10254",
+    );
+    expect(origins).toEqual([
+      "https://onecli.acme.com",
+      "http://extra.acme.com",
+      "http://[::1]:10254",
+    ]);
+  });
+
+  it("does the same for a legacy APP_URL alias and a split-host api", () => {
+    const { origins } = buildTrustedOrigins(
+      resolvePublicOrigins({
+        appUrl: "https://App.Acme.com:443",
+        apiUrl: "https://API.acme.com",
+      }),
+    );
+    expect(origins).toEqual(["https://app.acme.com", "https://api.acme.com"]);
+  });
+
+  it("finds the loopback twin of an uppercase localhost", () => {
+    const { origins } = buildTrustedOrigins(
+      resolvePublicOrigins({ externalUrl: "http://LOCALHOST:10254" }),
+    );
+    expect(origins).toEqual([
+      "http://localhost:10254",
+      "http://127.0.0.1:10254",
+    ]);
+  });
+
+  // `new URL("data:…").origin` is the opaque "null" that sandboxed and file://
+  // pages send, so a value that isn't an origin must stay as written.
+  it("never turns a non-origin value into the opaque origin", () => {
+    const { origins } = buildTrustedOrigins(
+      resolvePublicOrigins({ appUrl: "data:text/html,hi" }),
+    );
+    expect(origins).not.toContain("null");
   });
 });
 
@@ -636,6 +728,33 @@ describe("trustedBrowserOrigin", () => {
     expect(trustedBrowserOrigin("HTTPS://onecli.acme.com")).toBe(
       "https://onecli.acme.com",
     );
+  });
+
+  it("matches a configured origin however its host and port are spelled", () => {
+    clearAll();
+    process.env.ONECLI_EXTERNAL_URL = "HTTPS://OneCLI.Acme.com:443";
+    process.env.ONECLI_TRUSTED_ORIGINS = "HTTP://Extra.Acme.com:80";
+    expect(trustedBrowserOrigin("https://onecli.acme.com")).toBe(
+      "https://onecli.acme.com",
+    );
+    expect(trustedBrowserOrigin("http://extra.acme.com")).toBe(
+      "http://extra.acme.com",
+    );
+    expect(
+      trustedBrowserOrigin("https://onecli.acme.com:8443"),
+    ).toBeUndefined();
+    expect(trustedBrowserOrigin("http://onecli.acme.com")).toBeUndefined();
+  });
+
+  // The pinned allow-list holds this, so it must be the trusted set's spelling.
+  it("browserAppOrigin is the dashboard origin as a browser sends it", () => {
+    clearAll();
+    process.env.ONECLI_EXTERNAL_URL = "HTTPS://OneCLI.Acme.com:443/";
+    expect(browserAppOrigin()).toBe("https://onecli.acme.com");
+    expect(trustedBrowserOrigin(browserAppOrigin())).toBe(browserAppOrigin());
+    clearAll();
+    process.env.APP_URL = "https://onecli.acme.com/app";
+    expect(browserAppOrigin()).toBe("https://onecli.acme.com/app");
   });
 
   // Env is read per call, never frozen at module load: the api-server builds

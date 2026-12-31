@@ -3,7 +3,6 @@
 import { useId } from "react";
 import { Button } from "@onecli/ui/components/button";
 import { DialogFooter } from "@onecli/ui/components/dialog";
-import { Input } from "@onecli/ui/components/input";
 import { Label } from "@onecli/ui/components/label";
 import {
   Select,
@@ -14,8 +13,11 @@ import {
 } from "@onecli/ui/components/select";
 import type { KeyPermission } from "@/lib/api/v2-keys";
 import { CheckboxRow } from "@/lib/components/checkbox-row";
+import { NameField } from "@/lib/components/name-field";
 import { RequestIdLine } from "@/lib/components/request-id-line";
 import {
+  DEFAULT_KEY_EXPIRY,
+  DEFAULT_KEY_PERMISSIONS,
   KEY_EXPIRY_OPTIONS,
   KEY_NAME_MAX,
   KEY_PERMISSION_WORDS,
@@ -31,6 +33,13 @@ export interface NewKeyDraft {
   expiry: KeyExpiryChoice;
 }
 
+/** What "New API key" opens with. */
+export const EMPTY_KEY_DRAFT: NewKeyDraft = {
+  name: "",
+  permissions: DEFAULT_KEY_PERMISSIONS,
+  expiry: DEFAULT_KEY_EXPIRY,
+};
+
 export interface NewKeyFormProps {
   draft: NewKeyDraft;
   onChange: (draft: NewKeyDraft) => void;
@@ -43,7 +52,7 @@ export interface NewKeyFormProps {
 
 /**
  * The fields of "New API key". The values live with the dialog, not here,
- * so they are still there after "Confirm it's you".
+ * so they are still there after a refused "Create key".
  */
 export const NewKeyForm = ({
   draft,
@@ -53,8 +62,6 @@ export const NewKeyForm = ({
   onSubmit,
   onCancel,
 }: NewKeyFormProps) => {
-  const nameId = useId();
-  const nameErrorId = useId();
   const expiryId = useId();
   const permissionsId = useId();
   const nameProblem = problem?.aboutName ? problem.message : null;
@@ -70,25 +77,13 @@ export const NewKeyForm = ({
         if (!pending && ready) onSubmit();
       }}
     >
-      <div className="flex flex-col gap-2">
-        <Label htmlFor={nameId}>Name</Label>
-        <Input
-          id={nameId}
-          value={draft.name}
-          maxLength={KEY_NAME_MAX}
-          onChange={(event) => onChange({ ...draft, name: event.target.value })}
-          placeholder="CI deploy script"
-          autoComplete="off"
-          autoFocus
-          aria-invalid={nameProblem ? true : undefined}
-          aria-describedby={nameProblem ? nameErrorId : undefined}
-        />
-        {nameProblem ? (
-          <p id={nameErrorId} role="alert" className="text-destructive text-sm">
-            {nameProblem}
-          </p>
-        ) : null}
-      </div>
+      <NameField
+        value={draft.name}
+        onChange={(name) => onChange({ ...draft, name })}
+        maxLength={KEY_NAME_MAX}
+        placeholder="CI deploy script"
+        problem={nameProblem}
+      />
 
       <fieldset
         className="flex flex-col gap-3"

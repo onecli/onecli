@@ -113,7 +113,7 @@ beforeAll(async () => {
   // The cloud plan-quota slots, as ApiHooks: installed as the slot defaults
   // on cloud, ignored on onprem, so both lanes run the same routes.
   const resourceHooks: ResourceHooks = {
-    beforeCreateAgent: async () => {},
+    beforeStartAgentSession: async () => {},
     beforeCreateSecret: async () => {},
     beforeCreateWorkspace: async () => {},
     workspaceLimit: async () => ({
@@ -216,7 +216,7 @@ describe.skipIf(!PROOF_URL)(
       expect(await connectionFlag(id)).toBe(false);
     });
 
-    it("a foreign tenant's item cannot be turned on (planted control)", async () => {
+    it("a foreign tenant's service cannot be turned on (planted control)", async () => {
       const FOREIGN_ORG = `${P}foreign-org`;
       const FOREIGN_WS = `${P}foreign-ws`;
       await db.organization.create({

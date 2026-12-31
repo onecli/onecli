@@ -21,15 +21,22 @@ use std::time::Duration;
 use tracing::warn;
 
 use crate::{
-    ApprovalDecision, ApprovalGuard, ApprovalStore, DecisionWaitError, PendingApproval,
+    ApprovalDecision, ApprovalGuard, ApprovalStore, DecisionWaitError, OnDropped, PendingApproval,
     APPROVAL_TIMEOUT_SECS,
 };
 
 /// How a held request ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HoldOutcome {
-    /// A reviewer approved; `approved_by` is who, when the decision carried it.
-    Approved { approved_by: Option<String> },
+    /// A reviewer approved.
+    Approved {
+        /// Who, when the decision carried it.
+        approved_by: Option<String>,
+        /// They approved the whole command the request belongs to
+        /// ([`crate::command`]), so the rest of its run goes under that
+        /// pass and needs no other.
+        command: bool,
+    },
     /// The request must not run.
     Rejected {
         rejection: Rejection,
@@ -44,6 +51,11 @@ pub enum HoldOutcome {
     /// The gateway began shutting down with nobody having decided. The
     /// approval was withdrawn, so the agent may retry on another instance.
     ShuttingDown,
+    /// The caller's own watch ended the wait: what the request was held for
+    /// has stopped (its agent session ended, ran out or is paused). Nobody
+    /// decided, and the
+    /// request must not run.
+    Withdrawn,
 }
 
 /// Why a held request may not run.
@@ -66,24 +78,21 @@ impl Rejection {
     }
 }
 
-/// The request log row a held request's steps update, so a cancelled hold
-/// (the agent disconnected) can mark that row instead of leaving it pending.
-pub struct HoldLog {
-    pub log_id: String,
-    pub pool: sqlx::PgPool,
-}
-
-/// Hold `approval` until a human decides, it expires, or the gateway shuts
-/// down. `on_stored` runs once the approval is visible and before waiting:
-/// the caller records its "pending" row there.
+/// Hold `approval` until a human decides, it expires, the gateway shuts
+/// down, or `withdrawn` completes (the caller's watch on whatever the request
+/// depends on: pass `std::future::pending()` for none). `on_stored` runs once
+/// the approval is visible and before waiting: the caller records its
+/// "pending" row there.
 ///
 /// Every outcome removes the approval from the store. If the future is
 /// dropped (the agent went away), the guard removes it in the background and
-/// marks `log` cancelled.
+/// then runs `on_dropped`: the caller closes its "pending" row as cancelled
+/// there.
 pub async fn hold(
     store: &Arc<dyn ApprovalStore>,
     approval: &PendingApproval,
-    log: Option<HoldLog>,
+    on_dropped: Option<OnDropped>,
+    withdrawn: impl std::future::Future<Output = ()>,
     on_stored: impl FnOnce(),
 ) -> HoldOutcome {
     let org_id = approval.organization_id.as_str();
@@ -97,8 +106,8 @@ pub async fn hold(
         workspace_id.to_string(),
         Arc::clone(store),
     );
-    if let Some(log) = log {
-        guard.set_log_context(log.log_id, log.pool);
+    if let Some(run) = on_dropped {
+        guard.on_dropped(run);
     }
 
     if let Err(error) = store.store(approval).await {
@@ -110,8 +119,15 @@ pub async fn hold(
     on_stored();
 
     let mut shutdown_signal = shutdown::subscribe();
+    let mut was_withdrawn = false;
     let waited = tokio::select! {
         outcome = decision_rx.wait(Duration::from_secs(APPROVAL_TIMEOUT_SECS)) => Some(outcome),
+        // The card goes with it, so nobody approves a request that can no
+        // longer run.
+        () = withdrawn => {
+            was_withdrawn = true;
+            None
+        }
         // Left alone, a request held across a shutdown would be cut without an
         // answer while its card lingered, approvable into a process that no
         // longer exists. Release it explicitly instead.
@@ -122,15 +138,21 @@ pub async fn hold(
     store.remove(org_id, workspace_id, id).await;
 
     match waited {
+        None if was_withdrawn => HoldOutcome::Withdrawn,
         None => HoldOutcome::ShuttingDown,
         Some(Err(error)) => HoldOutcome::WaitFailed(error),
         Some(Ok(outcome)) => match outcome {
-            Some(o) if o.decision == ApprovalDecision::Approve => HoldOutcome::Approved {
-                approved_by: o.approved_by,
-            },
-            Some(o) => HoldOutcome::Rejected {
-                rejection: Rejection::Declined,
-                decided_by: o.approved_by,
+            Some(o) => match o.decision {
+                ApprovalDecision::Approve | ApprovalDecision::ApproveCommand => {
+                    HoldOutcome::Approved {
+                        approved_by: o.approved_by,
+                        command: o.decision == ApprovalDecision::ApproveCommand,
+                    }
+                }
+                ApprovalDecision::Deny => HoldOutcome::Rejected {
+                    rejection: Rejection::Declined,
+                    decided_by: o.approved_by,
+                },
             },
             None => HoldOutcome::Rejected {
                 rejection: Rejection::Expired,
@@ -150,9 +172,8 @@ mod tests {
             id: id.to_string(),
             organization_id: "org".to_string(),
             workspace_id: "ws".to_string(),
-            agent_id: "agent".to_string(),
-            agent_name: "Agent".to_string(),
-            agent_identifier: None,
+            session_id: "session".to_string(),
+            session_name: "Session".to_string(),
             method: "POST".to_string(),
             scheme: "https".to_string(),
             host: "api.example.com".to_string(),
@@ -164,7 +185,9 @@ mod tests {
             app: None,
             batch: None,
             rule_id: None,
-            grant_tool: None,
+            always_allow_tool: None,
+            kept: None,
+            command: None,
             created_at: 0,
             expires_at: u64::MAX,
         }
@@ -184,25 +207,35 @@ mod tests {
 
     #[tokio::test]
     async fn an_approval_runs_once_and_leaves_nothing_pending() {
-        let store = crate::in_memory();
-        decide_when_stored(
-            &store,
-            "a1",
-            DecisionOutcome {
-                decision: ApprovalDecision::Approve,
-                approved_by: Some("u1".into()),
-            },
-        );
-        let mut stored = false;
-        let outcome = hold(&store, &pending("a1"), None, || stored = true).await;
-        assert!(stored, "the pending row is recorded before waiting");
-        assert_eq!(
-            outcome,
-            HoldOutcome::Approved {
-                approved_by: Some("u1".into())
-            }
-        );
-        assert!(store.get_pending("org", "ws", "a1").await.is_none());
+        // Of the request alone, or of the whole command it belongs to.
+        for (decision, command) in [
+            (ApprovalDecision::Approve, false),
+            (ApprovalDecision::ApproveCommand, true),
+        ] {
+            let store = crate::in_memory();
+            decide_when_stored(
+                &store,
+                "a1",
+                DecisionOutcome {
+                    decision,
+                    approved_by: Some("u1".into()),
+                },
+            );
+            let mut stored = false;
+            let outcome = hold(&store, &pending("a1"), None, std::future::pending(), || {
+                stored = true
+            })
+            .await;
+            assert!(stored, "the pending row is recorded before waiting");
+            assert_eq!(
+                outcome,
+                HoldOutcome::Approved {
+                    approved_by: Some("u1".into()),
+                    command,
+                }
+            );
+            assert!(store.get_pending("org", "ws", "a1").await.is_none());
+        }
     }
 
     #[tokio::test]
@@ -217,7 +250,7 @@ mod tests {
             },
         );
         assert_eq!(
-            hold(&store, &pending("d1"), None, || {}).await,
+            hold(&store, &pending("d1"), None, std::future::pending(), || {}).await,
             HoldOutcome::Rejected {
                 rejection: Rejection::Declined,
                 decided_by: Some("u2".into())
@@ -229,5 +262,73 @@ mod tests {
     fn rejections_keep_their_recorded_reasons() {
         assert_eq!(Rejection::Declined.telemetry_reason(), "denied");
         assert_eq!(Rejection::Expired.telemetry_reason(), "timed out");
+    }
+
+    /// A watch that ends the wait: nothing is left pending, and the outcome
+    /// is not an approval.
+    #[tokio::test]
+    async fn a_withdrawn_hold_runs_nothing_and_leaves_nothing_pending() {
+        let store = crate::in_memory();
+        let outcome = hold(&store, &pending("w1"), None, std::future::ready(()), || {}).await;
+        assert_eq!(outcome, HoldOutcome::Withdrawn);
+        assert!(store.get_pending("org", "ws", "w1").await.is_none());
+    }
+
+    /// A close that says when it ran, and the end that hears it.
+    fn close() -> (OnDropped, tokio::sync::mpsc::UnboundedReceiver<()>) {
+        let (ran, hears) = tokio::sync::mpsc::unbounded_channel();
+        let close: OnDropped = Box::new(move || {
+            let _ = ran.send(());
+        });
+        (close, hears)
+    }
+
+    /// The agent went away while its request waited: nothing is left
+    /// pending, and its lane closes the request's row, once.
+    #[tokio::test]
+    async fn a_dropped_hold_leaves_nothing_pending_and_closes_its_row() {
+        let store = crate::in_memory();
+        let (close, mut closed) = close();
+        let approval = pending("g1");
+        {
+            let held = hold(
+                &store,
+                &approval,
+                Some(close),
+                std::future::pending(),
+                || {},
+            );
+            tokio::pin!(held);
+            tokio::select! {
+                outcome = &mut held => panic!("nobody answered it: {outcome:?}"),
+                () = async {
+                    while store.get_pending("org", "ws", "g1").await.is_none() {
+                        tokio::task::yield_now().await;
+                    }
+                } => {}
+            }
+        }
+        let ran = tokio::time::timeout(Duration::from_secs(5), closed.recv()).await;
+        assert_eq!(ran, Ok(Some(())), "the row is closed");
+        assert!(store.get_pending("org", "ws", "g1").await.is_none());
+        assert_eq!(closed.recv().await, None, "and closed once");
+    }
+
+    /// A hold that ends by itself tells its lane how, and the lane closes
+    /// the row with that: the close of a dropped hold does not run.
+    #[tokio::test]
+    async fn a_hold_that_ends_does_not_close_its_row_as_dropped() {
+        let store = crate::in_memory();
+        let (close, mut closed) = close();
+        let ended = hold(
+            &store,
+            &pending("w2"),
+            Some(close),
+            std::future::ready(()),
+            || {},
+        )
+        .await;
+        assert_eq!(ended, HoldOutcome::Withdrawn);
+        assert_eq!(closed.recv().await, None);
     }
 }

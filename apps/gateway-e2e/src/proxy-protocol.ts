@@ -81,7 +81,7 @@ export const plainGet = (path: string): Buffer =>
   );
 
 /**
- * A proxy request in absolute form for `url`, with the agent's token,
+ * A proxy request in absolute form for `url`, with the session's token,
  * closing after.
  */
 export const plainProxyGet = (url: string, token: string): Buffer => {

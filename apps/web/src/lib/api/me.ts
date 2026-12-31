@@ -14,7 +14,7 @@ export type { Me };
  * (`v2-scope.test.ts` pins that).
  */
 const UNSCOPED: RequestInit = {
-  headers: { "X-Organization-Id": "", "X-Workspace-Id": "" },
+  headers: { "X-Organization-Id": "" },
 };
 
 /** `GET /v2/me`: the caller and their active organizations. */

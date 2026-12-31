@@ -1,0 +1,272 @@
+{
+  "valid": [
+    {
+      "provider": "onepassword",
+      "ref": "op://v/i/f"
+    },
+    {
+      "provider": "onepassword",
+      "ref": "op://abcdefghijklmnopqrstuvwxyz/xyzitemid123/password"
+    },
+    {
+      "provider": "onepassword",
+      "ref": "op://Engineering/OpenAI/API Keys/credential"
+    },
+    {
+      "provider": "onepassword",
+      "ref": "op://Private/My.Item/user-name"
+    },
+    {
+      "provider": "onepassword",
+      "ref": "op://Café/Ünïcode item/field"
+    },
+    {
+      "provider": "bitwarden",
+      "ref": "bw://0f8c2a1e-6b1d-4a6e-9f3c-1d2e3f4a5b6c/password"
+    },
+    {
+      "provider": "bitwarden",
+      "ref": "bw://0f8c2a1e-6b1d-4a6e-9f3c-1d2e3f4a5b6c/username"
+    },
+    {
+      "provider": "bitwarden",
+      "ref": "bw://item_1.a-B/password"
+    },
+    {
+      "provider": "onepassword",
+      "ref": "op://v/%2e%2e/f"
+    },
+    {
+      "provider": "onepassword",
+      "ref": "op://v/.../f"
+    },
+    {
+      "provider": "onepassword",
+      "ref": "op://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "provider": "onepassword",
+      "ref": "op://v/i/éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"
+    },
+    {
+      "provider": "bitwarden",
+      "ref": "bw://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/username"
+    },
+    {
+      "provider": "bitwarden",
+      "ref": "bw://.../password"
+    }
+  ],
+  "invalid": [
+    {
+      "provider": "onepassword",
+      "ref": "",
+      "why": "empty"
+    },
+    {
+      "provider": "onepassword",
+      "ref": "op://v/i",
+      "why": "too few segments"
+    },
+    {
+      "provider": "onepassword",
+      "ref": "op://v/i/s/f/x",
+      "why": "too many segments"
+    },
+    {
+      "provider": "onepassword",
+      "ref": "op://v//f",
+      "why": "empty segment"
+    },
+    {
+      "provider": "onepassword",
+      "ref": "op://v/i/",
+      "why": "empty last segment"
+    },
+    {
+      "provider": "onepassword",
+      "ref": "op:///i/f",
+      "why": "empty first segment"
+    },
+    {
+      "provider": "onepassword",
+      "ref": "op://../i/f",
+      "why": "dot dot segment"
+    },
+    {
+      "provider": "onepassword",
+      "ref": "op://v/./f",
+      "why": "dot segment"
+    },
+    {
+      "provider": "onepassword",
+      "ref": "op://v/i/f?x=1",
+      "why": "query"
+    },
+    {
+      "provider": "onepassword",
+      "ref": "op://v/i/f#x",
+      "why": "fragment"
+    },
+    {
+      "provider": "onepassword",
+      "ref": "op://v/i/f\r\nX-Injected: 1",
+      "why": "CR LF"
+    },
+    {
+      "provider": "onepassword",
+      "ref": "op://v/i/f\u0000",
+      "why": "NUL"
+    },
+    {
+      "provider": "onepassword",
+      "ref": "op://v/i/f",
+      "why": "DEL control char"
+    },
+    {
+      "provider": "onepassword",
+      "ref": "OP://v/i/f",
+      "why": "scheme case"
+    },
+    {
+      "provider": "onepassword",
+      "ref": "bw://v/i/f",
+      "why": "wrong scheme for the provider"
+    },
+    {
+      "provider": "onepassword",
+      "ref": "op:/v/i/f",
+      "why": "malformed scheme"
+    },
+    {
+      "provider": "onepassword",
+      "ref": "op://v/i/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "why": "segment over 256 chars"
+    },
+    {
+      "provider": "onepassword",
+      "ref": "op://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "why": "over 1024 chars total"
+    },
+    {
+      "provider": "bitwarden",
+      "ref": "",
+      "why": "empty"
+    },
+    {
+      "provider": "bitwarden",
+      "ref": "bw://../password",
+      "why": "dot dot segment"
+    },
+    {
+      "provider": "bitwarden",
+      "ref": "bw://./password",
+      "why": "dot segment"
+    },
+    {
+      "provider": "bitwarden",
+      "ref": "bw://%2e%2e/password",
+      "why": "percent-encoded dots"
+    },
+    {
+      "provider": "bitwarden",
+      "ref": "bw://abc/totp",
+      "why": "unknown field"
+    },
+    {
+      "provider": "bitwarden",
+      "ref": "bw://abc/Password",
+      "why": "field case"
+    },
+    {
+      "provider": "bitwarden",
+      "ref": "bw://abc",
+      "why": "too few segments"
+    },
+    {
+      "provider": "bitwarden",
+      "ref": "bw://abc/password/x",
+      "why": "too many segments"
+    },
+    {
+      "provider": "bitwarden",
+      "ref": "bw:///password",
+      "why": "empty item id"
+    },
+    {
+      "provider": "bitwarden",
+      "ref": "bw://abc/password?x",
+      "why": "query"
+    },
+    {
+      "provider": "bitwarden",
+      "ref": "bw://abc/password#x",
+      "why": "fragment"
+    },
+    {
+      "provider": "bitwarden",
+      "ref": "bw://ab\r\nc/password",
+      "why": "CR LF"
+    },
+    {
+      "provider": "bitwarden",
+      "ref": "bw://ab\u0000c/password",
+      "why": "NUL"
+    },
+    {
+      "provider": "bitwarden",
+      "ref": "bw://аbc/password",
+      "why": "unicode lookalike (Cyrillic a)"
+    },
+    {
+      "provider": "bitwarden",
+      "ref": "bw://abc／x/password",
+      "why": "unicode fullwidth slash"
+    },
+    {
+      "provider": "bitwarden",
+      "ref": "bw://a b/password",
+      "why": "space in item id"
+    },
+    {
+      "provider": "bitwarden",
+      "ref": "op://abc/password",
+      "why": "wrong scheme for the provider"
+    },
+    {
+      "provider": "bitwarden",
+      "ref": "bw://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/password",
+      "why": "item id over 128 chars"
+    },
+    {
+      "provider": "onepassword",
+      "ref": "op://v/i/f/",
+      "why": "trailing slash"
+    },
+    {
+      "provider": "onepassword",
+      "ref": "op://v/i/f\u001f",
+      "why": "unit separator control char"
+    },
+    {
+      "provider": "onepassword",
+      "ref": "op://éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé/éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé/éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+      "why": "over 1024 UTF-8 bytes total"
+    },
+    {
+      "provider": "bitwarden",
+      "ref": "bw://abc/password/",
+      "why": "trailing slash"
+    },
+    {
+      "provider": "bitwarden",
+      "ref": "BW://abc/password",
+      "why": "scheme case"
+    },
+    {
+      "provider": "bitwarden",
+      "ref": "bw://abc%2fx/password",
+      "why": "percent in item id"
+    }
+  ]
+}

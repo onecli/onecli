@@ -26,7 +26,7 @@ const INJECTED_SECRET = "sk-e2e-injected-query-value";
 
 /** A secret the gateway injects into the query of every request to the stub. */
 const QUERY_SECRET_WORLD: WorldSpec = {
-  grantAll: true,
+  permitAll: true,
   secrets: [
     { hostPattern: "127.0.0.1", paramName: "api_key", value: INJECTED_SECRET },
   ],
@@ -55,7 +55,7 @@ describe("query credentials in logs", () => {
         url: upstream.url(
           `/upload?guid=a1&tempauth=${AGENT_SECRET}&access_token=${AGENT_SECRET}`,
         ),
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
       });
 
       expect(res.status).toBe(200);
@@ -83,7 +83,7 @@ describe("query credentials in logs", () => {
       const res = await throughMitm(gw.origin, {
         authority: `127.0.0.1:${String(await closedPort())}`,
         path: "/v1/models?limit=5",
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         caPath: gw.caPath,
       });
 
@@ -106,7 +106,7 @@ describe("query credentials in logs", () => {
       // answer and the same redacted log line.
       const res = await throughProxy(gw.origin, {
         url: `http://127.0.0.1:${String(await closedPort())}/v1/models?limit=5`,
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
       });
       expect(res.status).toBe(502);
       expect(res.body).toContain('"upstream_unreachable"');
@@ -128,7 +128,7 @@ describe("query credentials in logs", () => {
       const res = await websocketUpgrade(gw.origin, {
         authority: upstream.authority,
         path: `/socket?room=general&access_token=${AGENT_SECRET}`,
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         caPath: gw.caPath,
       });
 

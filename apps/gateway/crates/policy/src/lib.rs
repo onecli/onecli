@@ -11,7 +11,7 @@ pub use condition_match::{BufferedBody, ConditionBody};
 use tracing::warn;
 
 use cache::CacheStore;
-use inject::path_matches;
+use inject::{path_matches, path_matches_loosely};
 
 // ── Data types ──────────────────────────────────────────────────────────
 
@@ -41,21 +41,32 @@ pub struct PolicyRule {
     pub conditions_raw: Option<serde_json::Value>,
 }
 
+impl PolicyRule {
+    /// Whether the rule holds a request back (blocks it, asks a person, or
+    /// counts it) rather than letting it through. What cannot be told for
+    /// sure about a request (an unseen part of its body, another spelling of
+    /// its path) then counts as a match, so a doubt never lets it past.
+    #[must_use]
+    pub fn restricts(&self) -> bool {
+        !matches!(self.action, PolicyAction::Allow)
+    }
+}
+
 /// The v2 rule that decided a request — recorded into telemetry so Activity
 /// can say "decided by rule X". `logical_id` is the generation-stable identity
 /// (row ids regenerate on every publish); the name is a display snapshot;
 /// `scope` ("organization" | "workspace") lets the read side apply per-viewer
 /// visibility to org rule names. Legacy decisions carry `None` (old-model
-/// rules have no logical id). `grant_tool` is set only when the rule is a
-/// connection GRANT row that holds for approval and the request hit one of
+/// rules have no logical id). `always_allow_tool` is set only when the rule is a
+/// connection permission row that holds for approval and the request hit one of
 /// the catalog tools it lists: the tool an "Always allow" click flips to
-/// allowed (see `common::grant_tool`).
+/// allowed (see `common::always_allow_tool`).
 #[derive(Debug, Clone)]
 pub struct MatchedRule {
     pub logical_id: String,
     pub name: String,
     pub scope: String,
-    pub grant_tool: Option<common::grant_tool::GrantTool>,
+    pub always_allow_tool: Option<common::always_allow_tool::AlwaysAllowTool>,
 }
 
 impl MatchedRule {
@@ -95,13 +106,10 @@ pub enum PolicyDecision {
 /// return a `RateLimited` decision if the request is now over the limit (else
 /// `None` = under limit → allow through). Shared by `evaluate` (Pass 3) and the
 /// first-match policy engine so the key STRUCTURE and window math are identical.
-/// The `rule_id` component is the caller's rule identity — a stable
-/// `policy_rules.logical_id` for the v2 engine and the old rule table's `id` for
-/// legacy — so a v2 rule's counter survives republishes; the one-time cutover
-/// flip (legacy id → logical id) resets it. Only one path decides per request, so
-/// there is never a live double-count. The counter is per agent, keyed by the
-/// agent's id: a token never goes into a cache key.
-#[allow(clippy::too_many_arguments)]
+/// The `rule_id` component is the rule's stable `policy_rules.logical_id`, so a
+/// rule's counter survives republishes. The counter is the vault's, one per
+/// rule: every agent session that draws on the vault counts in it, so
+/// starting more sessions does not multiply a limit a person set.
 pub async fn check_rate_limit(
     org_id: &str,
     workspace_id: &str,
@@ -109,32 +117,52 @@ pub async fn check_rate_limit(
     rule_name: &str,
     max_requests: u64,
     window_secs: u64,
-    agent_id: &str,
     cache: &dyn CacheStore,
 ) -> Option<PolicyDecision> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let window_id = now / window_secs.max(1);
-    let key = format!("rate:{org_id}:{workspace_id}:{rule_id}:{agent_id}:{window_id}");
-
-    match cache.incr(&key, window_secs).await {
-        Some(count) if count > max_requests => {
-            let window_end = (window_id + 1) * window_secs;
-            Some(PolicyDecision::RateLimited {
-                rule_name: rule_name.to_string(),
-                limit: max_requests,
-                window: rate_window_name(window_secs),
-                retry_after_secs: window_end.saturating_sub(now),
-            })
-        }
+    match count_in_window(org_id, workspace_id, rule_id, window_secs, cache).await {
+        Some(counted) if counted.count > max_requests => Some(PolicyDecision::RateLimited {
+            rule_name: rule_name.to_string(),
+            limit: max_requests,
+            window: rate_window_name(window_secs),
+            retry_after_secs: counted.window_ends_in_secs,
+        }),
         Some(_) => None,
         None => {
             warn!(rule = %rule_name, "policy: rate limit cache unavailable, allowing through");
             None
         }
     }
+}
+
+/// A rule's counter after one more call, and how long its window still runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowCount {
+    pub count: u64,
+    pub window_ends_in_secs: u64,
+}
+
+/// Count one more call in a rule's current window. `None`: the store could
+/// not count it. What that means is the caller's to say: a person's rule
+/// lets the call through (`check_rate_limit`), and a cap on an account
+/// nobody answers for does not (`proxy::unclaimed`).
+pub async fn count_in_window(
+    org_id: &str,
+    workspace_id: &str,
+    rule_id: &str,
+    window_secs: u64,
+    cache: &dyn CacheStore,
+) -> Option<WindowCount> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let window_id = now / window_secs.max(1);
+    let key = format!("rate:{org_id}:{workspace_id}:{rule_id}:{window_id}");
+    let count = cache.incr(&key, window_secs).await?;
+    Some(WindowCount {
+        count,
+        window_ends_in_secs: ((window_id + 1) * window_secs).saturating_sub(now),
+    })
 }
 
 fn rate_window_name(window_secs: u64) -> &'static str {
@@ -156,17 +184,24 @@ fn rate_window_name(window_secs: u64) -> &'static str {
 /// `Truncated` body resolves an unfound value by the rule's polarity
 /// (`condition_match::matches`), so throwaway rules built for this matcher
 /// must carry the REAL rule's polarity in `action`, never a hardcoded one.
+/// The path follows it too: a rule that restricts matches every spelling a
+/// service may read as its path, a rule that allows only its own.
 pub fn matches_request(
     rule: &PolicyRule,
     method: &str,
     path: &str,
     body: ConditionBody<'_>,
 ) -> bool {
-    let direct = path_matches(path, &rule.path_pattern)
-        && rule
-            .method
-            .as_ref()
-            .is_none_or(|m| m.eq_ignore_ascii_case(method))
+    let path_matches = if rule.restricts() {
+        path_matches_loosely
+    } else {
+        path_matches
+    };
+    let direct = rule
+        .method
+        .as_ref()
+        .is_none_or(|m| m.eq_ignore_ascii_case(method))
+        && path_matches(path, &rule.path_pattern)
         && crate::condition_match::matches(rule, body);
     if direct {
         return true;
@@ -175,7 +210,7 @@ pub fn matches_request(
     // `info/refs?service=<pack-service>` discovery followed by the POST to the
     // pack service itself. A rule on the POST endpoint must also match the
     // discovery - for a push block, so the push dies with a clear policy error
-    // instead of at the POST; for a clone/pull ALLOW in a customized grant
+    // instead of at the POST; for a clone/pull ALLOW in a customized permission
     // stack, so the permitted clone's discovery isn't left to the stack's
     // terminal (held for approval, or blocked) and the clone just works.
     if method.eq_ignore_ascii_case("GET") {
@@ -237,21 +272,18 @@ pub fn is_blocked(
 mod tests {
     use super::*;
 
-    /// The rate counter is keyed by the agent's id, never its token.
+    /// The rate counter is the vault's, one per rule. Nothing of a session
+    /// is in its key, so two sessions of one vault share it, and a person's
+    /// limit holds however many sessions are started.
     #[tokio::test]
-    async fn rate_counter_key_holds_the_agent_id() {
+    async fn every_session_of_a_vault_counts_in_one_rate_counter() {
         let store = cache::in_memory();
-        let decision = check_rate_limit(
-            "o1",
-            "w1",
-            "lr-1",
-            "n",
-            1,
-            86_400,
-            "agent_1",
-            store.as_ref(),
-        )
-        .await;
+        // One call a day. Any session's first call takes it.
+        let call = |vault: &'static str| {
+            let store = store.clone();
+            async move { check_rate_limit("o1", vault, "lr-1", "n", 1, 86_400, store.as_ref()).await }
+        };
+        let decision = call("w1").await;
         assert!(decision.is_none(), "first request is under the limit");
         let window = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -259,21 +291,15 @@ mod tests {
             .as_secs()
             / 86_400;
         // The counter lives under the id-only key (2 = it already held 1).
-        let key = format!("rate:o1:w1:lr-1:agent_1:{window}");
+        let key = format!("rate:o1:w1:lr-1:{window}");
         assert_eq!(store.incr(&key, 86_400).await, Some(2));
-        // Another agent has its own counter.
-        let decision = check_rate_limit(
-            "o1",
-            "w1",
-            "lr-1",
-            "n",
-            1,
-            86_400,
-            "agent_2",
-            store.as_ref(),
-        )
-        .await;
-        assert!(decision.is_none());
+        // The next call, from whichever session, is over the limit.
+        assert!(matches!(
+            call("w1").await,
+            Some(PolicyDecision::RateLimited { limit: 1, .. })
+        ));
+        // Another vault has its own counter.
+        assert!(call("w2").await.is_none());
     }
 
     #[test]
@@ -282,7 +308,7 @@ mod tests {
             logical_id: "lr-1".into(),
             name: "n".into(),
             scope: scope.into(),
-            grant_tool: None,
+            always_allow_tool: None,
         };
         assert_eq!(
             rule("workspace").workspace_logical_id().as_deref(),
@@ -470,7 +496,7 @@ mod tests {
     #[test]
     fn git_clone_rule_also_matches_clone_discovery() {
         // The upload-pack bridge: a rule on POST git-upload-pack (an allow in a
-        // grant stack, or a block) also matches the preceding GET info/refs
+        // permission stack, or a block) also matches the preceding GET info/refs
         // clone discovery - so an ALLOWED clone's discovery isn't eaten by the
         // stack's terminal, and a BLOCKED clone dies with a clear policy
         // error at discovery.

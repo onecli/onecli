@@ -44,19 +44,32 @@ vi.mock("@onecli/db", () => {
           }
           if (method === "count") return record(`${name}.count`, 1);
           if (method === "findMany") return record(`${name}.findMany`, []);
+          if (method === "updateManyAndReturn") {
+            return record(`${name}.updateManyAndReturn`, []);
+          }
           if (method === "findFirst") return record(`${name}.findFirst`, null);
           return record(`${name}.${method}`, { count: 0 });
         },
       },
     );
-  return {
-    Prisma: {},
-    db: new Proxy({}, { get: (_t, name: string) => model(name) }),
-  };
+  const db: object = new Proxy(
+    {},
+    {
+      get: (_t, name: string) => {
+        if (name === "$transaction") {
+          return async (run: (tx: unknown) => Promise<unknown>) => run(db);
+        }
+        // The removal's lock, its one raw statement here: it writes no row.
+        if (name === "$executeRaw") return async () => 0;
+        return model(name);
+      },
+    },
+  );
+  return { Prisma: {}, db };
 });
 
 import {
-  findDeletablePersonalWorkspaces,
+  findDeletableWorkspaces,
   removeMember,
 } from "../services/team-service";
 import { initTeamHooks, type TeamHooks } from "../providers/hooks/team-hooks";
@@ -100,12 +113,12 @@ describe("org departure stays free (the deliberate escape)", () => {
     );
   });
 
-  it("findDeletablePersonalWorkspaces answers: the leave dialog's warning", async () => {
+  it("findDeletableWorkspaces answers: the leave dialog's warning", async () => {
     // The dialog that tells a leaver which workspaces vanish with them; a
     // gate here would make voluntary leave silently lossy.
-    await expect(
-      findDeletablePersonalWorkspaces("org-1", "user-2"),
-    ).resolves.toBeDefined();
+    await expect(findDeletableWorkspaces("org-1", "user-2")).resolves.toEqual(
+      [],
+    );
   });
 
   it("positive control: team hooks that refuse DO fail removeMember here", async () => {

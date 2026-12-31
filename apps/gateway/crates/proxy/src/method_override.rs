@@ -141,7 +141,7 @@ mod tests {
     fn a_disguised_write_is_refused_whichever_way_it_points() {
         // The GitHub case: a POST dressed as a read. GitHub ignores the
         // header and runs the POST, so judging it as a GET would admit a
-        // write through a read grant.
+        // write through a read permission.
         assert_eq!(
             named(
                 Method::POST,

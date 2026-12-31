@@ -202,8 +202,8 @@ const writeSealed = async (
  * again, and seals, checks and writes while it holds the lock.
  *
  * The key backend is called inside this transaction. The plan keeps such
- * calls out of transactions, a rule made for the data move, whose
- * transaction locks many rows. This one holds an advisory lock on one
+ * calls out of transactions, a rule made for transactions that lock many
+ * rows. This one holds an advisory lock on one
  * connection and no row lock until its single update, and it is bounded.
  */
 const rewriteUnderRefreshLock = async (

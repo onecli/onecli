@@ -82,7 +82,7 @@ describe("open tunnel lane", () => {
 
       const tunnel = await expectOpen(gw.origin, {
         authority: upstream.authority,
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
       });
       try {
         // The handshake verifies against the STUB's self-signed cert with no
@@ -110,7 +110,7 @@ describe("open tunnel lane", () => {
     const asDefault = await connectTunnel(gw.origin, {
       authority: upstream.authority,
       user: "x",
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
     if (asDefault.kind !== "open") throw new Error("MITM CONNECT refused");
     try {
@@ -125,7 +125,7 @@ describe("open tunnel lane", () => {
     const viaMitm = await throughMitm(gw.origin, {
       authority: upstream.authority,
       path: "/mitm",
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
       caPath: gw.caPath,
     });
     expect(viaMitm.status).toBe(200);
@@ -136,7 +136,7 @@ describe("open tunnel lane", () => {
       const near = await connectTunnel(gw.origin, {
         authority: upstream.authority,
         user,
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
       });
       if (near.kind !== "open") throw new Error(`CONNECT as ${user} refused`);
       try {
@@ -162,7 +162,7 @@ describe("open tunnel lane", () => {
 
     const wrong = await expectRefused(gw.origin, {
       authority: upstream.authority,
-      token: "aoc_not_a_real_token",
+      token: "tok_not_a_real_token",
     });
     expect(wrong.status).toBe(407);
 
@@ -195,7 +195,7 @@ describe("open tunnel lane", () => {
 
       const reply = await expectRefused(gw.origin, {
         authority: upstream.authority,
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
       });
       expect(reply.status).toBe(403);
       expect(reply.header("x-should-retry")).toBe("false");
@@ -229,7 +229,7 @@ describe("open tunnel lane", () => {
 
       const tunnel = await expectOpen(gw.origin, {
         authority: upstream.authority,
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
       });
       tunnel.close();
     },
@@ -259,7 +259,7 @@ describe("open tunnel lane", () => {
       // 30 s, and the request-log row below already names the refusal.
       const reply = await expectRefused(gw.origin, {
         authority: upstream.authority,
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
       });
       expect(reply.status).toBe(403);
       expect(reply.json()).toMatchObject({
@@ -271,7 +271,7 @@ describe("open tunnel lane", () => {
       // And the refusal is in the feed, attributed to the rule that caused it.
       expect((await gw.terminate()).code).toBe(0);
       const rows = await cx.db.prisma.requestLog.findMany({
-        where: { agentId: cx.ids.agent },
+        where: { agentSessionId: cx.ids.session },
       });
       expect(rows).toHaveLength(1);
       expect(rows[0]?.method).toBe("CONNECT");
@@ -302,7 +302,7 @@ describe("open tunnel lane", () => {
       ]) {
         const reply = await expectRefused(gw.origin, {
           authority,
-          token: cx.ids.agentToken,
+          token: cx.ids.sessionToken,
         });
         expect(reply.status, authority).toBe(403);
         expect(reply.header("x-should-retry")).toBe("false");
@@ -326,7 +326,7 @@ describe("open tunnel lane", () => {
             headerName: "x-api-key",
           },
         ],
-        grantAll: true,
+        permitAll: true,
       });
       const gw = await cx.startGateway();
 
@@ -334,7 +334,7 @@ describe("open tunnel lane", () => {
       const viaMitm = await throughMitm(gw.origin, {
         authority: upstream.authority,
         path: "/mitm",
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
         caPath: gw.caPath,
       });
       expect(viaMitm.status).toBe(200);
@@ -345,7 +345,7 @@ describe("open tunnel lane", () => {
       // as the client wrote it: no header added, no credential anywhere.
       const tunnel = await expectOpen(gw.origin, {
         authority: upstream.authority,
-        token: cx.ids.agentToken,
+        token: cx.ids.sessionToken,
       });
       try {
         const res = await requestInside(tunnel, upstream, "/tunneled");
@@ -370,7 +370,7 @@ describe("open tunnel lane", () => {
 
     const tunnel = await expectOpen(gw.origin, {
       authority: upstream.authority,
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
     const res = await requestInside(tunnel, upstream, "/counted");
     expect(res.status).toBe(200);
@@ -383,7 +383,7 @@ describe("open tunnel lane", () => {
     expect((await gw.terminate()).code).toBe(0);
 
     const rows = await cx.db.prisma.requestLog.findMany({
-      where: { agentId: cx.ids.agent },
+      where: { agentSessionId: cx.ids.session },
     });
     expect(rows).toHaveLength(1);
     const [row] = rows;
@@ -407,7 +407,7 @@ describe("open tunnel lane", () => {
 
     const tunnel = await expectOpen(gw.origin, {
       authority: upstream.authority,
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
     // Carry bytes first, so the tunnel below is a live pipe and not one
     // that died at the handshake.

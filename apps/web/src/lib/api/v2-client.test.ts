@@ -120,6 +120,23 @@ describe("errors", () => {
     expect(error.requestId).toBe("edge-9");
   });
 
+  it.each([
+    ["30", 30],
+    ["0", null],
+    ["-5", null],
+    ["soon", null],
+  ])("reads Retry-After %j as %j seconds to wait", async (header, seconds) => {
+    apiFetch.mockResolvedValueOnce(
+      new Response("{}", { status: 429, headers: { "Retry-After": header } }),
+    );
+    expect((await refusalOf(v2Get("/me"))).retryAfterSeconds).toBe(seconds);
+  });
+
+  it("a refusal with no Retry-After names no wait", async () => {
+    apiFetch.mockResolvedValueOnce(new Response("{}", { status: 429 }));
+    expect((await refusalOf(v2Get("/me"))).retryAfterSeconds).toBeNull();
+  });
+
   it("the /v1 shape is not mistaken for /v2", async () => {
     apiFetch.mockResolvedValueOnce(
       json({ error: { message: "nope", type: "authentication_error" } }, 401),

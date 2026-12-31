@@ -52,10 +52,23 @@ afterEach(() => {
 });
 
 describe("OrgGate", () => {
-  it("shows a skeleton, and not the screen, until /v2/me answers", () => {
+  // The screen draws while /v2/me is on its way, so its own skeleton shows
+  // and its reads start at once. A stranger's screen then turns to Not found.
+  it("draws the screen while /v2/me is on its way", () => {
     getMe.mockReturnValue(new Promise(() => {}));
-    const { container } = show("o1");
-    expect(container.querySelector('[aria-busy="true"]')).not.toBeNull();
+    show("o1");
+    expect(screen.getByText("the screen")).toBeDefined();
+  });
+
+  it("swaps the screen it drew for not found once /v2/me says it is not theirs", async () => {
+    let answer: (me: Me) => void = () => {};
+    getMe.mockReturnValue(new Promise<Me>((resolve) => (answer = resolve)));
+    show("o2");
+    expect(screen.getByText("the screen")).toBeDefined();
+    answer(ME);
+    expect(
+      await screen.findByRole("heading", { name: "Not found" }),
+    ).toBeDefined();
     expect(screen.queryByText("the screen")).toBeNull();
   });
 

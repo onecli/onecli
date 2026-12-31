@@ -3,10 +3,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderHook } from "@testing-library/react";
 
 /**
- * A tab, search or filter inside the Settings modal rewrites the URL with a
- * shallow `history.replaceState`, never through the router: a router
- * replace re-renders the `@settings` slot on the server, so every click and
- * keystroke waited on a round trip before the page moved.
+ * A tab, search or filter rewrites the URL with a shallow
+ * `history.replaceState`, never through the router: a router replace
+ * renders the page on the server again, so every click and keystroke would
+ * wait on a round trip before the page moved.
  */
 
 const router = vi.hoisted(() => ({ replace: vi.fn(), push: vi.fn() }));
@@ -22,28 +22,28 @@ afterEach(() => {
 });
 
 describe("useReplaceParam", () => {
-  it("sets one param and keeps the rest, the open modal above all", () => {
-    at("/w/ws/agents/ag/connections?draft=hi&settings=apps");
+  it("sets one param and keeps the rest", () => {
+    at("/o/o1/v/v1/services?draft=hi&settings=apps");
     const { result } = renderHook(() => useReplaceParam());
     result.current("tab", "llms");
     expect(window.location.pathname + window.location.search).toBe(
-      "/w/ws/agents/ag/connections?draft=hi&settings=apps&tab=llms",
+      "/o/o1/v/v1/services?draft=hi&settings=apps&tab=llms",
     );
   });
 
   it("clears a param, and leaves a bare path when nothing is left", () => {
-    at("/w/ws/agents/ag/connections?tab=llms");
+    at("/o/o1/v/v1/services?tab=llms");
     const { result } = renderHook(() => useReplaceParam());
     result.current("tab", null);
     expect(window.location.pathname + window.location.search).toBe(
-      "/w/ws/agents/ag/connections",
+      "/o/o1/v/v1/services",
     );
   });
 
   // Two writes in one tick (Clear filters drops q and category) build on
   // each other, not on a render-time snapshot.
   it("composes writes made in the same tick", () => {
-    at("/w/ws/x?settings=apps&q=git&category=dev");
+    at("/o/o1/v/v1?settings=apps&q=git&category=dev");
     const { result } = renderHook(() => useReplaceParam());
     result.current("q", null);
     result.current("category", null);
@@ -51,7 +51,7 @@ describe("useReplaceParam", () => {
   });
 
   it("replaces the entry and never asks the router", () => {
-    at("/w/ws/x?settings=apps");
+    at("/o/o1/v/v1?settings=apps");
     const replaceState = vi.spyOn(window.history, "replaceState");
     const pushState = vi.spyOn(window.history, "pushState");
     const { result } = renderHook(() => useReplaceParam());
@@ -59,7 +59,7 @@ describe("useReplaceParam", () => {
     expect(replaceState).toHaveBeenCalledWith(
       null,
       "",
-      "/w/ws/x?settings=apps&tab=custom",
+      "/o/o1/v/v1?settings=apps&tab=custom",
     );
     expect(pushState).not.toHaveBeenCalled();
     expect(router.replace).not.toHaveBeenCalled();

@@ -7,6 +7,7 @@ import { BUSY_MESSAGE, isTransactionTimeout } from "../lib/transaction-timeout";
 const STATUS_MAP = {
   NOT_FOUND: 404,
   BAD_REQUEST: 400,
+  UNAUTHENTICATED: 401,
   UNPROCESSABLE: 422,
   CONFLICT: 409,
   FORBIDDEN: 403,
@@ -18,6 +19,7 @@ const STATUS_MAP = {
 const ERROR_TYPE_MAP: Record<ServiceErrorCode, string> = {
   NOT_FOUND: "not_found_error",
   BAD_REQUEST: "invalid_request_error",
+  UNAUTHENTICATED: "authentication_error",
   UNPROCESSABLE: "validation_error",
   CONFLICT: "invalid_request_error",
   FORBIDDEN: "authentication_error",

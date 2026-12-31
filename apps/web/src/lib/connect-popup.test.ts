@@ -13,24 +13,23 @@ const opened = () => {
 describe("openConnectPopup", () => {
   afterEach(() => vi.restoreAllMocks());
 
-  it("carries the connecting agent, so the new account lands on for it alone", () => {
+  it("names the vault as vaultId, and no session", () => {
     vi.spyOn(window, "open").mockReturnValue(null);
-    openConnectPopup("gmail", {
-      agentName: "Arik",
-      agentId: "agent-7",
-      workspaceId: "ws-1",
-    });
+    openConnectPopup("gmail", { vaultId: "v1" });
     const { params, name } = opened();
-    expect(params.get("agent_id")).toBe("agent-7");
-    expect(params.get("agent_name")).toBe("Arik");
-    expect(params.get("workspaceId")).toBe("ws-1");
+    expect(params.get("vaultId")).toBe("v1");
+    expect(params.has("session_id")).toBe(false);
+    expect(params.has("session_name")).toBe(false);
     expect(name).toBe("connect-gmail-new");
   });
 
-  it("names no agent for a workspace connect, so it lands on for none", () => {
+  it("says a connection was made with a pasted key only when told", () => {
     vi.spyOn(window, "open").mockReturnValue(null);
-    openConnectPopup("gmail", { workspaceId: "ws-1" });
-    expect(opened().params.has("agent_id")).toBe(false);
+    openConnectPopup("attio", { connectionId: "c1", method: "api_key" });
+    expect(opened().params.get("method")).toBe("api_key");
+    vi.mocked(window.open).mockClear();
+    openConnectPopup("attio", { connectionId: "c1" });
+    expect(opened().params.has("method")).toBe(false);
   });
 
   it("gives only the GitHub App its desktop-sized window", () => {

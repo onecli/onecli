@@ -32,10 +32,10 @@ type Scope = "workspace" | "organization";
 const shapeOf = (cx: Cx, scope: Scope) =>
   scope === "organization"
     ? { scope, workspaceId: null, organizationId: cx.ids.org }
-    : { scope, workspaceId: cx.ids.workspace, organizationId: null };
+    : { scope, workspaceId: cx.ids.vault, organizationId: null };
 
-const secretId = (cx: Cx) => `${cx.ids.workspace}-sec-0`;
-const connectionId = (cx: Cx) => `${cx.ids.workspace}-conn-0`;
+const secretId = (cx: Cx) => `${cx.ids.vault}-sec-0`;
+const connectionId = (cx: Cx) => `${cx.ids.vault}-conn-0`;
 
 const shapes = async (cx: Cx) => {
   const pick = (r: {
@@ -78,7 +78,7 @@ const stored = async (cx: Cx) => ({
  * organization pointer.
  */
 const setScope = async (cx: Cx, to: Scope) => {
-  const workspace = to === "workspace" ? cx.ids.workspace : null;
+  const workspace = to === "workspace" ? cx.ids.vault : null;
   const organization = to === "organization" ? cx.ids.org : null;
   const a = await cx.db.prisma.$executeRaw`
     UPDATE secrets
@@ -99,7 +99,7 @@ const setScope = async (cx: Cx, to: Scope) => {
 const whatIsInjected = async (cx: Cx, from: Scope, to: Scope | null) => {
   const upstream = await cx.upstream();
   await cx.seed({
-    grantAll: true,
+    permitAll: true,
     secrets: [
       {
         scope: from,
@@ -150,11 +150,11 @@ const whatIsInjected = async (cx: Cx, from: Scope, to: Scope | null) => {
     });
     const secretRes = await throughProxy(gw.origin, {
       url: upstream.url("/scope-change"),
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
     });
     const connectionRes = await throughProxy(gw.origin, {
       url: "http://api.pagerduty.com/incidents",
-      token: cx.ids.agentToken,
+      token: cx.ids.sessionToken,
       timeoutMs: 30_000,
     });
     const [seen] = await upstream.waitForRequests(1);
@@ -182,7 +182,7 @@ const INJECTED = {
 describe("a stored value survives a scope change", () => {
   // Only the change into the workspace scope is shown at the gateway: an
   // organization row reaches an agent only when it is shared with the
-  // agent's vault, which this public build cannot do.
+  // session's vault, which this public build cannot do.
   scenario(
     "organization rows that become workspace rows are still injected",
     async (cx) => {
