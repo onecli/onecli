@@ -4700,6 +4700,17 @@
         "GET"
       ]
     },
+    "list_history": {
+      "hosts": [
+        "gmail.googleapis.com"
+      ],
+      "paths": [
+        "/gmail/v1/users/*/history"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
     "list_labels": {
       "hosts": [
         "gmail.googleapis.com"

@@ -65,6 +65,14 @@ export const gmailPermissions: AppPermissionDefinition = {
           method: "GET",
         },
         {
+          id: "list_history",
+          name: "List history",
+          description: "List mailbox changes since a history ID",
+          hostPattern: "gmail.googleapis.com",
+          pathPattern: "/gmail/v1/users/*/history",
+          method: "GET",
+        },
+        {
           // The cheap "how many emails" read (messagesTotal/threadsTotal) —
           // the first thing an agent reaches for on a count question; without
           // it the catch-all blocks a harmless read.
