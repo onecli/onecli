@@ -1,3 +1,11 @@
+import {
+  ONYX_API_BASE,
+  ONYX_GRANT_CHECKED,
+  ONYX_INCLUDES,
+  ONYX_PERMISSIONS,
+  ONYX_TOOL_SCOPES,
+  readOnyxGrant,
+} from "./onyx-grant";
 import type { AppDefinition } from "./types";
 
 // Onyx Cloud (cloud.onyx.app) with an API key or Personal Access Token, both
@@ -8,8 +16,6 @@ import type { AppDefinition } from "./types";
 // cloud.onyx.app also serves the Onyx web app, so the gateway injects only
 // under the API (`/api/`) and the MCP server (`/mcp`), never on page loads.
 // Self-hosted Onyx answers on the customer's own domain and is not covered.
-
-const ONYX_API_BASE = "https://cloud.onyx.app/api";
 
 /** `GET /me`: the user (or service account) behind the token, as read here. */
 interface OnyxMeResponse {
@@ -79,6 +85,16 @@ export const onyx: AppDefinition = {
         email,
         username: email,
       };
+    },
+    // What the key may do is set in Onyx, and asked of the same Onyx Cloud
+    // address as above (`onyx-grant`).
+    grant: {
+      permissions: ONYX_PERMISSIONS,
+      checked: ONYX_GRANT_CHECKED,
+      read: readOnyxGrant,
+      toolScopes: ONYX_TOOL_SCOPES,
+      page: "https://cloud.onyx.app/admin/service-accounts",
+      includes: ONYX_INCLUDES,
     },
   },
   labelHint: 'e.g. "search-bot", "personal"',

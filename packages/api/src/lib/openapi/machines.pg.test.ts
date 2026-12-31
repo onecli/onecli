@@ -208,6 +208,7 @@ const reset = async () => {
   await db.idempotencyKey.deleteMany({ where: { organizationId: orgs } });
   await db.agentSession.deleteMany({ where: { organizationId: orgs } });
   await db.secret.deleteMany({ where: { organizationId: orgs } });
+  await db.appConnection.deleteMany({ where: { organizationId: orgs } });
   await db.identity.deleteMany({ where: { organizationId: orgs } });
   await db.managingKey.deleteMany({ where: { organizationId: orgs } });
   await db.workspace.deleteMany({ where: { organizationId: orgs } });
@@ -1340,6 +1341,42 @@ describe.skipIf(!PROOF_URL)("machine routes (real PostgreSQL)", () => {
         200,
       );
     });
+  });
+
+  // The page where an AWS key's permissions are set names its IAM user. The
+  // person who would change it there reads that, and a machine does not.
+  it("reads its vault's services without whose key each one is", async () => {
+    const SERVICE = `${P}aws`;
+    await db.appConnection.create({
+      data: {
+        id: SERVICE,
+        provider: "aws",
+        label: "Production",
+        credentials: "stored-value-7c2d",
+        metadata: { keyId: "AKIA...MPLE", iamUser: "dana" },
+        scope: "workspace",
+        workspaceId: VAULT,
+        organizationId: ORG,
+      },
+    });
+    const path = `/vaults/${VAULT}/services`;
+    const key = await makeAuthKey(await makeIdentity());
+    const read = await call(bearer(key.token), "GET", path);
+    expect(read.status).toBe(200);
+    expect(read.json.data).toMatchObject([
+      { id: SERVICE, name: "Production", keyPermissions: null },
+    ]);
+    expect(JSON.stringify(read.json)).not.toContain("dana");
+    // Control: a person reads the page.
+    const person = await call(as(MEMBER), "GET", path);
+    expect(person.json.data).toMatchObject([
+      {
+        id: SERVICE,
+        keyPermissions: {
+          page: expect.stringContaining("/users/details/dana"),
+        },
+      },
+    ]);
   });
 
   describe("a start that crosses a write on its identity", () => {

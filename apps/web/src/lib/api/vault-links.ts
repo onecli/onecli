@@ -5,6 +5,7 @@ import type { vaultSchema } from "@onecli/api/lib/openapi/vaults";
 import type { OwnedAnswer, VaultLinkReads } from "@/lib/dashboard/vault-link";
 import { inOrganization } from "./in-organization";
 import { get as getMe } from "./me";
+import { readInOrganization } from "./read-in-organization";
 import { V2ApiError, v2Get } from "./v2-client";
 
 /**
@@ -16,10 +17,6 @@ import { V2ApiError, v2Get } from "./v2-client";
 type VaultNamed = Pick<z.infer<typeof vaultSchema>, "id" | "name">;
 type Session = Pick<z.infer<typeof agentSessionSchema>, "id" | "vaultId">;
 type Service = Pick<z.infer<typeof serviceSchema>, "id" | "vaultId" | "app">;
-
-// `inOrganization` is called before each `try`: an empty id throws out of
-// the read, and the lookup ends as not found, where a caught throw would
-// read as "the API did not answer".
 
 const me: VaultLinkReads["me"] = async () => {
   try {
@@ -34,6 +31,7 @@ const me: VaultLinkReads["me"] = async () => {
 };
 
 const vault: VaultLinkReads["vault"] = async (vaultId, orgId) => {
+  // Before the `try`, for the reason `readInOrganization` gives.
   const scope = inOrganization(orgId);
   try {
     const body = await v2Get<VaultNamed>(
@@ -47,31 +45,18 @@ const vault: VaultLinkReads["vault"] = async (vaultId, orgId) => {
   }
 };
 
-/** One session or service, or null when the API will not answer for it. */
-const owned = async <T extends Session>(
-  path: string,
-  orgId: string,
-): Promise<T | null> => {
-  const scope = inOrganization(orgId);
-  try {
-    return await v2Get<T>(path, scope);
-  } catch {
-    return null;
-  }
-};
-
 export const vaultLinkReads: VaultLinkReads = {
   me,
   vault,
   session: async (id, orgId): Promise<OwnedAnswer | null> => {
-    const body = await owned<Session>(
+    const body = await readInOrganization<Session>(
       `/agent-sessions/${encodeURIComponent(id)}`,
       orgId,
     );
     return body && { id: body.id, vaultId: body.vaultId };
   },
   service: async (id, orgId): Promise<OwnedAnswer | null> => {
-    const body = await owned<Service>(
+    const body = await readInOrganization<Service>(
       `/services/${encodeURIComponent(id)}`,
       orgId,
     );

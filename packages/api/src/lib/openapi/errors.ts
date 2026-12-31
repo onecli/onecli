@@ -98,6 +98,10 @@ export const errorJson = (description: string) => ({
   content: { "application/json": { schema: errorBodySchema } },
 });
 
+/** What a write that adds an approval says of plans, in every such body. */
+export const APPROVAL_PLAN_NOTE =
+  "Where the deployment has plans, a new approval needs one that has approvals. Without it the write is refused, 403 with a detail whose issue is plan_required, and nothing is saved. An approval already set stays, and can be sent back as it is.";
+
 /** The `{id}` path parameter every `/v2` route names its resource by. */
 export const idParams = (description: string) =>
   z.object({

@@ -1,40 +1,33 @@
 "use client";
 
-import { Button } from "@onecli/ui/components/button";
-import { useReadFirst } from "@/app/(connect)/_components/use-read-first";
 import type { ApproveDecision } from "@/hooks/use-approve-page";
+import { useReadFirst } from "@/hooks/use-read-first";
+import { useCatalogApps } from "@/hooks/use-vault-pick";
 import type { ApproveSession } from "@/lib/api/approve-link";
 import type { V2Approval } from "@/lib/api/v2-approvals";
 import { PageCard } from "@/lib/components/page-card";
-import { bareHost } from "@/lib/screens/activity/activity-words";
+import { requestProvider } from "@/lib/screens/activity/activity-words";
 import { ApprovalCommand } from "@/lib/screens/activity/approval-command";
+import { isSending } from "@/lib/screens/activity/approval-standing";
 import {
-  isSending,
-  SENDING_NOW,
-  sendFailureWords,
-} from "@/lib/screens/activity/approval-standing";
-import {
-  APPROVE_THE_COMMAND,
-  APPROVING_THE_COMMAND,
   approveCommandWords,
   COULD_NOT_KEEP,
   hasCommand,
 } from "@/lib/screens/activity/command-words";
-import { MethodWord } from "@/lib/screens/activity/method-word";
-import {
-  actionWords,
-  moreWaiting,
-  ONLY_WHAT_YOU_EXPECT,
-  readsAsTime,
-} from "./approve-words";
+import { readRequest } from "@/lib/screens/activity/request-reading";
+import { RequestRows } from "@/lib/screens/activity/request-rows";
+import { ONLY_A_PART, wasCut } from "@/lib/screens/activity/request-text-words";
+import { CardPart } from "./card-part";
+import { RequestAnswers } from "./request-answers";
+import { RequestHead } from "./request-head";
+import { RequestLine } from "./request-line";
 import { RequestWho } from "./request-who";
-import { TimeLeft } from "./time-left";
 
 export interface RequestCardProps {
+  /** The vault's organization: the page's address names none. */
+  orgId: string;
   approval: V2Approval;
   session: Pick<ApproveSession, "name" | "kind" | "vault" | "startedBy">;
-  /** How many more requests of the session wait after this one. */
-  moreAfter: number;
   /** An answer is on its way, for this request or another: no second one
    *  is sent. */
   busy: boolean;
@@ -47,17 +40,18 @@ export interface RequestCardProps {
 }
 
 /**
- * One waiting request, explained: who asks and who started it, what it
- * wants to do, the request itself in full, what it would do as rows to
- * read, how long is left, then Deny and Approve. Nothing is cut or folded
- * away: this is what the person reads before answering.
+ * One waiting request, explained: the app it goes to, what it does and
+ * how long is left, what it makes, its rows, who asks, then Deny and
+ * Approve. Each fact is said once (`readRequest`), and the card is made to
+ * fit one screen, so a person reads it all before answering. Two things
+ * are folded, each under a button that says so: a long text past its first
+ * lines, and the request's own line when the words above explain it. It is
+ * open when they do not say enough: for no known app, when the API has no
+ * words for the request, and when nothing says what the request is on.
  *
  * A request that came from a command (`onecli exec`) shows the command as
- * the agent gave it, and a lesser answer beside Approve: Approve the
- * command, which lets the agent run it once. A line under the answers
- * says what that lets through. A request OneCLI could not keep
- * (`commandOnly`) cannot be sent, so it has no Approve: a line over the
- * answers says why, and Approve the command is the main answer.
+ * the agent gave it, over what approving it lets through. A request OneCLI
+ * could not keep (`commandOnly`) cannot be sent: a line says why.
  *
  * What was sent is read as it was sent: the request's line and each value
  * are marked `translate="no"`, so a browser that translates the page
@@ -68,10 +62,6 @@ export interface RequestCardProps {
  * wrong, and the gateway's list is the truth. A request that is in the
  * last read still waits. One that really ran out is refused by the API,
  * and the next read takes its card away.
- *
- * A request that was approved and is being sent has no Deny and Approve:
- * a line says it is on its way. One whose last approval could not reach
- * the service says so over its buttons, and Approve tries again.
  *
  * There is no Always allow here: that changes a permission, and this page
  * answers one request.
@@ -87,142 +77,83 @@ export interface RequestCardProps {
  * as new.
  */
 export const RequestCard = ({
+  orgId,
   approval,
   session,
-  moreAfter,
   busy,
   sending,
   refusal,
   onAnswer,
 }: RequestCardProps) => {
   const read = useReadFirst(approval.id);
-  const off = busy || !read;
-  const { request, expiresAt, createdAt } = approval;
-  const more = moreWaiting(moreAfter);
-  const failure = sendFailureWords(approval);
+  const { app, request } = approval;
+  const provider = requestProvider(
+    approval,
+    useCatalogApps(app === null ? undefined : orgId),
+  );
+  const { action, name, where, rows } = readRequest(approval);
+  const command = hasCommand(approval) ? approval : null;
+  // The app is not known yet: folded, as nearly every one ends.
+  const explained =
+    provider === null ||
+    (provider.icon !== null &&
+      Boolean(request.action?.trim()) &&
+      (name !== null || where !== null));
 
   return (
     <PageCard
       aria-label="The request"
-      className="border-ask-border motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-bottom-1 motion-safe:duration-200 motion-safe:ease-out"
+      className="motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-bottom-1 motion-safe:duration-200 motion-safe:ease-out"
     >
-      <RequestWho session={session} />
-
-      <div className="flex min-w-0 flex-col gap-4 p-5">
-        <h2 className="text-lg font-semibold tracking-tight wrap-anywhere">
-          {actionWords(request)}
-        </h2>
-        <p
-          translate="no"
-          className="bg-muted/60 text-muted-foreground px-3 py-2 font-mono text-xs break-all"
-        >
-          <MethodWord method={request.method} /> {bareHost(request.host)}
-          {request.path}
-        </p>
-        {hasCommand(approval) ? (
-          <ApprovalCommand command={approval.command} />
-        ) : null}
-        {request.details.length > 0 ? (
-          <dl className="flex min-w-0 flex-col gap-3">
-            {request.details.map((detail, index) => (
-              // The rows have no id, and a label can repeat.
-              <div key={index} className="flex min-w-0 flex-col gap-0.5">
-                <dt className="text-muted-foreground text-xs wrap-anywhere">
-                  {detail.label}
-                </dt>
-                <dd
-                  translate="no"
-                  className="whitespace-pre-wrap wrap-anywhere"
-                >
-                  {detail.text}
-                </dd>
-              </div>
-            ))}
-          </dl>
-        ) : null}
-        {readsAsTime(expiresAt) ? (
-          <TimeLeft expiresAt={expiresAt} createdAt={createdAt} />
-        ) : null}
-        {failure !== null ? (
-          <p role="status" className="text-destructive text-sm">
-            {failure}
-          </p>
-        ) : null}
-        {refusal !== null ? (
-          <p role="alert" className="text-destructive text-sm">
-            {refusal}
-          </p>
-        ) : null}
-      </div>
-
-      <div className="bg-muted/40 flex flex-col gap-3 border-t px-5 py-4">
-        {isSending(approval) ? (
-          <p role="status" className="text-sm font-medium">
-            {SENDING_NOW}
-          </p>
-        ) : (
-          <>
-            {approval.commandOnly ? (
-              <p className="text-sm wrap-anywhere">{COULD_NOT_KEEP}</p>
-            ) : null}
-            {/* On a phone they stack, the main answer on top, under the thumb. */}
-            <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
-              <Button
-                type="button"
-                variant="outline"
-                className="max-sm:h-11"
-                loading={sending === "deny"}
-                disabled={off}
-                onClick={() => {
-                  if (!off) onAnswer("deny");
-                }}
+      <RequestHead
+        action={action}
+        where={where}
+        provider={provider}
+        approval={approval}
+      />
+      {name !== null || command !== null || rows.length > 0 ? (
+        <CardPart className="flex min-w-0 flex-col gap-3">
+          {name !== null ? (
+            <div className="flex min-w-0 flex-col gap-1.5">
+              <p
+                translate="no"
+                dir="auto"
+                className="text-base leading-snug font-semibold wrap-anywhere"
               >
-                {sending === "deny" ? "Denying…" : "Deny"}
-              </Button>
-              {hasCommand(approval) ? (
-                <Button
-                  type="button"
-                  variant={approval.commandOnly ? "default" : "outline"}
-                  className="max-sm:h-11"
-                  loading={sending === "approve_command"}
-                  disabled={off}
-                  onClick={() => {
-                    if (!off) onAnswer("approve_command");
-                  }}
-                >
-                  {sending === "approve_command"
-                    ? APPROVING_THE_COMMAND
-                    : APPROVE_THE_COMMAND}
-                </Button>
+                {name}
+              </p>
+              {/* The gateway shows a part of a very long name: the row that
+                  would say so is not drawn, so it is said here. */}
+              {wasCut(name) ? (
+                <p className="text-muted-foreground text-xs">{ONLY_A_PART}</p>
               ) : null}
-              {approval.commandOnly ? null : (
-                <Button
-                  type="button"
-                  className="max-sm:h-11"
-                  loading={sending === "approve"}
-                  disabled={off}
-                  onClick={() => {
-                    if (!off) onAnswer("approve");
-                  }}
-                >
-                  {sending === "approve" ? "Approving…" : "Approve"}
-                </Button>
+            </div>
+          ) : null}
+          {command !== null ? (
+            <div className="flex min-w-0 flex-col gap-2">
+              <ApprovalCommand command={command.command} />
+              {isSending(approval) ? null : (
+                <>
+                  {command.commandOnly ? <p>{COULD_NOT_KEEP}</p> : null}
+                  <p className="text-muted-foreground text-xs">
+                    {approveCommandWords(command)}
+                  </p>
+                </>
               )}
             </div>
-            <p className="text-muted-foreground text-xs">
-              {ONLY_WHAT_YOU_EXPECT}
-            </p>
-            {hasCommand(approval) ? (
-              <p className="text-muted-foreground text-xs wrap-anywhere">
-                {approveCommandWords(approval)}
-              </p>
-            ) : null}
-          </>
-        )}
-        {more !== null ? (
-          <p className="text-muted-foreground text-xs">{more}</p>
-        ) : null}
-      </div>
+          ) : null}
+          {rows.length > 0 ? <RequestRows app={app} rows={rows} /> : null}
+        </CardPart>
+      ) : null}
+      <RequestWho session={session} />
+      <RequestLine request={request} explained={explained} />
+      <RequestAnswers
+        approval={approval}
+        off={busy || !read}
+        sending={sending}
+        refusal={refusal}
+        onAnswer={onAnswer}
+      />
     </PageCard>
   );
 };

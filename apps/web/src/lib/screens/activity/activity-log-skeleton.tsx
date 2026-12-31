@@ -36,6 +36,11 @@ export const ActivityLogSkeleton = ({
         <ActivityFiltersSkeleton vaultFilter={vaultFilter} />
       </div>
     ) : null}
-    <ActivityTableSkeleton showSession={showSession} compact={compact} />
+    {/* A log with a Vault filter is over several vaults. */}
+    <ActivityTableSkeleton
+      showSession={showSession}
+      compact={compact}
+      vaultNames={vaultFilter}
+    />
   </div>
 );

@@ -1,3 +1,10 @@
+import {
+  TWILIO_GRANT_CHECKED,
+  TWILIO_KEY_PERMISSIONS,
+  TWILIO_TOOL_SCOPES,
+  twilioGrantOf,
+} from "./twilio-grant";
+import { ConnectInputError } from "./connect-input-error";
 import type { AppDefinition, OAuthExchangeResult } from "./types";
 
 // Twilio REST APIs with HTTP Basic auth (twilio.com/docs/usage/requests-to-twilio).
@@ -50,6 +57,62 @@ const accountSidOf = (body: unknown): string | undefined => {
   return typeof sid === "string" && ACCOUNT_SID.test(sid) ? sid : undefined;
 };
 
+const basicAuth = (sid: string, secret: string): string =>
+  `Basic ${Buffer.from(`${sid}:${secret}`).toString("base64")}`;
+
+/**
+ * Asks Twilio what an API key may do: its own Key resource, which holds a
+ * Restricted key's permissions (`twilio-grant`). Null when Twilio does not
+ * say:
+ * - The Account SID with the Auth Token is not a key, so there is none to
+ *   read.
+ * - A key of IE1 or AU1. The Key resource is documented on `iam.twilio.com`
+ *   alone, and Twilio's pages name no host for it in another region.
+ * - No answer in time, or one that is not understood.
+ *
+ * An empty grant, which says nothing, when Twilio refuses the key: a
+ * Standard key may not read keys, its own included, and a Restricted key
+ * only with the permission for it. Not null: a grant kept from when the
+ * key could still be read is no longer known to be true, so it goes.
+ *
+ * It never throws, and nothing of the secret is in what it returns.
+ */
+const askKeyGrant = async (
+  sid: string,
+  secret: string,
+  region: TwilioRegion,
+): Promise<string[] | null> => {
+  if (region !== "us1" || !KEY_SID.test(sid) || !secret) return null;
+  try {
+    const res = await fetch(`https://iam.twilio.com/v1/Keys/${sid}`, {
+      headers: { Authorization: basicAuth(sid, secret) },
+      redirect: "error",
+      signal: AbortSignal.timeout(5000),
+    });
+    if (res.status === 401 || res.status === 403) return [];
+    if (!res.ok) return null;
+    return twilioGrantOf(sid, await res.json());
+  } catch {
+    // Whatever was thrown is dropped whole: it is never logged or returned.
+    return null;
+  }
+};
+
+/**
+ * Asks Twilio again what a stored key may do, for a connection whose key's
+ * permissions changed at Twilio since it was given.
+ */
+const readGrant = async (
+  credentials: Record<string, unknown>,
+): Promise<string[] | null> => {
+  const { access_token: pair, region: stored } = credentials;
+  if (typeof pair !== "string" || typeof stored !== "string") return null;
+  const region = normalizeTwilioRegion(stored);
+  const at = pair.indexOf(":");
+  if (!region || at < 0) return null;
+  return askKeyGrant(pair.slice(0, at), pair.slice(at + 1), region);
+};
+
 const exchangeCredentials = async (
   fields: Record<string, string>,
 ): Promise<OAuthExchangeResult> => {
@@ -57,18 +120,20 @@ const exchangeCredentials = async (
   const secret = fields.secret?.trim() ?? "";
   const region = normalizeTwilioRegion(fields.region ?? "");
   if (!region) {
-    throw new Error(
+    throw new ConnectInputError(
       'Region must be "us1", "ie1", or "au1" (where the key was created).',
     );
   }
   const isApiKey = KEY_SID.test(sid);
   if (!isApiKey && !ACCOUNT_SID.test(sid)) {
-    throw new Error(
+    throw new ConnectInputError(
       "The SID should be an API key SID (starts with SK) or your Account SID (starts with AC), 34 characters.",
     );
   }
   if (!secret) {
-    throw new Error("The API key secret (or Auth Token) is required.");
+    throw new ConnectInputError(
+      "The API key secret (or Auth Token) is required.",
+    );
   }
   const regionTag = region.toUpperCase();
 
@@ -81,7 +146,7 @@ const exchangeCredentials = async (
     `https://${TWILIO_API_HOSTS[region]}/2010-04-01/Accounts/${sid}/Balance.json`,
     {
       headers: {
-        Authorization: `Basic ${Buffer.from(`${sid}:${secret}`).toString("base64")}`,
+        Authorization: basicAuth(sid, secret),
       },
       signal: AbortSignal.timeout(5000),
     },
@@ -101,9 +166,14 @@ const exchangeCredentials = async (
     accountSid = accountSidOf(await res.json().catch(() => null)) ?? accountSid;
   }
 
+  // What the key may do, so the dashboard lists only the tools it can use.
+  // Asked only of a key Twilio just accepted. A key that may not read
+  // itself keeps nothing, and every tool is listed as before.
+  const grant = res?.ok ? await askKeyGrant(sid, secret, region) : null;
+
   return {
     credentials: { access_token: `${sid}:${secret}`, region },
-    scopes: [],
+    scopes: grant ?? [],
     metadata: {
       // The label agents see: they need the Account SID to build every
       // `/2010-04-01/Accounts/{AccountSid}/…` path. Not a secret.
@@ -160,6 +230,13 @@ export const twilio: AppDefinition = {
       },
     ],
     exchangeCredentials,
+    grant: {
+      permissions: TWILIO_KEY_PERMISSIONS,
+      checked: TWILIO_GRANT_CHECKED,
+      read: readGrant,
+      toolScopes: TWILIO_TOOL_SCOPES,
+      page: "https://www.twilio.com/console/project/api-keys",
+    },
   },
   labelHint: 'e.g. "production", "marketing-sms"',
 };

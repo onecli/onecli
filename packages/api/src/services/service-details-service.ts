@@ -1,3 +1,4 @@
+import { accessLimitSchema } from "../validations/policy";
 import { db } from "@onecli/db";
 import type { Prisma } from "@onecli/db";
 import {
@@ -51,7 +52,33 @@ export interface ServiceDetailsView extends ServiceView {
    *  null: a key, an app that signed in, or one connected before this was
    *  recorded. */
   connectedWith: FormConnectMethod | null;
+  /** Which part of an app's account agents reach, whatever its permissions
+   *  say. null: all of it, or a key. */
+  accessLimit: ServiceAccessLimit | null;
 }
+
+/** The calendars agents reach. Empty: none of them. */
+export interface ServiceAccessLimit {
+  calendars: string[];
+}
+
+/**
+ * The stored limit as a person reads it. The gateway refuses every request
+ * under a value it cannot apply, so any such value reads as no calendar at
+ * all, never as no limit.
+ */
+export const accessLimitView = (
+  stored: Prisma.JsonValue | undefined,
+): ServiceAccessLimit | null => {
+  if (stored === null || stored === undefined) return null;
+  const read = accessLimitSchema.safeParse(stored);
+  return {
+    calendars:
+      read.success && "calendars" in read.data
+        ? (read.data.calendars ?? [])
+        : [],
+  };
+};
 
 /**
  * The scheme word in front of the value (`Bearer`, `Token`, `Basic`), and
@@ -130,7 +157,7 @@ export const getServiceDetails = async (
         deletedAt: null,
         workspace: { organizationId: caller.organizationId },
       },
-      select: { metadata: true },
+      select: { metadata: true, accessLimit: true },
     });
     const owner = extractKeyOwner(connection?.metadata);
     return {
@@ -141,6 +168,7 @@ export const getServiceDetails = async (
       keyAccount: owner.account,
       keyUser: owner.user,
       connectedWith: extractConnectedWith(connection?.metadata),
+      accessLimit: accessLimitView(connection?.accessLimit),
     };
   }
   const row = await db.secret.findFirst({
@@ -172,6 +200,7 @@ export const getServiceDetails = async (
       keyAccount: null,
       keyUser: null,
       connectedWith: null,
+      accessLimit: null,
     };
   return {
     ...view,
@@ -184,5 +213,6 @@ export const getServiceDetails = async (
     keyAccount: null,
     keyUser: null,
     connectedWith: null,
+    accessLimit: null,
   };
 };

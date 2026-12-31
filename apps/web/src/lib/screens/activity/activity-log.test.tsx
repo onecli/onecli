@@ -45,6 +45,11 @@ const activityApi = vi.hoisted(() => ({
     (f: ActivityFilters, cursor: string | null) => Promise<V2Page<ActivityRow>>
   >(),
 }));
+// Read only where the log has the waiting box over it.
+const approvalsApi = vi.hoisted(() => ({
+  list: vi.fn<() => Promise<unknown>>(),
+}));
+vi.mock("@/lib/api/v2-approvals", () => approvalsApi);
 vi.mock("@/lib/api/v2-activity", async (original) => ({
   ...(await original<typeof import("@/lib/api/v2-activity")>()),
   list: activityApi.list,
@@ -120,6 +125,7 @@ const row = (n: number, over: Partial<ActivityRow> = {}): ActivityRow => ({
   vaultId: "v1",
   sessionId: "a1",
   sessionName: "Prod bot",
+  sessionStartedBy: { person: "Ada Lovelace", identity: null, mcpApp: null },
   method: "GET",
   host: "api.github.com",
   path: `/repos/${n}`,
@@ -430,6 +436,52 @@ describe("the request log", () => {
     expect(within(table).queryByText("Not recorded")).toBeNull();
     expect(within(table).queryByText(/x1|x2/)).toBeNull();
     expect(activityApi.list).toHaveBeenCalledWith({ vault: "v1" }, null);
+  });
+
+  it("shows the picture of what started each session, named, in every row", async () => {
+    const machine = (name: string, deleted = false) => ({
+      person: null,
+      identity: {
+        id: `id-${name}`,
+        name,
+        kind: "machine" as const,
+        paused: false,
+        deleted,
+      },
+      mcpApp: null,
+    });
+    activityApi.list.mockResolvedValue(
+      page([
+        row(1),
+        row(2, { sessionStartedBy: machine("ci-runner") }),
+        row(3, { sessionStartedBy: machine("old-ci", true) }),
+        row(4, {
+          sessionStartedBy: { person: null, identity: null, mcpApp: null },
+        }),
+        // The session is gone, and who started it with it.
+        row(5, { sessionName: null, sessionStartedBy: null }),
+      ]),
+    );
+    show();
+    const table = await screen.findByRole("table");
+    const cells = within(table)
+      .getAllByRole("row")
+      .slice(1)
+      .map((line) => within(line).getAllByRole("cell")[1]!);
+    expect(
+      cells.map((cell) =>
+        within(cell).getByRole("img").getAttribute("aria-label"),
+      ),
+    ).toEqual([
+      "Started by: Ada Lovelace",
+      "Started by: ci-runner",
+      "Started by: old-ci, deleted",
+      "Started by: A removed account",
+      "Started by: not known",
+    ]);
+    // The name still cuts short beside it, and stays the row's link.
+    const name = within(cells[0]!).getByRole("link", { name: "Prod bot" });
+    expect(name.parentElement).toHaveClass("min-w-0", "truncate");
   });
 
   it("a held request says how it ended: Approved, Denied, Ran out or Cancelled, and Asked for approval while that is not known", async () => {
@@ -799,6 +851,8 @@ describe("a request's details", () => {
     expect(
       within(dialog).getByRole("link", { name: "Prod bot" }),
     ).toHaveAttribute("href", "/o/o1/v/v1/sessions?open=a1");
+    // In words, where the log has only a picture.
+    expect(fact(dialog, "Started by")).toHaveTextContent("Ada Lovelace");
     // No Vault fact: the page is the vault's.
     expect(within(dialog).queryByText("Vault", { selector: "dt" })).toBeNull();
     expect(fact(dialog, "Latency")).toHaveTextContent("41ms");
@@ -812,6 +866,7 @@ describe("a request's details", () => {
       page([
         row(2, {
           sessionName: null,
+          sessionStartedBy: null,
           sessionId: "agent_0123456789",
           host: "internal.example.com:443",
           path: "",
@@ -844,6 +899,8 @@ describe("a request's details", () => {
     expect(
       within(blocked).queryByRole("link", { name: /session/i }),
     ).toBeNull();
+    // Who started it went with it: nothing to say, so no fact.
+    expect(within(blocked).queryByText("Started by")).toBeNull();
     await userEvent.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 
@@ -946,7 +1003,9 @@ describe("a request's details", () => {
       if (term) expect(fact(dialog, term)).toHaveTextContent(words);
       else
         expect(
-          within(dialog).queryByText(/ by$/, { selector: "dt" }),
+          within(dialog).queryByText(/^(Approved|Denied) by$/, {
+            selector: "dt",
+          }),
         ).toBeNull();
       await userEvent.keyboard("{Escape}");
       await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
@@ -1299,6 +1358,65 @@ describe("the log over every vault (Usage's Activity)", () => {
       "All vaults",
     );
   });
+
+  it("keeps room for each row's vault while the first page and the names load", async () => {
+    let answer: (names: Named[]) => void = () => {};
+    usageApi.vaultNames.mockReturnValue(
+      new Promise((resolve) => (answer = resolve)),
+    );
+    let log: (rows: ReturnType<typeof page>) => void = () => {};
+    activityApi.list.mockReturnValue(new Promise((resolve) => (log = resolve)));
+    // The session cell's bars: its picture, and one for each line.
+    const bars = () =>
+      screen
+        .getAllByRole("cell", { hidden: true })[1]!
+        .querySelectorAll("[data-slot=skeleton]");
+    showAll();
+    expect(await screen.findByText("Loading requests")).toBeInTheDocument();
+    expect(bars()).toHaveLength(3);
+
+    // The rows are here before the names: the line is empty, not missing.
+    log(page([row(1)]));
+    const name = await screen.findByRole("link", { name: "Prod bot" });
+    expect(name.nextElementSibling).toHaveClass("min-h-4");
+    expect(name.nextElementSibling).toBeEmptyDOMElement();
+    answer([{ id: "v1", name: "Engineering" }]);
+    await waitFor(() =>
+      expect(name.nextElementSibling).toHaveTextContent("Engineering"),
+    );
+  });
+
+  it("draws no vault's line where the log is one vault's", async () => {
+    activityApi.list.mockReturnValue(new Promise(() => {}));
+    showAll("?vault=v1");
+    expect(await screen.findByText("Loading requests")).toBeInTheDocument();
+    expect(
+      screen
+        .getAllByRole("cell", { hidden: true })[1]!
+        .querySelectorAll("[data-slot=skeleton]"),
+    ).toHaveLength(2);
+  });
+
+  it.each(["", "?vault=v1"])(
+    "loads as one picture whether the log is awaited or what waits is (%j)",
+    (search) => {
+      approvalsApi.list.mockReturnValue(new Promise(() => {}));
+      activityApi.list.mockReturnValue(new Promise(() => {}));
+      const picture = (waiting: boolean) => {
+        nav.start(search);
+        const { unmount } = render(
+          <QueryClientProvider client={new QueryClient()}>
+            <ActivityLog orgId="o1" waiting={waiting} />
+          </QueryClientProvider>,
+        );
+        const table = screen.getByRole("table", { hidden: true }).outerHTML;
+        unmount();
+        return table;
+      };
+      expect(picture(true)).toBe(picture(false));
+      expect(approvalsApi.list).toHaveBeenCalledOnce();
+    },
+  );
 
   it("keeps to the vault in ?vault=, and no row repeats its name", async () => {
     activityApi.list.mockResolvedValue(page([row(1)]));

@@ -4,6 +4,7 @@ const db = vi.hoisted(() => ({
   workspace: { findMany: vi.fn() },
   requestLog: { findMany: vi.fn() },
   agentSession: { findMany: vi.fn() },
+  identity: { findMany: vi.fn() },
   user: { findMany: vi.fn() },
 }));
 vi.mock("@onecli/db", async (original) => ({
@@ -64,5 +65,44 @@ describe("who answered the held requests of a page", () => {
     ]);
     await read();
     expect(db.user.findMany).not.toHaveBeenCalled();
+  });
+});
+
+describe("who started the sessions of a page", () => {
+  it("is one read of the sessions and one of their identities, inside the caller's fence", async () => {
+    vi.clearAllMocks();
+    db.workspace.findMany.mockResolvedValue([{ id: "v1" }]);
+    const session = (id: string, startedByIdentityId: string) => ({
+      id,
+      name: id,
+      startedByIdentityId,
+      startedByMcpClient: null,
+      startedBy: null,
+    });
+    db.agentSession.findMany.mockResolvedValue([
+      session("s1", "i1"),
+      session("s2", "i2"),
+      session("s3", "i1"),
+    ]);
+    db.identity.findMany.mockResolvedValue([]);
+    db.requestLog.findMany.mockResolvedValue(
+      ["s1", "s2", "s3", "s1"].map((agentSessionId, n) => ({
+        ...held(`r${n}`, "", "approval_pending"),
+        agentSessionId,
+      })),
+    );
+    await read();
+    expect(db.agentSession.findMany).toHaveBeenCalledTimes(1);
+    expect(db.agentSession.findMany.mock.calls[0]?.[0]).toMatchObject({
+      where: {
+        id: { in: ["s1", "s2", "s3"] },
+        organizationId: "org1",
+        vaultId: { in: ["v1"] },
+      },
+    });
+    expect(db.identity.findMany).toHaveBeenCalledTimes(1);
+    expect(db.identity.findMany.mock.calls[0]?.[0]).toMatchObject({
+      where: { id: { in: ["i1", "i2"] }, organizationId: "org1" },
+    });
   });
 });

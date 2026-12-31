@@ -85,6 +85,24 @@ describe("accessLimitSchema — per-resource limits", () => {
     ).toBe(false);
   });
 
+  it("accepts a Google Calendar calendars policy, one axis at a time", () => {
+    const calendars = [
+      "me@acme.com",
+      "en.usa#holiday@group.v.calendar.google.com",
+    ];
+    expect(accessLimitSchema.parse({ calendars })).toEqual({ calendars });
+    expect(accessLimitSchema.safeParse({ calendars: [] }).success).toBe(false);
+    expect(
+      accessLimitSchema.safeParse({
+        calendars: Array.from({ length: 251 }, (_, i) => `c${i}@acme.com`),
+      }).success,
+    ).toBe(false);
+    expect(
+      accessLimitSchema.safeParse({ calendars: ["a@b.c"], folders: ["/x"] })
+        .success,
+    ).toBe(false);
+  });
+
   it("rejects an empty list — an unauthorable scope that used to mean the opposite", () => {
     // "Reach nothing" is expressed by clearing the policy (null), never by an
     // empty list, and an empty list was historically mis-read as "no scoping

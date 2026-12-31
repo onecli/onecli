@@ -1000,6 +1000,7 @@ mod tests {
                         unclaimed_until_ms: None,
                     },
                     connection_id: "conn_test".to_string(),
+                    account_version: 0,
                     connection_label: None,
                     policy_host: "conn_test.postgres.test".to_string(),
                     resolved: Default::default(),

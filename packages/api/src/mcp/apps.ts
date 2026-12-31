@@ -15,6 +15,8 @@ export const MCP_APP_IDS = [
   "claude",
   "claude-code",
   "codex",
+  "cursor",
+  "muse",
   "vscode",
   "other",
 ] as const;
@@ -77,6 +79,21 @@ const KNOWN_APPS: readonly KnownApp[] = [
     id: "claude-code",
     name: "Claude Code",
     owns: is("https://claude.ai/oauth/claude-code-client-metadata"),
+  },
+  {
+    // One client id for Grok Bot, the Cursor editor and its cloud agents:
+    // the document names all their return addresses, and itself "Cursor".
+    id: "cursor",
+    name: "Grok Bot and Cursor",
+    owns: is("https://cursor.com/oauth/mcp-client.json"),
+  },
+  {
+    // Muse publishes no identity document. It asks the person for a client
+    // id, and OneCLI publishes this one for it: it lists Muse's own return
+    // address and no other.
+    id: "muse",
+    name: "Muse",
+    owns: is("https://onecli.sh/oauth/muse-client.json"),
   },
   {
     id: "vscode",

@@ -1,6 +1,6 @@
-import { ConnectCardSkeleton } from "./_components/connect-card-skeleton";
+import { VaultConnectWait } from "./_components/vault-connect-wait";
 
-/** The connect's shape: the card of one app or key. */
+/** The connect's shape, by what its address asks for. */
 export default function VaultConnectLoading() {
-  return <ConnectCardSkeleton />;
+  return <VaultConnectWait />;
 }

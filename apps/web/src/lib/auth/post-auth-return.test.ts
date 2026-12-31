@@ -28,6 +28,8 @@ describe("vaultLinkReturn", () => {
   it.each([
     ["add=github&org_access=acme", "?add=github&org_access=acme"],
     ["add=api.example.com", "?add=api.example.com"],
+    // The session that asked is kept, so its offer is still there after.
+    ["add=resend&session=ag-1", "?add=resend&session=ag-1"],
     ["session=ag-1", "?session=ag-1"],
     ["service=sv-1", "?service=sv-1"],
     ["reconnect=sv-1", "?reconnect=sv-1"],
@@ -119,6 +121,26 @@ describe("parkReturn", () => {
     ).toBe(true);
   });
 
+  it("parks the request an approve link names, and nothing else of its query", () => {
+    const page = "/approve/copcsrsijyrrnlim/cmfx3k2a90001abcd";
+    const request = "3f2a9c1e-7b4d-4e8a-9c0f-1a2b3c4d5e6f";
+    parkReturn(page, q(`next=https://evil.example&request=${request}&code=x`));
+    expect(localStorage.getItem(POST_AUTH_RETURN_KEY)).toBe(
+      `${page}?request=${request}`,
+    );
+    expect(isSignInReturn(`${page}?request=${request}`)).toBe(true);
+    expect(takeParkedReturn()).toBe(`${page}?request=${request}`);
+    expect(takeParkedReturn()).toBeNull();
+    // No request, or one that does not read as an id: the page alone.
+    for (const query of ["", "request=", "request=a b", "request=//evil"]) {
+      parkReturn(page, q(query));
+      expect(takeParkedReturn(), query).toBe(page);
+    }
+    // No other page keeps a request.
+    parkReturn("/claim", q(`request=${request}`));
+    expect(takeParkedReturn()).toBe("/claim");
+  });
+
   it("takes back an approve page of exactly that shape, and nothing near it", () => {
     for (const value of [
       "/approve",
@@ -127,6 +149,14 @@ describe("parkReturn", () => {
       "/approve/v1/s1/",
       "/approve/v1/s1/more",
       "/approve/v1/s1?next=https://evil.example",
+      "/approve/v1/s1?request=",
+      "/approve/v1/s1?request=r1&next=https://evil.example",
+      "/approve/v1/s1?next=x&request=r1",
+      "/approve/v1/s1?request=r1?request=r2",
+      "/approve/v1/s1?request=r1#frag",
+      "/approve/v1/s1?request=%2F%2Fevil.example",
+      `/approve/v1/s1?request=${"r".repeat(65)}`,
+      "/approve/v1?request=r1",
       "/approve/v1/s1#frag",
       "/approve/v1/..%2F..%2Fauth",
       "/approve/v1/s 1",

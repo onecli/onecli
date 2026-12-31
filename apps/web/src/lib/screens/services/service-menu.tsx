@@ -26,6 +26,9 @@ export interface ServiceMenuProps {
    *  the app connects is not known: the line is there, and cannot be
    *  pressed yet. */
   onReconnect?: ((opener: HTMLElement | null) => void) | null;
+  /** That line's word: Reconnect for an app that signs in, Configure for
+   *  one given its keys in a form. */
+  reconnectLabel?: "Reconnect" | "Configure";
   onDelete: (opener: HTMLElement | null) => void;
   /** The menu ends the service's row in a list: its button names the
    *  service and is a row's size, and Edit leads the lines, opening the
@@ -41,13 +44,15 @@ const DESTRUCTIVE_ROW =
 /**
  * A service's "more" menu, at the top of its panel and at the end of its
  * row in a list: Edit (a row only: it opens the panel), Rename, Reconnect
- * (an app), then Delete apart from the rest. Everyone who can see the
+ * (an app, or Configure for one given its keys in a form), then Delete
+ * apart from the rest. Everyone who can see the
  * service is offered each, and the API decides: a refusal is explained in
  * the dialog that opens.
  */
 export const ServiceMenu = ({
   onRename,
   onReconnect,
+  reconnectLabel = "Reconnect",
   onDelete,
   row,
 }: ServiceMenuProps) => {
@@ -83,7 +88,7 @@ export const ServiceMenu = ({
             onSelect={() => onReconnect?.(button.current)}
           >
             <RefreshCw aria-hidden="true" />
-            Reconnect
+            {reconnectLabel}
           </DropdownMenuItem>
         ) : null}
         <DropdownMenuSeparator />

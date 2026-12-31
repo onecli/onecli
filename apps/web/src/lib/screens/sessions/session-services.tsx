@@ -24,6 +24,7 @@ import { SharedChip } from "@/lib/screens/services/shared-chip";
 import { AddSessionServiceDialog } from "./add-session-service-dialog";
 import {
   givesNothingLine,
+  givesNothingLink,
   type PickableService,
 } from "./session-service-words";
 import { isNotOver } from "./session-words";
@@ -177,7 +178,7 @@ export const SessionServices = ({
                     <span />
                   )}
                 </div>
-                {nothing && live ? (
+                {own && nothing && live ? (
                   <p className="text-muted-foreground px-4 pb-3 text-xs">
                     {nothing}{" "}
                     <Link
@@ -188,7 +189,7 @@ export const SessionServices = ({
                       )}
                       className={cn(TEXT_LINK_CLASS, "font-medium")}
                     >
-                      Set its permission
+                      {givesNothingLink(own.permissionSummary)}
                     </Link>
                   </p>
                 ) : null}

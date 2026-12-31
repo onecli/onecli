@@ -28,8 +28,6 @@ export interface RewrapCell {
   readonly refreshLock?: boolean;
   /** Rewritten only when a run names its table (`--include`). */
   readonly offByDefault?: boolean;
-  /** Counted and reported, never rewritten by this version. */
-  readonly countOnly?: boolean;
 }
 
 /**

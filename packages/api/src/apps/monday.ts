@@ -24,7 +24,7 @@ export const monday: AppDefinition = {
     // on the app in its Developer Center (OAuth & Permissions). Keep this list
     // identical to that page, or every connection reads as "Missing
     // permissions" for the scopes only listed here.
-    defaultScopes: [
+    expectedScopes: [
       "me:read",
       "account:read",
       "boards:read",
@@ -57,49 +57,49 @@ export const monday: AppDefinition = {
       },
       {
         scope: "boards:read",
-        name: "Boards",
+        name: "Read boards",
         description: "View boards, items, and columns",
         access: "read",
       },
       {
         scope: "boards:write",
-        name: "Boards",
+        name: "Write boards",
         description: "Create and modify boards, items, and columns",
         access: "write",
       },
       {
         scope: "docs:read",
-        name: "Docs",
+        name: "Read docs",
         description: "View documents",
         access: "read",
       },
       {
         scope: "docs:write",
-        name: "Docs",
+        name: "Write docs",
         description: "Create and edit documents",
         access: "write",
       },
       {
         scope: "updates:read",
-        name: "Updates",
+        name: "Read updates",
         description: "View comments and updates",
         access: "read",
       },
       {
         scope: "updates:write",
-        name: "Updates",
+        name: "Write updates",
         description: "Post comments and updates",
         access: "write",
       },
       {
         scope: "workspaces:read",
-        name: "Workspaces",
+        name: "Read workspaces",
         description: "View workspaces",
         access: "read",
       },
       {
         scope: "workspaces:write",
-        name: "Workspaces",
+        name: "Write workspaces",
         description: "Create and modify workspaces",
         access: "write",
       },
@@ -140,6 +140,43 @@ export const monday: AppDefinition = {
         access: "write",
       },
     ],
+    // Each query and mutation names the scope of its own resource, and a
+    // write scope is not said to read: boards, items and columns are all
+    // under the boards pair. A mutation also works with the narrower scope
+    // for what it does (`boards:create`, `items:update`), for an app set up
+    // with those.
+    toolScopes: {
+      tools: {
+        query_boards: ["boards:read"],
+        query_users: ["users:read"],
+        query_docs: ["docs:read"],
+        query_updates: ["updates:read"],
+        query_workspaces: ["workspaces:read"],
+        mutate_boards: [
+          "boards:write",
+          "boards:create",
+          "boards:update",
+          "boards:delete",
+          "items:create",
+          "items:update",
+          "items:delete",
+        ],
+        mutate_docs: [
+          "docs:write",
+          "docs:create",
+          "docs:update",
+          "docs:delete",
+        ],
+        mutate_updates: [
+          "updates:write",
+          "updates:create",
+          "updates:update",
+          "updates:delete",
+        ],
+        manage_webhooks: ["webhooks:write"],
+        send_notifications: ["notifications:write"],
+      },
+    },
     buildAuthUrl: ({ appCredentials, redirectUri, state }) => {
       if (!appCredentials.clientId) {
         throw new Error("Monday.com OAuth client ID not configured");
@@ -234,7 +271,7 @@ export const monday: AppDefinition = {
                 name?: string;
                 email?: string;
                 photo_original?: string;
-                account?: { id?: number; name?: string };
+                account?: { id?: string | number; name?: string };
               };
             };
           };
@@ -244,9 +281,10 @@ export const monday: AppDefinition = {
             metadata.name = me.name;
             metadata.avatarUrl = me.photo_original;
             metadata.mondayUserId = me.id;
-            if (me.account?.name) {
-              metadata.accountName = me.account.name;
-            }
+            // One address can be in several monday accounts, and a token is
+            // for one of them.
+            if (me.account?.id) metadata.workspaceId = String(me.account.id);
+            if (me.account?.name) metadata.workspaceName = me.account.name;
           }
         }
       } catch {

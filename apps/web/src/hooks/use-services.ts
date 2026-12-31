@@ -25,6 +25,7 @@ import {
   listDeleted,
   permissions,
   putPermissions,
+  refreshPermissions,
   remove,
   renameService,
   replaceValue,
@@ -180,8 +181,9 @@ export const useServicePermissions = (id: string) => {
 };
 
 /**
- * What a service write makes stale: every service list and service, every
- * permission and the vaults, whose rows count their services.
+ * What a service write or an app's sign-in makes stale: every service list
+ * and service, every permission and the vaults, whose rows count their
+ * services.
  */
 const afterServiceWrite = (queryClient: QueryClient, queryKeys: QueryKeys) =>
   Promise.all([
@@ -397,6 +399,43 @@ export const useDestroyService = () => {
       toast.success("Service deleted forever");
       await queryClient.invalidateQueries({
         queryKey: queryKeys.v2.services.lists(),
+      });
+    },
+  });
+};
+
+/**
+ * What an app's sign-in can change, read again: the services (a row drops
+ * its "Sign in again", and can use more tools), their permissions, and the
+ * vaults, which say whether an app still needs a sign-in. A connect window
+ * that stays open after a partial sign-in can answer more than once, and
+ * each answer needs this.
+ */
+export const useSignedInAgain = () => {
+  const queryKeys = useQueryKeys();
+  const queryClient = useQueryClient();
+  return useCallback(
+    () => void afterServiceWrite(queryClient, queryKeys),
+    [queryClient, queryKeys],
+  );
+};
+
+/**
+ * Reads again from the app what a service's key may do, after its
+ * permissions were changed there. The answer is what is kept now, so the
+ * tab shows it without asking again. A refusal is the caller's to say: it
+ * knows the app's name.
+ */
+export const useRefreshServicePermissions = () => {
+  const queryKeys = useQueryKeys();
+  const queryClient = useQueryClient();
+  return useMutation<ServicePermissions, Error, string>({
+    mutationFn: refreshPermissions,
+    onSuccess: async (read, id) => {
+      queryClient.setQueryData(queryKeys.v2.permissions.detail(id), read);
+      // The service's row and page carry a summary of these.
+      await queryClient.invalidateQueries({
+        queryKey: queryKeys.v2.services.root(),
       });
     },
   });

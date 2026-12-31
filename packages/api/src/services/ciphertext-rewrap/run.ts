@@ -296,7 +296,6 @@ const OUTCOME_WORDS: Record<WalkOutcome, string> = {
   failed: "failed, kept",
   unknown: "unknown format, kept",
   "off-by-setting": "skipped by setting",
-  "count-only": "counted only, not rewritten by this version",
 };
 
 /**

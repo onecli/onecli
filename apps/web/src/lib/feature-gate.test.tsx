@@ -19,9 +19,11 @@ const state = vi.hoisted(() => ({
 }));
 // Made-up words: this also runs in the open-source build.
 const WORDS = vi.hoisted(() => ({
-  tab: "tab-word",
+  locked: "locked-word",
   limitLocked: "limit-locked-word",
   limitKept: "limit-kept-word",
+  approvalLocked: "approval-locked-word",
+  approvalKept: "approval-kept-word",
   seeOptions: "options-word",
 }));
 

@@ -1,10 +1,11 @@
 "use client";
 
 import { Ban } from "lucide-react";
+import { useSearchParams } from "next/navigation";
 import { ConnectMain } from "@/app/(connect)/_components/connect-main";
 import { useApproveLink, useApproveSession } from "@/hooks/use-approve-page";
 import { PageNotice } from "@/lib/components/page-notice";
-import { vaultPath } from "@/lib/navigation";
+import { APPROVE_REQUEST_PARAM, vaultPath } from "@/lib/navigation";
 import { isNotOver } from "@/lib/screens/sessions/session-words";
 import { ApproveSkeleton } from "./approve-skeleton";
 import { SESSION_ENDED } from "./approve-words";
@@ -28,8 +29,12 @@ export interface ApprovePageProps {
  * not the person's, a session that is not in it and a failed lookup draw
  * one picture, and none of them shows a waiting request. A vault that is
  * not the person's is never asked for one.
+ *
+ * `?request=<id>` is the request the person came to see. A link without
+ * one starts on the oldest.
  */
 export const ApprovePage = ({ vaultId, sessionId }: ApprovePageProps) => {
+  const requestId = useSearchParams().get(APPROVE_REQUEST_PARAM) || null;
   const link = useApproveLink(vaultId, sessionId);
   const target = link.data ?? null;
   const session = useApproveSession(target);
@@ -61,5 +66,12 @@ export const ApprovePage = ({ vaultId, sessionId }: ApprovePageProps) => {
         </PageNotice>
       </ConnectMain>
     );
-  return <SessionRequests target={target} session={session.data} />;
+  return (
+    <SessionRequests
+      key={requestId}
+      target={target}
+      session={session.data}
+      firstId={requestId}
+    />
+  );
 };

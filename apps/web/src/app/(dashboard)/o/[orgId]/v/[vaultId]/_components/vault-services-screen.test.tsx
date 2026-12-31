@@ -141,6 +141,7 @@ vi.mock("@private/vault-shared-services", () => ({
 }));
 
 const { VaultServicesScreen } = await import("./vault-services-screen");
+const { ServicesTable } = await import("./services-table");
 const { V2ApiError } = await import("@/lib/api/v2-client");
 const { aVault } = await import("@/lib/screens/vaults/vault-fixtures");
 const { QUERY_STALE_MS } = await import("@/providers/query-provider");
@@ -313,9 +314,9 @@ describe("a vault: reading", () => {
     // Read and Write say what agents may do, as one link to the same place.
     // Its name ends with the marks said in words.
     const access = key.getByRole("link", {
-      name: "Read and write permissions of Stripe test key: Agents can read and write.",
+      name: "Read, write permissions of Stripe test key: Agents can read and write.",
     });
-    expect(access).toHaveTextContent("ReadWrite");
+    expect(access).toHaveTextContent("Read Write");
     expect(access).toHaveAttribute(
       "href",
       "/o/o1/v/v1/services?open=svc1&panel=permissions",
@@ -325,7 +326,7 @@ describe("a vault: reading", () => {
     const words =
       "Read tools are allowed. Write tools: 2 allowed, 3 need approval, 2 blocked. Other requests need approval.";
     const waits = rowFor("GitHub").getByRole("link", {
-      name: `Read and write permissions of GitHub: ${words}`,
+      name: `Read, write permissions of GitHub: ${words}`,
     });
     expect(
       [...waits.querySelectorAll("[data-access]")].map((mark) => [
@@ -334,7 +335,7 @@ describe("a vault: reading", () => {
       ]),
     ).toEqual([
       ["allow", false],
-      ["ask", true],
+      ["allow", true],
     ]);
     act(() => waits.focus());
     expect(await screen.findByRole("tooltip")).toHaveTextContent(words);
@@ -343,7 +344,7 @@ describe("a vault: reading", () => {
     act(() => waits.blur());
     // Never on a key: nothing for agents, both words struck through.
     const off = rowFor("Claude").getByRole("link", {
-      name: "Read and write permissions of Claude: Agents cannot use this service.",
+      name: "Read, write permissions of Claude: Agents cannot use this service.",
     });
     expect(
       [...off.querySelectorAll("[data-access]")].map((mark) =>
@@ -495,7 +496,7 @@ describe("a vault: reading", () => {
     });
   });
 
-  it("orders the rows by kind, apps then LLM keys then API keys, then by app and name", async () => {
+  it("puts the LLM keys first under a label, then the apps and API keys, each by app and name", async () => {
     vaultsApi.get.mockResolvedValue(VAULT);
     appsApi.list.mockResolvedValue({ data: [], nextCursor: null });
     servicesApi.list.mockResolvedValue(
@@ -515,17 +516,56 @@ describe("a vault: reading", () => {
       .getAllByRole("row")
       .slice(1)
       // A row's first link is its name. Read and Write and Manage follow.
-      .map((row) => within(row).getAllByRole("link")[0]?.textContent);
-    // Apps by app, LLM keys by provider then name, API keys by name.
+      // A label's row has no link.
+      .map(
+        (row) =>
+          within(row).queryAllByRole("link")[0]?.textContent ?? row.textContent,
+      );
+    // LLM keys by provider then name, apps by app, API keys by name.
     expect(names).toEqual([
-      "GitHub",
-      "Slack",
+      "LLM keys",
       "Claude 1",
       "claude 2",
       "Zed",
+      "Other services",
+      "GitHub",
+      "Slack",
       "Alpha key",
       "zebra key",
     ]);
+  });
+
+  it("keeps a row's open rename when the labels come and go on a refresh", async () => {
+    const client = new QueryClient();
+    const table = (services: Service[]) => (
+      <QueryClientProvider client={client}>
+        <ServicesTable vaultId="v1" services={services} />
+      </QueryClientProvider>
+    );
+    const key = service(1, { name: "Stripe test key" });
+    const llmKey = service(2, { name: "Claude", kind: "llm_key" });
+    const { rerender } = render(table([key]));
+    await userEvent.click(
+      screen.getByRole("button", { name: "More actions for Stripe test key" }),
+    );
+    await userEvent.click(
+      await screen.findByRole("menuitem", { name: "Rename" }),
+    );
+    const field = within(
+      await screen.findByRole("dialog", { name: "Rename service" }),
+    ).getByRole("textbox");
+    await userEvent.clear(field);
+    await userEvent.type(field, "Half a na");
+
+    // Another person adds the vault's first LLM key, then deletes it.
+    rerender(table([key, llmKey]));
+    expect(screen.getByText("Other services")).toBeInTheDocument();
+    expect(field).toBeInTheDocument();
+    expect(field).toHaveValue("Half a na");
+    rerender(table([key]));
+    expect(screen.queryByText("Other services")).toBeNull();
+    expect(field).toBeInTheDocument();
+    expect(field).toHaveValue("Half a na");
   });
 
   it("does not ask for the apps while no row is an app", async () => {

@@ -1,3 +1,5 @@
+import { asRecord } from "../lib/connection-display";
+import { ConnectInputError } from "./connect-input-error";
 import type { AppDefinition, OAuthExchangeResult } from "./types";
 import {
   ClientCredentialsExchangeError,
@@ -37,7 +39,7 @@ const isNavanRegion = (value: string): value is NavanRegion =>
 export const parseNavanRegion = (raw: string | undefined): NavanRegion => {
   const value = (raw ?? "").trim().toLowerCase() || "us";
   if (!isNavanRegion(value)) {
-    throw new Error('Region must be "us" or "eu"');
+    throw new ConnectInputError('Region must be "us" or "eu"');
   }
   return value;
 };
@@ -83,13 +85,63 @@ export const cleanNavanValue = (
   return stripQuotes(text.replace(LABEL_PREFIX, "").trim()).trim();
 };
 
+/** In a grant: Navan was asked which scopes the credential holds, and
+ *  answered. Without it the scopes beside it say nothing. */
+const NAVAN_GRANT_CHECKED = "navan:checked";
+
+/** The scopes of a token answer, one per entry. Navan joins them by spaces. */
+const scopesOf = (scope: unknown): string[] =>
+  typeof scope === "string" ? scope.split(/\s+/).filter(Boolean) : [];
+
+/**
+ * Asks Navan again which scopes a stored credential holds, for one whose
+ * scopes were changed in Navan since it was connected. The token answer
+ * lists them, so a token is asked for as at connect and only its `scope` is
+ * read: the token itself is dropped. Null when Navan does not say: it cannot
+ * be reached, it refuses the credential, or its answer names no scope.
+ *
+ * The address is one of Navan's two token hosts, picked by the stored one:
+ * the stored value is compared, never called.
+ */
+const readGrant = async (
+  credentials: Record<string, unknown>,
+): Promise<string[] | null> => {
+  const { client_id, client_secret, token_url } = credentials;
+  if (typeof client_id !== "string" || typeof client_secret !== "string")
+    return null;
+  const region = Object.values(NAVAN_REGIONS).find(
+    (r) => r.tokenUrl === token_url,
+  );
+  if (!region) return null;
+  try {
+    const res = await fetch(region.tokenUrl, {
+      method: "POST",
+      headers: {
+        Authorization: `Basic ${Buffer.from(`${client_id}:${client_secret}`).toString("base64")}`,
+        "Content-Type": "application/x-www-form-urlencoded",
+        Accept: "application/json",
+      },
+      // No `scope`: Navan narrows the token to one that is sent.
+      body: "grant_type=client_credentials",
+      // Only Navan's own host is ever sent the credential.
+      redirect: "error",
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) return null;
+    const scopes = scopesOf(asRecord(await res.json())?.scope);
+    return scopes.length === 0 ? null : [NAVAN_GRANT_CHECKED, ...scopes];
+  } catch {
+    return null;
+  }
+};
+
 const exchangeCredentials = async (
   fields: Record<string, string>,
 ): Promise<OAuthExchangeResult> => {
   const clientId = cleanNavanValue(fields.clientId, CLIENT_ID_PATTERN);
   const clientSecret = cleanNavanValue(fields.clientSecret, SECRET_KEY_PATTERN);
   if (!clientId || !clientSecret) {
-    throw new Error("Client ID and Secret Key are required");
+    throw new ConnectInputError("Client ID and Secret Key are required");
   }
 
   const region = NAVAN_REGIONS[parseNavanRegion(fields.region)];
@@ -121,7 +173,7 @@ const exchangeCredentials = async (
   // A credential created with no scope ticked mints a token that can call
   // nothing. Fail the connect with a fixable message rather than store a
   // connection whose every request 403s.
-  const scopes = (tokenResponse.scope ?? "").split(" ").filter(Boolean);
+  const scopes = scopesOf(tokenResponse.scope);
   if (scopes.length === 0) {
     throw new Error(
       "This Navan credential has no scopes. Recreate it with Booking and/or Expense scopes selected.",
@@ -137,7 +189,8 @@ const exchangeCredentials = async (
     credentials: region.taRegion
       ? { ...credentials, ta_region: region.taRegion }
       : credentials,
-    scopes,
+    // The token answer lists the credential's scopes: Navan was asked.
+    scopes: [NAVAN_GRANT_CHECKED, ...scopes],
     metadata: {
       name: `Navan (${region.label})`,
       ...(companyUuid ? { companyUuid } : {}),
@@ -187,6 +240,27 @@ export const navan: AppDefinition = {
       },
     ],
     exchangeCredentials,
+    // Navan says of one scope what it is needed for: without Expense: Write
+    // a credential is "limited to read-only (GET) endpoints". Only that one
+    // is described, so only that one can be reported as missing. It says of
+    // no read which scope it needs, so every read stays.
+    grant: {
+      permissions: [
+        {
+          scope: "liquid:write",
+          name: "Expense: Write",
+          description:
+            "Update transactions, GL codes, tax mappings and custom fields",
+          access: "write",
+        },
+      ],
+      checked: NAVAN_GRANT_CHECKED,
+      read: readGrant,
+      toolScopes: { read: [NAVAN_GRANT_CHECKED], write: ["liquid:write"] },
+      // Navan's documentation names the place and gives no address.
+      page: null,
+      permissionsAreAll: true,
+    },
   },
   labelHint: 'e.g. "acme-travel", "eu-entity"',
 };

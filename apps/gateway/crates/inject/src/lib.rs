@@ -476,23 +476,34 @@ pub fn rules_on_path<'a>(
         .filter(move |rule| path_matches(request_path, &rule.path_pattern))
 }
 
-/// The ids of the secrets a request on `request_path` carries: the secret
-/// services of [`rules_on_path`], deduplicated in rule order. `rules` must be
-/// the request's final set (after secret disambiguation), the same one
-/// [`apply_injections_tracked`] is given. The policy decides a service
-/// permission only for a secret in this set.
-pub fn secret_ids_on_path(rules: &[InjectionRule], request_path: &str) -> Vec<String> {
-    let mut ids: Vec<String> = Vec::new();
+/// The secrets a request on `request_path` carries: the secret services of
+/// [`rules_on_path`], deduplicated in rule order. `rules` must be the
+/// request's final set (after secret disambiguation), the same one
+/// [`apply_injections_tracked`] is given.
+pub fn secrets_on_path<'a>(
+    rules: &'a [InjectionRule],
+    request_path: &'a str,
+) -> Vec<&'a common::service_ref::ServiceRef> {
+    let mut secrets = Vec::new();
     for rule in rules_on_path(rules, request_path) {
         if let Some(service) = &rule.service {
             if service.kind == common::service_ref::ServiceKind::Secret
-                && !ids.contains(&service.id)
+                && !secrets.contains(&service)
             {
-                ids.push(service.id.clone());
+                secrets.push(service);
             }
         }
     }
-    ids
+    secrets
+}
+
+/// The ids of [`secrets_on_path`]. The policy decides a service permission
+/// only for a secret in this set.
+pub fn secret_ids_on_path(rules: &[InjectionRule], request_path: &str) -> Vec<String> {
+    secrets_on_path(rules, request_path)
+        .into_iter()
+        .map(|secret| secret.id.clone())
+        .collect()
 }
 
 /// The names of the headers [`apply_injections`] sets on `request_path`:

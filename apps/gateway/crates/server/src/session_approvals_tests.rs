@@ -49,7 +49,11 @@ fn call(id: &str) -> Call {
         &format!("/v1/things/{id}"),
         &HeaderMap::new(),
         b"{}".to_vec(),
-        Decided::with(true, Some("conn-1"), &[]),
+        Decided::with(
+            true,
+            Some(&common::service_ref::ServiceRef::app_connection("conn-1")),
+            &[],
+        ),
     )
 }
 

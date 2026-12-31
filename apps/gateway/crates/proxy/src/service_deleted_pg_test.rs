@@ -230,10 +230,11 @@ async fn service_deleted_pg_the_gateways_writes_skip_a_deleted_service() {
     services(&pool, &live, Some(&w), &o, false).await;
     services(&pool, &gone, Some(&w), &o, true).await;
 
-    for id in [&live, &gone] {
-        db::update_secret_value(&pool, &format!("{id}-s"), "fresh")
+    for (id, lands) in [(&live, true), (&gone, false)] {
+        let landed = db::update_secret_value(&pool, &format!("{id}-s"), 0, "fresh")
             .await
             .unwrap();
+        assert_eq!(landed, lands, "{id}");
     }
     let value = |id: String| {
         let pool = pool.clone();

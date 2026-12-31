@@ -11,11 +11,14 @@ import {
 } from "./oauth/groups";
 import { accessLevelFromState, resolveAccessLevel } from "./access-level";
 import {
-  extractLabel,
-  findConfirmedDuplicateConnection,
-  newKeyConnectionLabel,
+  findSameAccount,
+  newAccountLabel,
+  settleFormAccount,
+  withBoundHost,
 } from "../lib/connection-display";
-import { setPartialGrantParams } from "./missing-permissions";
+import { setPartialGrantParams } from "./tool-grants";
+import { connectErrorQuery, retryFrom } from "./connect-error";
+import { signInAccount } from "../services/connection-account";
 import {
   createConnection,
   reconnectConnection,
@@ -23,6 +26,13 @@ import {
   listConnectionsByProvider,
   connectionHoldsKeyId,
 } from "../services/connection-service";
+import {
+  EXCHANGE_FAILED,
+  NOT_CONFIGURED,
+  SAVE_FAILED,
+  serviceConnectReport,
+} from "../services/service-connect-report";
+import { consentFailure } from "../providers/hooks/product-events";
 import { connectGitHubInstallation } from "../services/github-installation-connect-service";
 import { getApiCallbackOrigin, getAppOrigin } from "../lib/request-origin";
 import { flushGatewayCache } from "../lib/gateway-invalidate";
@@ -109,6 +119,11 @@ export const orgAuthorize = async (
 
   const resolved = await resolveOrgAppCredentials(orgId, app);
   if (!resolved) {
+    serviceConnectReport({
+      userId: auth.userId,
+      vaultId: null,
+      service: { app: provider },
+    }).failed(NOT_CONFIGURED);
     return Response.json(
       { error: `${app.name} is not configured. Missing required credentials.` },
       { status: 400 },
@@ -143,6 +158,11 @@ export const orgAuthorize = async (
   const baseUrl = getApiCallbackOrigin(c.req.raw);
   const redirectUri = `${baseUrl}${redirectPath}`;
   const scopes = authorizeScopesFor(app, resolved.configKey);
+  const account = await signInAccount(
+    { organizationId: orgId },
+    provider,
+    connectionId,
+  );
 
   const authUrl = await app.connectionMethod.buildAuthUrl({
     appCredentials: creds,
@@ -150,6 +170,7 @@ export const orgAuthorize = async (
     scopes,
     state,
     ...(accessLevel.value ? { accessLevel: accessLevel.value } : {}),
+    ...account,
   });
 
   setCookie(
@@ -240,7 +261,7 @@ export const tryHandleOrgCallback = async (
     });
   const errorRedirect = (msg: string) =>
     finish(
-      `${appOrigin}/app-connect/${provider}?status=error&message=${encodeURIComponent(msg)}`,
+      `${appOrigin}/app-connect/${provider}?${connectErrorQuery(msg, retryFrom(state), url.searchParams.get("error") ?? undefined)}`,
     );
 
   try {
@@ -249,8 +270,17 @@ export const tryHandleOrgCallback = async (
       return errorRedirect("Invalid provider");
     }
 
+    const initiatingUserId =
+      typeof state.userId === "string" ? state.userId : null;
+    const report = serviceConnectReport({
+      userId: initiatingUserId,
+      vaultId: null,
+      service: { app: provider },
+    });
+
     const resolved = await resolveOrgAppCredentials(organizationId, app);
     if (!resolved) {
+      report.failed(NOT_CONFIGURED);
       return errorRedirect(`${app.name} is not configured`);
     }
 
@@ -276,10 +306,19 @@ export const tryHandleOrgCallback = async (
       ],
     };
 
+    // As on the vault's callback: an error from the provider is why the
+    // exchange below throws.
+    const providerError = url.searchParams.get("error");
+    const exchangeFailure = providerError
+      ? consentFailure(providerError)
+      : EXCHANGE_FAILED;
+    const method = app.connectionMethod;
+
     // One more provider round trip before anything is stored: the next leg
     // returns to this same callback path, bound to this browser's cookie.
-    const continuation =
-      await app.connectionMethod.continueCallback?.(exchangeParams);
+    const continuation = await report.during(exchangeFailure, () =>
+      method.continueCallback?.(exchangeParams),
+    );
     if (continuation) {
       return new Response(null, {
         status: 302,
@@ -294,16 +333,17 @@ export const tryHandleOrgCallback = async (
       });
     }
 
-    const { credentials, scopes, metadata } =
-      await app.connectionMethod.exchangeCode(exchangeParams);
+    const { credentials, scopes, metadata } = await report.during(
+      exchangeFailure,
+      () => method.exchangeCode(exchangeParams),
+    );
 
-    const initiatingUserId =
-      typeof state.userId === "string" ? state.userId : null;
     if (provider === "github-app") {
       if (
         !initiatingUserId ||
         (await requireOrgDoor(initiatingUserId, organizationId))
       ) {
+        report.failed(SAVE_FAILED);
         return errorRedirect("Organization access denied");
       }
     }
@@ -317,43 +357,50 @@ export const tryHandleOrgCallback = async (
 
     let reconnectId = state.connectionId as string | undefined;
 
+    // As on the vault's callback: the account was here and works.
+    let same = false;
+    let label: string | undefined;
+
     if (!reconnectId && provider !== "github-app") {
-      const identity = extractLabel(metadata)?.toLowerCase().trim();
-      if (identity) {
-        const existing = await listConnectionsByProvider(
-          { organizationId },
-          provider,
-        );
-        const duplicate = existing.find(
-          (c) => c.label?.toLowerCase().trim() === identity,
-        );
-        if (duplicate) reconnectId = duplicate.id;
+      const existing = await listConnectionsByProvider(
+        { organizationId },
+        provider,
+      );
+      const account = withBoundHost(provider, credentials, metadata);
+      const duplicate = findSameAccount(existing, account);
+      label = newAccountLabel(existing, account);
+      if (duplicate) {
+        reconnectId = duplicate.id;
+        same = duplicate.status === "connected" && !duplicate.reauthRequiredAt;
       }
     }
     // GitHub installation identity, dedupe and promotion are resolved under
     // one transaction. Labels never identify a GitHub installation.
     const githubResult =
       provider === "github-app"
-        ? await connectGitHubInstallation({
-            scope: { organizationId },
-            organizationId,
-            credentials,
-            options: { scopes, metadata, appConfigId: resolved.appConfigId },
-            reconnectId,
-            // The admin whose role was checked above. A vault's installation
-            // moves up only with one, and the service audits the move in
-            // its own transaction.
-            ...(initiatingUserId
-              ? {
-                  promotedBy: {
-                    userId: initiatingUserId,
-                    userEmail: githubActor?.email ?? "",
-                  },
-                }
-              : {}),
-          })
+        ? await report.during(SAVE_FAILED, () =>
+            connectGitHubInstallation({
+              scope: { organizationId },
+              organizationId,
+              credentials,
+              options: { scopes, metadata, appConfigId: resolved.appConfigId },
+              reconnectId,
+              // The admin whose role was checked above. A vault's installation
+              // moves up only with one, and the service audits the move in
+              // its own transaction.
+              ...(initiatingUserId
+                ? {
+                    promotedBy: {
+                      userId: initiatingUserId,
+                      userEmail: githubActor?.email ?? "",
+                    },
+                  }
+                : {}),
+            }),
+          )
         : null;
     if (githubResult?.status === "updated") {
+      report.reconnected();
       return finish(`${appOrigin}/app-connect/${provider}?status=updated`);
     }
 
@@ -361,22 +408,28 @@ export const tryHandleOrgCallback = async (
     const connection = githubResult
       ? githubResult.connection
       : reconnectId
-        ? await reconnectConnection(
-            { organizationId },
-            reconnectId,
-            credentials,
-            { scopes, metadata, appConfigId: resolved.appConfigId },
+        ? await report.during(SAVE_FAILED, () =>
+            reconnectConnection({ organizationId }, reconnectId, credentials, {
+              scopes,
+              metadata,
+              appConfigId: resolved.appConfigId,
+            }),
           )
-        : await createConnection({ organizationId }, provider, credentials, {
-            scopes,
-            metadata,
-            appConfigId: resolved.appConfigId,
-          });
+        : await report.during(SAVE_FAILED, () =>
+            createConnection({ organizationId }, provider, credentials, {
+              scopes,
+              metadata,
+              label,
+              appConfigId: resolved.appConfigId,
+            }),
+          );
     // Only a brand-new connection rides the success redirect, as on the
     // vault's callback: one that existed keeps everything it had.
     const created = githubResult
       ? githubResult.status === "created"
       : !reconnectId;
+    if (created) report.connected();
+    else report.reconnected();
 
     if (app.blocklist?.length) {
       await initBlocklistDefaults({ organizationId }, provider, app.blocklist);
@@ -391,6 +444,11 @@ export const tryHandleOrgCallback = async (
     // `connected` (not `connectionId`, which asks the window to
     // re-authenticate): the window tells the dashboard what was added.
     if (created) successParams.set("connected", connection.id);
+    if (same) {
+      successParams.set("same", "1");
+      successParams.set("connectionId", connection.id);
+      successParams.set("orgId", organizationId);
+    }
     // The same partial-grant warning as the vault's callback: the connect
     // page (a popup, or a tab of its own) offers to re-authenticate this
     // organization's connection.
@@ -418,11 +476,15 @@ export const orgConnect = async (
   provider: string,
   organizationId: string,
   credentials: Record<string, unknown>,
-  options?: {
+  {
+    another = false,
+    ...options
+  }: {
     scopes?: string[];
     metadata?: Record<string, unknown>;
     label?: string;
-  },
+    another?: boolean;
+  } = {},
   connectionId?: string,
   fields?: Record<string, string>,
 ): Promise<Response> => {
@@ -442,54 +504,44 @@ export const orgConnect = async (
   // new shared service on to its vaults.
   let created: { id: string; label: string | null } | null = null;
 
-  if (connectionId) {
-    connection = await reconnectConnection(
-      { organizationId },
-      connectionId,
-      credentials,
-      connectOpts,
+  const report = serviceConnectReport({
+    userId: auth.userId,
+    vaultId: null,
+    service: { app: provider },
+  });
+  const reconnect = async (id: string) => {
+    const stored = await report.during(SAVE_FAILED, () =>
+      reconnectConnection({ organizationId }, id, credentials, connectOpts),
     );
+    report.reconnected();
+    return stored;
+  };
+  if (connectionId) {
+    connection = await reconnect(connectionId);
   } else {
     const existing = await listConnectionsByProvider(
       { organizationId },
       provider,
     );
-    const effectiveLabel =
-      options?.label || extractLabel(options?.metadata) || null;
-    // A match on a masked key id alone is checked against what the
-    // connection holds, so another key never replaces it.
-    const duplicate = await findConfirmedDuplicateConnection(
-      existing,
-      effectiveLabel,
-      options?.metadata,
-      (candidate, keyId) =>
+    const { duplicate, label } = await settleFormAccount(existing, {
+      typed: options.label,
+      metadata: withBoundHost(provider, credentials, options.metadata),
+      appName: appDef?.name ?? provider,
+      another,
+      holdsSameKey: (candidate, keyId) =>
         connectionHoldsKeyId({ organizationId }, candidate.id, keyId),
-    );
+    });
 
     if (duplicate) {
-      connection = await reconnectConnection(
-        { organizationId },
-        duplicate.id,
-        credentials,
-        connectOpts,
-      );
+      connection = await reconnect(duplicate.id);
     } else {
-      const fresh = await createConnection(
-        { organizationId },
-        provider,
-        credentials,
-        {
+      const fresh = await report.during(SAVE_FAILED, () =>
+        createConnection({ organizationId }, provider, credentials, {
           ...connectOpts,
-          // A second key of the app is kept beside the first, under a name
-          // of its own.
-          label:
-            newKeyConnectionLabel(
-              existing,
-              effectiveLabel,
-              options?.metadata,
-            ) ?? connectOpts.label,
-        },
+          label,
+        }),
       );
+      report.connected();
       connection = fresh;
       created = { id: fresh.id, label: fresh.label };
     }
@@ -536,6 +588,7 @@ export const tryHandleOrgConnect = async (
     scopes?: string[];
     metadata?: Record<string, unknown>;
     label?: string;
+    another?: boolean;
   },
   connectionId?: string,
   fields?: Record<string, string>,

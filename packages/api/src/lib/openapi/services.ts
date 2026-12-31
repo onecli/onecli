@@ -4,11 +4,13 @@ import type { ApiEnv } from "../../types";
 import {
   SERVICE_KINDS,
   SERVICE_STATES,
+  askServicePermissions,
   assertServiceVersion,
   createKeyService,
   deleteService,
   destroyService,
   getServicePermissions,
+  keepAskedPermissions,
   listServiceVersions,
   listVaultServices,
   listDeletedVaultServices,
@@ -29,6 +31,7 @@ import {
   AUDIT_RESOURCES,
   AUDIT_SOURCE,
   withAudit,
+  withAuditTx,
 } from "../../services/audit-service";
 import {
   hostPatternSchema,
@@ -48,6 +51,7 @@ import type {
 import {
   PERMISSION_LEVELS,
   TOOL_CLASSES,
+  TOOL_FALLBACKS,
 } from "../../services/permission-service";
 import type {
   LevelCounts,
@@ -60,7 +64,12 @@ import { decodeCursor, pageQuerySchema, pageSchema, toPage } from "./cursor";
 import { v2Route } from "./route";
 import { callerOf } from "./caller";
 import { isCallingIdentity } from "../../services/vault-service";
-import { errorJson, errorResponse, idParams } from "./errors";
+import {
+  APPROVAL_PLAN_NOTE,
+  errorJson,
+  errorResponse,
+  idParams,
+} from "./errors";
 import { VAULT_AUTH } from "./vaults";
 
 /**
@@ -109,6 +118,14 @@ export const permissionSummarySchema = z
     ...levelCounts,
     read: levelCountsSchema,
     write: levelCountsSchema,
+    ungranted: z.array(z.enum(TOOL_CLASSES)).openapi({
+      description:
+        "What the connection was given no permission for at its app: read, write, or both. Agents cannot use it until the permission is given, whatever the levels say. Both: agents can use nothing of the service. This is what a request does, not its method: a read sent as a POST still works without write, and otherWrites decides it. Always empty for a plain key.",
+    }),
+    missingPermissions: z.boolean().openapi({
+      description:
+        "true: the app asks for a permission the connection does not hold. The service's permissions name them (notGranted). Always false for a plain key.",
+    }),
   })
   .openapi("PermissionSummary");
 
@@ -119,7 +136,7 @@ export const keySourceSchema = z
     }),
     ref: z.string().openapi({
       description:
-        "The item's reference, for example op://Engineering/OpenAI/credential or bw://<item id>/password. Never the value.",
+        "The item's reference, for example op://Engineering/OpenAI/credential or bw://<secret id>. Never the value.",
     }),
     label: z.array(z.string()).nullable().openapi({
       description:
@@ -130,6 +147,23 @@ export const keySourceSchema = z
     description:
       "Where a key reads its value: an item in a secret manager connected to its vault. The gateway reads the value when an agent's call needs it, and sends it to the key's own host only.",
   });
+
+export const keyPermissionsSchema = z
+  .object({
+    page: z.string().nullable().openapi({
+      description:
+        "The page at the app where the key's permissions are set, for example its IAM user in the AWS console. null: the app gives no address for it.",
+    }),
+    linkText: z.string().nullable().openapi({
+      description:
+        'What a link to the page says, for example "About roles". null: the app has no words of its own, and permissions are added there.',
+    }),
+    change: z.string().nullable().openapi({
+      description:
+        'What to change at the app, for a key that is not given a permission itself, for example "Change the role of the key\'s user". null: the permission is added to the key, or to its user.',
+    }),
+  })
+  .openapi("KeyPermissions");
 
 export const serviceSchema = z
   .object({
@@ -182,6 +216,10 @@ export const serviceSchema = z
       description:
         "Where the key reads its value. null: a value kept here, or an app.",
     }),
+    keyPermissions: keyPermissionsSchema.nullable().openapi({
+      description:
+        "For an app given a key, when the app can be asked what the key may do: where that is set at the app. Once changed there, POST /services/{id}/permissions/refresh reads it again. null: a plain key, an app that is signed in to, or one that cannot be asked. Always null for an identity, which changes nothing at the app: the page can name the key's user.",
+    }),
   })
   .openapi("Service");
 
@@ -211,6 +249,13 @@ export const serviceDetailsSchema = serviceSchema
       description:
         "The form an app was connected in: a pasted key (api_key) or account details (credentials_import). null: a key, an app that signed in, or one connected before this was recorded.",
     }),
+    accessLimit: z
+      .object({ calendars: z.array(z.string()) })
+      .nullable()
+      .openapi({
+        description:
+          "Which part of an app's account agents reach, whatever the permissions say: the ids of the calendars of a Google Calendar service. An empty list: none. null: no limit.",
+      }),
   })
   .openapi("ServiceDetails");
 
@@ -255,8 +300,30 @@ export const toolPermissionSchema = z
     }),
     class: z.enum(TOOL_CLASSES),
     level: levelSchema,
+    granted: z.boolean().openapi({
+      description:
+        "false: the tool needs a permission the connection does not hold, so the app refuses it whatever its level. For an app signed in to, one the person did not give. For an app given a key, one the key lacks at the app, where the app could be asked. See notGranted. Always true where nothing is known of what the connection holds. Also true for a tool the connection cannot use that is the same request as one it can (monday.com's queries are one address): its level still decides that request, so it is not left out.",
+    }),
+    fallsTo: z.enum(TOOL_FALLBACKS).openapi({
+      description:
+        "The level that decides the tool when it has none of its own: otherReads, otherWrites, or service (the stricter of the two) for one that can be either. By how the tool is sent, so a tool that reads can fall to otherWrites.",
+    }),
   })
   .openapi("ToolPermission");
+
+export const notGrantedPermissionSchema = z
+  .object({
+    scope: z.string().openapi({
+      description: "The app's own id for the permission.",
+    }),
+    name: z.string(),
+    description: z.string(),
+    tools: z.array(z.string()).openapi({
+      description:
+        "The tools the connection cannot use now and needs this permission for: their ids, as in tools. A tool that works with either of two missing permissions is under both, and so is one that needs both. Empty when no tool waits on it, and for an app whose tools are not matched to single permissions: the tools it cannot use are then those with granted false.",
+    }),
+  })
+  .openapi("NotGrantedPermission");
 
 export const permissionsSchema = z
   .object({
@@ -272,6 +339,14 @@ export const permissionsSchema = z
     }),
     tools: z.array(toolPermissionSchema).openapi({
       description: "One row per tool of the app. Empty for a key.",
+    }),
+    notGranted: z.array(notGrantedPermissionSchema).openapi({
+      description:
+        "The app's permissions that the connection does not hold. For an app signed in to, signing in again and giving them clears it, unless grantSetAtApp is true. For an app given a key, they are added at the app (keyPermissions says where), and POST /services/{id}/permissions/refresh then clears it. Empty for a plain key, and for an app that holds them all.",
+    }),
+    grantSetAtApp: z.boolean().openapi({
+      description:
+        "true: signing in to this app asks for no permissions. What a connection holds is set on the app at its provider, so what is in notGranted is added there first, and signing in again then reads it. notGranted then names only permissions a tool waits on.",
     }),
   })
   .openapi("ServicePermissions");
@@ -294,6 +369,8 @@ export const permissionSummaryToWire = (
   ...levelCountsToWire(summary),
   read: levelCountsToWire(summary.read),
   write: levelCountsToWire(summary.write),
+  ungranted: summary.ungranted,
+  missingPermissions: summary.missingPermissions,
 });
 
 export const serviceToWire = (
@@ -324,6 +401,11 @@ export const serviceToWire = (
     ref: service.source.ref,
     label: service.source.label,
   },
+  keyPermissions: service.keyPermissions && {
+    page: service.keyPermissions.page,
+    linkText: service.keyPermissions.linkText,
+    change: service.keyPermissions.change,
+  },
 });
 
 const detailsToWire = (
@@ -336,6 +418,9 @@ const detailsToWire = (
   keyAccount: service.keyAccount,
   keyUser: service.keyUser,
   connectedWith: service.connectedWith,
+  accessLimit: service.accessLimit && {
+    calendars: service.accessLimit.calendars,
+  },
 });
 
 export const permissionsToWire = (
@@ -351,7 +436,16 @@ export const permissionsToWire = (
     description: t.description,
     class: t.class,
     level: t.level,
+    granted: t.granted,
+    fallsTo: t.fallsTo,
   })),
+  notGranted: permissions.notGranted.map((p) => ({
+    scope: p.scope,
+    name: p.name,
+    description: p.description,
+    tools: [...p.tools],
+  })),
+  grantSetAtApp: permissions.grantSetAtApp,
 });
 
 export const listServicesRoute = v2Route({
@@ -444,7 +538,7 @@ const keySource = sourceInputSchema.meta({
     "Where the gateway reads the value instead of one kept here: an item in a secret manager connected to this vault. Needs vault manage.",
     "",
     "- `provider`: `onepassword` or `bitwarden`.",
-    "- `ref`: for onepassword `op://vault/item/field` or `op://vault/item/section/field`; for bitwarden `bw://<item id>/password` or `bw://<item id>/username`. `GET /v2/sources/{id}/entries` lists them.",
+    "- `ref`: for onepassword `op://vault/item/field` or `op://vault/item/section/field`; for bitwarden `bw://<secret id>`, the id of a Secrets Manager secret. `GET /v2/sources/{id}/entries` lists them.",
     "- `label`: up to 4 names to show for it, for example the vault, item and field. Each is kept trimmed and cut to 200 characters (ending in …), and an empty one is left out.",
   ].join("\n"),
   example: {
@@ -611,7 +705,9 @@ export const putPermissionsBodySchema = z
       .default([]),
   })
   .strict()
-  .openapi("ServicePermissionsWrite");
+  .openapi("ServicePermissionsWrite", {
+    description: `The levels to store. ask, on the service or a tool, is an approval. ${APPROVAL_PLAN_NOTE}`,
+  });
 
 /** The levels of a permissions write, for its audit row. Levels and tool ids only. */
 export const permissionAuditLevels = (
@@ -899,6 +995,30 @@ export const putPermissionsRoute = v2Route({
   },
 });
 
+export const refreshPermissionsRoute = v2Route({
+  method: "post",
+  path: "/services/{id}/permissions/refresh",
+  auth: "user",
+  authOptions: VAULT_AUTH,
+  summary: "Read again what a service's key may do",
+  description:
+    "For an app given a key whose permissions are set at the app itself and read from it (AWS, Cloudflare, Twilio and others): asks the app again what the stored key may do, keeps the answer, and answers the service's permissions as they read now. An app can answer that it will not say for this key: nothing is then known of it, and every tool is granted. Use it after changing the key's permissions at the app. One question per service at a time: a second one made while the app is being asked answers 429. No level is changed, and nothing of the key is in the answer. Audited as update.",
+  request: { params: idParams("The service's id.") },
+  responses: {
+    200: {
+      description: "The service's permissions, as they read now.",
+      content: { "application/json": { schema: permissionsSchema } },
+    },
+    403: errorJson("You cannot use this service's vault."),
+    404: errorJson("No such service in this organization."),
+    422: errorJson("This service's permissions are not read from its app."),
+    429: errorJson("The app is already being asked about this service."),
+    503: errorJson(
+      "The app gave no answer: it could not be reached, or it refused the key's question. Nothing was changed.",
+    ),
+  },
+});
+
 /** Where a version's value is: kept here, or a source's item. */
 const sourceOf = (valueSource: string): "inline" | SourceProvider =>
   isSourceProvider(valueSource) ? valueSource : "inline";
@@ -1117,6 +1237,41 @@ export const registerServiceRoutes = (app: OpenAPIHono<ApiEnv>) => {
     return c.json(permissionsToWire(put.permissions), 200);
   });
 
+  app.openapi(refreshPermissionsRoute, async (c) => {
+    const auth = c.get("auth");
+    const { id } = c.req.valid("param");
+    // The app is asked first, outside any transaction: it can take
+    // seconds. Its answer and the record of it are then kept together or
+    // not at all.
+    const asked = await askServicePermissions(auth, id);
+    await withAuditTx(
+      (tx) => keepAskedPermissions(tx, asked),
+      // Nothing kept (the key was replaced meanwhile): nothing to record.
+      (kept) =>
+        kept
+          ? {
+              organizationId: auth.organizationId,
+              workspaceId: asked.vaultId,
+              userId: auth.userId,
+              userEmail: auth.userEmail,
+              action: AUDIT_ACTIONS.UPDATE,
+              resource: AUDIT_RESOURCES.APP_CONNECTION,
+              source: AUDIT_SOURCE.API,
+              // What was asked, never what the key may do or anything of it.
+              metadata: {
+                serviceId: id,
+                vaultId: asked.vaultId,
+                refreshed: "grant",
+              },
+            }
+          : null,
+    );
+    return c.json(
+      permissionsToWire(await getServicePermissions(auth, id)),
+      200,
+    );
+  });
+
   app.openapi(listVersionsRoute, async (c) => {
     const { id } = c.req.valid("param");
     const rows = await listServiceVersions(c.get("auth"), id);
@@ -1255,9 +1410,14 @@ export const registerServiceRoutes = (app: OpenAPIHono<ApiEnv>) => {
       : rows;
     const page = toPage(positioned, query, scope);
     const byId = new Map(rows.map((r) => [r.id, r]));
+    const forIdentity = isCallingIdentity(auth);
     return c.json(
       {
-        data: page.data.map((r) => serviceToWire(byId.get(r.id) ?? r)),
+        data: page.data.map((r) => {
+          const service = serviceToWire(byId.get(r.id) ?? r);
+          // The page can name the key's user, which only a person reads.
+          return forIdentity ? { ...service, keyPermissions: null } : service;
+        }),
         nextCursor: page.nextCursor,
       },
       200,

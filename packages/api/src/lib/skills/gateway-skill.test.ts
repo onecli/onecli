@@ -410,7 +410,7 @@ describe("a call kept for approval", () => {
         "Approved on a read, it covers reads only: the first call that changes something asks again.",
         // What a read is, and the GETs that are not one.
         "A read is a call that only reads: a GET or HEAD, or a request of git's clone or fetch.",
-        "A GET that runs code or changes data is not a read: on AWS a GET that names an `Action` or goes to an API Gateway API (`execute-api`), on Salesforce `executeAnonymous` and Apex REST, on Vertex AI a GET with a custom method such as `:restore`.",
+        "A GET that runs code or changes data is not a read: on AWS a GET that names an `Action`, goes to an API Gateway API (`execute-api`) or an S3 Object Lambda access point, or confirms an IoT destination, on Salesforce `executeAnonymous`, Apex tests and Apex REST, on Vertex AI a GET with a custom method such as `:restore`.",
         "Such a GET is told once like a change, and a command approved on a read does not cover it.",
         // Two services: an approval for each, and three when the command stops at its first failure.
         "A command that uses two services needs an approval for each service.",

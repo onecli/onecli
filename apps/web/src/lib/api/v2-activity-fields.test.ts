@@ -13,7 +13,7 @@ import { usageSchema } from "@onecli/api/lib/openapi/usage";
 const VALUE_NAMED =
   /value|token|secret|password|credential|header|body|query|cookie/i;
 
-/** Every field name in a schema, nested objects and arrays included. */
+/** Every field name in a schema, nested objects, arrays and unions included. */
 const fieldNames = (schema: unknown, path = ""): string[] => {
   if (schema instanceof z.ZodObject) {
     return Object.entries(schema.shape).flatMap(([key, child]) => [
@@ -22,6 +22,8 @@ const fieldNames = (schema: unknown, path = ""): string[] => {
     ]);
   }
   if (schema instanceof z.ZodArray) return fieldNames(schema.element, path);
+  if (schema instanceof z.ZodUnion)
+    return schema.options.flatMap((option) => fieldNames(option, path));
   if (
     schema instanceof z.ZodOptional ||
     schema instanceof z.ZodNullable ||
@@ -52,6 +54,7 @@ describe("the activity and usage answers have no value-named field", () => {
         "approval",
         "sessionId",
         "sessionName",
+        "sessionStartedBy",
         "createdAt",
         "host",
         "id",
@@ -78,6 +81,23 @@ describe("the activity and usage answers have no value-named field", () => {
         .filter((name) => name.startsWith("answeredBy."))
         .sort(),
     ).toEqual(["answeredBy.left", "answeredBy.person"]);
+    // Who started the session: never the key it was started with.
+    expect(
+      fieldNames(activitySchema)
+        .filter((name) => name.startsWith("sessionStartedBy."))
+        .sort(),
+    ).toEqual([
+      "sessionStartedBy.identity",
+      "sessionStartedBy.identity.deleted",
+      "sessionStartedBy.identity.id",
+      "sessionStartedBy.identity.kind",
+      "sessionStartedBy.identity.name",
+      "sessionStartedBy.identity.paused",
+      "sessionStartedBy.mcpApp",
+      "sessionStartedBy.mcpApp.id",
+      "sessionStartedBy.mcpApp.name",
+      "sessionStartedBy.person",
+    ]);
   });
 
   it("the walk sees a nested value-named field", () => {
@@ -86,5 +106,9 @@ describe("the activity and usage answers have no value-named field", () => {
       nested: z.array(z.object({ requestHeaders: z.string() })).optional(),
     });
     expect(valueNamed(planted)).toEqual(["nested.requestHeaders"]);
+    const inUnion = z.object({
+      app: z.union([z.object({ appToken: z.string() }), z.null()]),
+    });
+    expect(valueNamed(inUnion)).toEqual(["app.appToken"]);
   });
 });

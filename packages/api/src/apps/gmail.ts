@@ -1,5 +1,6 @@
 import type { AppDefinition } from "./types";
 import {
+  GOOGLE_SCOPE,
   buildGoogleAuthUrl,
   exchangeGoogleCode,
   googleConfigFields,
@@ -56,6 +57,22 @@ export const gmail: AppDefinition = {
         access: "read",
       },
     ],
+    // "Send emails" sends and nothing else, so a connection that holds only
+    // that cannot read a message or change a label. `delete_message` and
+    // `batch_delete_messages` need a scope that is not asked for
+    // (`mail.google.com`), so Google refuses them whatever was given. They
+    // follow the other writes, and are not hidden for good behind a button
+    // that cannot help.
+    toolScopes: {
+      read: [`${GOOGLE_SCOPE}gmail.readonly`, `${GOOGLE_SCOPE}gmail.modify`],
+      write: [`${GOOGLE_SCOPE}gmail.modify`],
+      tools: {
+        send_email: [
+          `${GOOGLE_SCOPE}gmail.modify`,
+          `${GOOGLE_SCOPE}gmail.send`,
+        ],
+      },
+    },
     buildAuthUrl: buildGoogleAuthUrl,
     exchangeCode: exchangeGoogleCode,
   },

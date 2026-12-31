@@ -320,13 +320,15 @@ mod tests {
     use approval::kept::{Kept, KeptState, Outcome};
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine as _;
+    use common::service_ref::ServiceRef;
 
     const RUN: &str = "Zm9vYmFyYmF6cXV4MTIzNA";
     const OTHER_RUN: &str = "b3RoZXJydW5vdGhlcnJ1bg";
     const LINE: &str = "aws s3 cp s3://acme/q4.csv .";
 
     fn decided(connection: Option<&str>) -> Decided {
-        Decided::with(connection.is_some(), connection, &[])
+        let connection = connection.map(ServiceRef::app_connection);
+        Decided::with(connection.is_some(), connection.as_ref(), &[])
     }
 
     fn headers(pairs: &[(&str, &str)]) -> HeaderMap {

@@ -22,13 +22,13 @@ export const withProvider = (provider: string, name: string): string =>
     : `${provider}: ${name}`;
 
 const KIND_ORDER: Record<Service["kind"], number> = {
-  app: 0,
-  llm_key: 1,
+  llm_key: 0,
+  app: 1,
   api_key: 2,
 };
 
 /**
- * A list's order: connected apps, then LLM keys, then API keys. Within a
+ * A list's order: LLM keys, then connected apps, then API keys. Within a
  * kind, by app (an app's id, an LLM key's provider; case-insensitive,
  * none last), then by name (case-insensitive), then by id so two of one
  * name keep their places across refetches. A new array: the page is not
@@ -46,6 +46,30 @@ export const sortedServices = <
       a.name.localeCompare(b.name, undefined, { sensitivity: "base" }) ||
       a.id.localeCompare(b.id),
   );
+
+/** One part of a list, and what its rows are. */
+export interface ServiceSection<T> {
+  label: string;
+  services: T[];
+}
+
+/**
+ * A sorted list in its parts: the LLM keys, then the other services. A
+ * part with no rows is left out.
+ */
+export const serviceSections = <T extends Pick<Service, "kind">>(
+  services: readonly T[],
+): ServiceSection<T>[] =>
+  [
+    {
+      label: "LLM keys",
+      services: services.filter(({ kind }) => kind === "llm_key"),
+    },
+    {
+      label: "Other services",
+      services: services.filter(({ kind }) => kind !== "llm_key"),
+    },
+  ].filter((section) => section.services.length > 0);
 
 const byApp = (a: string | null, b: string | null): number =>
   a === b
@@ -113,6 +137,12 @@ export interface SummaryWords {
 }
 
 const OFF: SummaryWords = { tone: "off", text: "Never" };
+
+/** A connection that was given none of the permissions its app asks for. */
+const MISSING_PERMISSIONS: SummaryWords = {
+  tone: "unset",
+  text: "Missing permissions",
+};
 
 /** A row of the permissions editor for requests outside an app's tools. */
 export interface OtherRow {
@@ -196,12 +226,81 @@ export const listedButNotGiven = (
 export const SERVICE_NEVER_NOTE =
   "Never: no agent session gets this service's credential. A call to its host goes out without it.";
 
+/** The connection was given nothing for this side (`ungranted`). An API from
+ *  before that field says nothing of it, and neither does this. */
+export const sideNotGranted = (
+  { ungranted }: Partial<Pick<Service["permissionSummary"], "ungranted">>,
+  side: "read" | "write",
+): boolean => ungranted?.includes(side) === true;
+
+/** Given nothing for either: no level says what agents may do. */
+export const nothingGranted = (
+  summary: Service["permissionSummary"],
+): boolean =>
+  sideNotGranted(summary, "read") && sideNotGranted(summary, "write");
+
 /** How many tools are at each level. */
 export type LevelCounts = Pick<Service["permissionSummary"], PermissionLevel>;
 
 /** How many tools those are: the ones with a level. */
 export const toolsSet = ({ allow, ask, never }: LevelCounts): number =>
   allow + ask + never;
+
+/** How many missing permissions the note names before it is opened. */
+export const NAMES_SHOWN = 3;
+
+interface WhereToAdd {
+  /**
+   * The app's name, when its permissions are set at the app itself and
+   * not ticked when connecting, so the words say where: an app given keys,
+   * and one whose sign-in asks for nothing. Null for an app whose sign-in
+   * is where they are given.
+   */
+  setAt?: string | null;
+  /** With `setAt`: the app is signed in to, so they are read by signing
+   *  in again and not by a refresh. */
+  signsIn?: boolean;
+  /** What to change at the app instead, for a key that is not given a
+   *  permission itself (PagerDuty: the role of its user). */
+  change?: string | null;
+}
+
+/** What to do about what is missing (`them`: "it", or "them"). */
+const howToAdd = (
+  them: string,
+  { setAt = null, signsIn = false, change = null }: WhereToAdd,
+): string => {
+  if (setAt === null) return `Agents can't use ${them} until you add ${them}.`;
+  // Set on the app at its provider, which most people cannot change
+  // themselves: an admin adds or approves it there. Our "GitHub App" is an
+  // app at GitHub.
+  if (signsIn)
+    return `Ask an admin to add ${them} to the app at ${setAt.replace(/ App$/, "")}, then reconnect.`;
+  return `${change ?? `Add ${them}`} in ${setAt}, then refresh.`;
+};
+
+/**
+ * The note for an app that was allowed less than it asked for at sign-in:
+ * which permissions are missing, in the app's own names for them, and what
+ * that means. No count of tools: the person thinks in permissions.
+ */
+export const notGrantedWords = ({
+  names,
+  ...where
+}: WhereToAdd & { names: string[] }): { title: string; detail: string } => {
+  const one = names.length === 1;
+  // A few say what kind of thing is missing. The rest are in the note when
+  // it is opened. The mark for "more" is on the last name, with no comma
+  // or space before it, so it never starts a line of its own.
+  const shown =
+    names.length > NAMES_SHOWN
+      ? `${names.slice(0, NAMES_SHOWN).join(", ")}…`
+      : names.join(", ");
+  return {
+    title: `Missing ${one ? "permission" : "permissions"}: ${shown}`,
+    detail: howToAdd(one ? "it" : "them", where),
+  };
+};
 
 /** Tools by level, for those not all at one: "3 allowed, 4 need approval,
  *  2 blocked". A level no tool is at is left out. */
@@ -223,6 +322,7 @@ export const summaryWords = (
   summary: Service["permissionSummary"],
 ): SummaryWords => {
   const { service, allow, ask, never } = summary;
+  if (nothingGranted(summary)) return MISSING_PERMISSIONS;
   const tools = toolsSet(summary);
   if (tools === 0) {
     if (service === null) return { tone: "unset", text: "Not set" };
@@ -258,6 +358,7 @@ export const summaryWords = (
 export const briefSummaryWords = (
   summary: Service["permissionSummary"],
 ): SummaryWords | null => {
+  if (nothingGranted(summary)) return MISSING_PERMISSIONS;
   const { tone } = summaryWords(summary);
   switch (tone) {
     case "allow":

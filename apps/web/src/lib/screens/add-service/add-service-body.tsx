@@ -3,9 +3,7 @@
 import { useCallback, useId, useState } from "react";
 import { DialogHeader, DialogTitle } from "@onecli/ui/components/dialog";
 import { useCreateService, useServiceAdded } from "@/hooks/use-services";
-import type { App } from "@/lib/api/v2-apps";
 import type { Service, NewKey } from "@/lib/api/v2-services";
-import { openConnectPopup } from "@/lib/connect-popup";
 import {
   VaultPicker,
   type PickedVault,
@@ -15,6 +13,7 @@ import { addServiceProblem, type AddServiceStart } from "./add-service-words";
 import { ConnectAppStep, vaultDestination } from "./connect-app-step";
 import type { OwnAppLink } from "./own-app-links";
 import { useAddAttempt } from "./use-add-attempt";
+import { usePickedApp } from "./use-picked-app";
 
 export interface AddServiceBodyProps {
   /** The vault the dialog starts on: the one the person is looking at. */
@@ -46,9 +45,6 @@ export const AddServiceBody = ({
   const createService = useCreateService();
   const send = useAddAttempt(onBusy);
   const [target, setTarget] = useState<PickedVault>(vault);
-  const [app, setApp] = useState<{ app: App; window: Window | null } | null>(
-    null,
-  );
   const pickerLabel = useId();
 
   const pending = createService.isPending;
@@ -87,6 +83,8 @@ export const AddServiceBody = ({
 
   const destination = vaultDestination(target);
 
+  const { picked, pick, stopped } = usePickedApp(destination, done);
+
   return (
     <>
       <DialogHeader>
@@ -108,34 +106,28 @@ export const AddServiceBody = ({
                 forget();
               }}
               // The service is on its way to its vault.
-              disabled={pending || app !== null}
+              disabled={pending || picked !== null}
             />
           </div>
         </div>
       </DialogHeader>
 
-      {app ? (
+      {picked ? (
         <ConnectAppStep
-          app={app.app}
-          window={app.window}
+          app={picked.app}
+          window={picked.window}
           destination={destination}
-          onBack={() => setApp(null)}
           onConnected={connected}
+          onStopped={stopped}
           onBusy={onBusy}
-          ownApp={ownAppLink?.(app.app.id)}
+          ownApp={ownAppLink?.(picked.app.id)}
         />
       ) : (
         <AddServiceChoices
           vaultId={target.id}
           pending={pending}
           problem={problem}
-          // Opened in this press, so the browser lets it through.
-          onConnectApp={(picked) =>
-            setApp({
-              app: picked,
-              window: openConnectPopup(picked.id, destination.scope),
-            })
-          }
+          onConnectApp={pick}
           onAddKey={add}
           onEdit={forget}
           onCancel={close}

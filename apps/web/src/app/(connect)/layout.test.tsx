@@ -6,7 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
  * The connect pages need a signed-in person. A signed-out one goes to sign
  * in, and the page they were on is parked so they come back to it: the path
  * only, so whatever the address held after it never reaches storage, but
- * for an agent's connect link, whose query is rebuilt from known parts.
+ * for an agent's connect link and the request an approve link names, whose
+ * queries are rebuilt from known parts.
  */
 
 const auth = { isAuthenticated: false, isLoading: false };
@@ -59,6 +60,15 @@ describe("the connect layout", () => {
     expect(replace).toHaveBeenCalledWith("/auth/login");
     expect(localStorage.getItem("postAuthCallbackUrl")).toBe(
       "/approve/copcsrsijyrrnlim/cmfx3k2a90001abcd",
+    );
+  });
+
+  it("parks the request an approve link names, so sign-in opens that one", () => {
+    nav.pathname = "/approve/copcsrsijyrrnlim/cmfx3k2a90001abcd";
+    window.history.replaceState(null, "", `${nav.pathname}?request=r1&x=1`);
+    render(<ConnectLayout>page</ConnectLayout>);
+    expect(localStorage.getItem("postAuthCallbackUrl")).toBe(
+      "/approve/copcsrsijyrrnlim/cmfx3k2a90001abcd?request=r1",
     );
   });
 

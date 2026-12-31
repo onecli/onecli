@@ -950,19 +950,24 @@ pub async fn place_llm_keys(
     Ok(())
 }
 
-/// Update a secret's encrypted value (used for token refresh). The value
-/// now set is a rotation: `rotated_at` moves, and one audit row is written
-/// in the same statement, with actor kind `system`, system actor `gateway`
-/// and no person (see [`replace_app_connection_credentials`]).
+/// Store a refreshed token as a secret's value, only while the value is still
+/// the one at `version` ([`SecretRow::current_version`]), which the refresh
+/// started from: a value a person set meanwhile, perhaps another account's, is
+/// newer and stays. Not compared by its ciphertext, which the re-encrypt pass
+/// may rewrite meanwhile: the new token would be dropped. Returns whether it
+/// landed. A landed write is a rotation: `rotated_at` moves, and one audit row
+/// is written in the same statement, with actor kind `system`, system actor
+/// `gateway` and no person (see [`replace_app_connection_credentials`]).
 pub async fn update_secret_value(
     pool: &PgPool,
     secret_id: &str,
+    version: i32,
     encrypted_value: &str,
-) -> Result<()> {
-    sqlx::query(
+) -> Result<bool> {
+    let result = sqlx::query(
         r#"WITH updated AS (
              UPDATE secrets s SET encrypted_value = $1, rotated_at = now(), updated_at = now()
-             WHERE s.id = $2 AND s.deleted_at IS NULL
+             WHERE s.id = $2 AND s.current_version = $3 AND s.deleted_at IS NULL
              RETURNING s.id, s.scope, s.vault_id,
                        COALESCE(s.organization_id,
                                 (SELECT w.organization_id FROM vaults w WHERE w.id = s.vault_id)) AS org_id
@@ -978,10 +983,12 @@ pub async fn update_secret_value(
     )
     .bind(encrypted_value)
     .bind(secret_id)
+    .bind(version)
     .execute(pool)
     .await
     .context("updating secret encrypted value")?;
-    Ok(())
+    // One audit row per value written: the insert reads the update.
+    Ok(result.rows_affected() == 1)
 }
 
 /// Record that an agent session took back a call of its own that waited
@@ -1615,6 +1622,10 @@ pub struct AppConnectionRow {
     pub credentials: Option<String>,
     pub label: Option<String>,
     pub metadata: Option<serde_json::Value>,
+    /// How far the credential reaches. As read, the connection's own limit
+    /// (`null` in the column: none). The connect resolve then narrows it with
+    /// the organization's boundary and the rule's limit
+    /// (`stamp_access_limits`), and everything after reads the result.
     pub access_limit: Option<serde_json::Value>,
     /// The vault the connection is in. `None` for an organization-level
     /// connection. Read by [`within_vault`]. Defaulted so a cached entry
@@ -1628,6 +1639,11 @@ pub struct AppConnectionRow {
     /// reads as off, which refuses (fails closed).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_plain_http: bool,
+    /// Which sign-in `credentials` belong to: a person who reconnects moves
+    /// it, a token refresh does not. The id stays through a reconnect, which
+    /// may be to another account, so this is what tells the two apart. A
+    /// cached row without it is not read: 0 would claim the first sign-in.
+    pub account_version: i32,
 }
 
 /// Find all connected app connections for a given workspace.
@@ -1636,7 +1652,7 @@ pub async fn find_app_connections_by_workspace(
     workspace_id: &str,
 ) -> Result<Vec<AppConnectionRow>> {
     sqlx::query_as::<_, AppConnectionRow>(
-        r#"SELECT c.id, c.provider, c.scope, COALESCE(c.organization_id, (SELECT w.organization_id FROM vaults w WHERE w.id = c.vault_id)) AS owner_org_id, c.credentials, c.label, c.metadata, NULL::jsonb AS access_limit, c.vault_id, c.allow_plain_http
+        r#"SELECT c.id, c.provider, c.scope, COALESCE(c.organization_id, (SELECT w.organization_id FROM vaults w WHERE w.id = c.vault_id)) AS owner_org_id, c.credentials, c.label, c.metadata, c.access_limit, c.vault_id, c.allow_plain_http, c.account_version
            FROM app_connections c WHERE c.vault_id = $1 AND c.status = 'connected' AND c.enabled AND c.deleted_at IS NULL"#,
     )
     .bind(workspace_id)
@@ -1670,7 +1686,7 @@ macro_rules! org_connection_sql {
     ($filter:literal) => {
         concat!(
             "SELECT id, provider, scope, organization_id AS owner_org_id, credentials, label, metadata,
-                  NULL::jsonb AS access_limit, vault_id, allow_plain_http
+                  access_limit, vault_id, allow_plain_http, account_version
            FROM app_connections
            WHERE organization_id = $1 AND scope = 'organization'",
             $filter
@@ -1731,6 +1747,8 @@ pub struct StoredConnectionCredentials {
     /// version for [`replace_app_connection_credentials`] and
     /// [`mark_app_connection_reauth_required`].
     pub credentials: String,
+    /// See [`AppConnectionRow::account_version`].
+    pub account_version: i32,
     /// The connection's organization: the owner `credentials` are sealed for.
     pub owner_org_id: String,
     /// The provider already refused this credential's refresh token
@@ -1752,7 +1770,7 @@ where
     E: sqlx::PgExecutor<'e>,
 {
     sqlx::query_as::<_, StoredConnectionCredentials>(
-        r#"SELECT c.credentials, (c.reauth_required_at IS NOT NULL) AS reauth_required,
+        r#"SELECT c.credentials, c.account_version, (c.reauth_required_at IS NOT NULL) AS reauth_required,
                   COALESCE(c.organization_id, (SELECT w.organization_id FROM vaults w WHERE w.id = c.vault_id)) AS owner_org_id
            FROM app_connections c
            WHERE id = $1 AND status = 'connected' AND credentials IS NOT NULL AND deleted_at IS NULL"#,
@@ -2141,31 +2159,6 @@ pub async fn upsert_external_source(
     .await
     .context("upserting external_sources")?
     .context("vault connection changed during pairing; try again")
-}
-
-/// Update only the connection_data JSON of a vault connection, when the row
-/// is still at `expected`. Returns the row's new generation, or `None` when
-/// the row was replaced (a newer pairing) or removed (a disconnect), so a
-/// late write of an old session never overwrites a newer one.
-pub async fn update_external_source_data(
-    pool: &PgPool,
-    workspace_id: &str,
-    provider: &str,
-    connection_data: &serde_json::Value,
-    expected: ExternalSourceGeneration,
-) -> Result<Option<ExternalSourceGeneration>> {
-    sqlx::query_scalar::<_, ExternalSourceGeneration>(
-        r#"UPDATE external_sources SET connection_data = $3, updated_at = NOW()
-           WHERE vault_id = $1 AND provider = $2 AND xmin::text::bigint = $4
-           RETURNING xmin::text::bigint"#,
-    )
-    .bind(workspace_id)
-    .bind(provider)
-    .bind(connection_data)
-    .bind(expected)
-    .fetch_optional(pool)
-    .await
-    .context("updating external_sources connection_data")
 }
 
 /// Delete a vault connection for a workspace + provider pair. Answers whether

@@ -1,7 +1,9 @@
-import { approvePageUrl } from "../lib/dashboard-url";
+import { anotherAccountUrl, approvePageUrl } from "../lib/dashboard-url";
 import { checkWithGateway } from "../lib/gateway-check";
 import type { CheckDecision, GatewayCheckResult } from "../lib/gateway-check";
 import type { AgentSessionPrincipal } from "./agent-session-auth";
+import { listAgentSessionAccounts } from "./agent-session-self-service";
+import type { SessionAccount } from "./agent-session-self-service";
 import { askedServiceOf } from "./agent-signup-service";
 import { appCheckCall } from "./service-service";
 
@@ -47,6 +49,11 @@ export interface SessionCallCheck {
   app: { id: string; name: string } | null;
   /** With `needs_approval`: where a person answers the call once it is made. */
   approveUrl: string | null;
+  /** Asked by app: the accounts of it this session has. Else empty. */
+  accounts: SessionAccount[];
+  /** Asked by app: the link where a person adds one more account of it.
+   *  null for a call and for a host. */
+  anotherUrl: string | null;
 }
 
 export type SessionCheckResult =
@@ -83,6 +90,71 @@ export const checkSessionCall = async (
         result.decision === "needs_approval"
           ? approvePageUrl(principal.vaultId, principal.sessionId)
           : null,
+      accounts: [],
+      anotherUrl: null,
+    },
+  };
+};
+
+const isReady = (result: SessionCheckResult): boolean =>
+  result.kind === "decided" &&
+  (result.check.decision === "allowed" ||
+    result.check.decision === "needs_approval");
+
+/**
+ * Whether the session can use an app or a host, asked by its name. Null for
+ * a name that is neither.
+ *
+ * A session with several accounts of the app is asked about one account at
+ * a time: a call that names none is refused, which says nothing of whether
+ * the app is ready. The first account that can be used is the answer. Only
+ * when every one was asked about and none can, it is what holds the first
+ * one back. How often a session may ask is the gateway's own limit, and past
+ * it the answer is "asked too often", never "no". `accounts` names each, so
+ * an agent can tell whether the one its person meant is there. Only the
+ * session's own: it is told nothing of the rest of its vault.
+ */
+export const checkSessionService = async (
+  principal: AgentSessionPrincipal,
+  name: string,
+): Promise<SessionCheckResult | null> => {
+  const asked = askedServiceOf(name);
+  const call = callForService(name);
+  if (!asked || !call) return null;
+  if (asked.kind === "host") return checkSessionCall(principal, call);
+
+  const accounts = await listAgentSessionAccounts(principal, asked.name);
+
+  let result: SessionCheckResult | null = null;
+  if (accounts.length > 1) {
+    // The ones that are signed in first: they are the likely answer.
+    for (const { id } of [
+      ...accounts.filter(({ state }) => state === "working"),
+      ...accounts.filter(({ state }) => state !== "working"),
+    ]) {
+      const one = await checkSessionCall(principal, { ...call, serviceId: id });
+      result ??= one;
+      // Ready is the answer. So is a question the gateway did not decide
+      // (asked too often, or not reached): the next one fares no better,
+      // and the refusal of an account before it is not the whole answer.
+      if (isReady(one) || one.kind !== "decided") {
+        result = one;
+        break;
+      }
+    }
+  }
+  result ??= await checkSessionCall(principal, call);
+  if (result.kind !== "decided") return result;
+  return {
+    kind: "decided",
+    check: {
+      ...result.check,
+      accounts,
+      anotherUrl: anotherAccountUrl(
+        principal.vaultId,
+        asked.name,
+        principal.sessionId,
+      ),
     },
   };
 };

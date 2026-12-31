@@ -1,18 +1,32 @@
 # Self-hosting OneCLI
 
-The [README Quick Start](../README.md#quick-start) covers the interactive
-setup. This page holds everything else you need to run OneCLI yourself: the
-install script, raw compose, version pinning, registration rules, and
+The [README Quick Start](../README.md#quick-start) covers the install
+script. This page holds everything else you need to run OneCLI yourself:
+setup from a clone, raw compose, version pinning, registration rules, and
 upgrade notes.
 
 ## Install script
 
-No Node toolchain handy? The install script does the same as `pnpm run setup`
-without a clone, writing its configuration to `~/.onecli/.env`:
+One command, and all it needs is Docker with Compose 2.24 or newer. It
+writes its configuration to `~/.onecli/.env`:
 
 ```bash
 curl -fsSL https://onecli.sh/install | sh
 ```
+
+## From a clone
+
+Use this to read the code first, or to build the images yourself. The setup
+wizard needs the same Docker, plus pnpm and Node.js 22.20+ or 24.5+:
+
+```bash
+git clone https://github.com/onecli/onecli.git && cd onecli
+pnpm install
+pnpm run setup
+```
+
+It asks whether to run the published images or build them from your clone,
+and how you will reach OneCLI. It writes its configuration to `docker/.env`.
 
 ## Raw Docker Compose
 
@@ -251,6 +265,7 @@ what ends that). If your `.env` still sets `NEXTAUTH_SECRET`, rename it to
 | `GATEWAY_FORWARDED_PORT`                                      | A second port for a reverse proxy that ends TLS in front of the address form. There, the last `X-Forwarded-For` value is the client and a last `X-Forwarded-Proto: https` counts as TLS; proxy requests are refused. Point your reverse proxy here, never expose it                                                    | unset (no second port)            |
 | `GATEWAY_INTERNAL_PORT`                                       | A port for the API's own calls inside a private network where nothing sends a PROXY header. Only the gateway's own routes are served there: proxy requests and the address form are refused, no forwarded header is trusted, and each route checks its own secret. Point `GATEWAY_INTERNAL_URL` at it, never expose it | unset (no internal port)          |
 | `ONECLI_MCP_GATEWAY_URL`                                      | Optional: the gateway address the MCP endpoint sends a chat app's calls to, as the api reaches it (`http://gateway:10255`, no path). Those calls use the address form, which the internal port refuses: set it when `GATEWAY_INTERNAL_URL` is that port and agents use plain http                                      | unset (the api chooses)           |
+| `BITWARDEN_SERVER_URL`                                        | Optional: a self-hosted Bitwarden server the gateway reads secrets from (`https://vault.example.com`), instead of Bitwarden's cloud. `https` only, with a certificate from a public authority. On Kubernetes, set it through `gateway.extraEnv`                                                                        | unset (Bitwarden's cloud)         |
 | `GOOGLE_CLIENT_ID`                                            | Optional: adds a Google sign-in button                                                                                                                                                                                                                                                                                 | unset                             |
 | `GOOGLE_CLIENT_SECRET`                                        | Optional: the Google OAuth client secret                                                                                                                                                                                                                                                                               | unset                             |
 

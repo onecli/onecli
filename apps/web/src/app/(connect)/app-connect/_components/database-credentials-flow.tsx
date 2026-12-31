@@ -113,8 +113,11 @@ export const DatabaseCredentialsFlow = (props: CredentialsFlowProps) => {
               type="button"
               className="min-h-11 w-full"
               onClick={() => {
-                if (verified?.ok === true && !checkingRef.current)
-                  props.onSuccess(freshConnection.current);
+                if (verified?.ok === true && savedId && !checkingRef.current)
+                  props.onSuccess({
+                    connectionId: savedId,
+                    connection: freshConnection.current,
+                  });
               }}
             >
               Continue

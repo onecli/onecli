@@ -1,4 +1,6 @@
 import { V2ApiError } from "@/lib/api/v2-client";
+import { APPROVAL_REFUSED } from "@/lib/screens/approval-feature";
+import { isPlanRefusal } from "@/lib/screens/refusals";
 
 /** Every write a service screen makes. */
 export const SERVICE_WRITES = [
@@ -47,15 +49,10 @@ const FAILED: Record<ServiceWrite, string> = {
 /**
  * What to tell the person when a service write is refused. The sentences are
  * written here, by status, and not copied from the API's message.
- *
- * `asks` says the permissions being saved hold a "Needs approval": the API
- * answers 403 for that when the organization cannot use approvals, with
- * the same status as "not your vault", so the sentence names both.
  */
 export const serviceWriteProblem = (
   error: unknown,
   write: ServiceWrite,
-  { asks = false }: { asks?: boolean } = {},
 ): ServiceWriteProblem => {
   if (!(error instanceof V2ApiError))
     return { message: FAILED[write], requestId: null };
@@ -66,10 +63,8 @@ export const serviceWriteProblem = (
         return known(
           "Not restored. Either you may not change this vault, or this organization has reached its limit of services.",
         );
-      if (write === "permissions" && asks)
-        return known(
-          'Not saved. Either you may not change this vault, or "Needs approval" is not available to this organization.',
-        );
+      if (write === "permissions" && isPlanRefusal(error))
+        return known(APPROVAL_REFUSED);
       return known("You do not have permission to change this service.");
     case 404:
       if (write === "restore" || write === "destroy")

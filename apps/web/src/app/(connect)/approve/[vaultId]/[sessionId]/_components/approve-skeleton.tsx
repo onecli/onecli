@@ -1,40 +1,44 @@
 import { Skeleton } from "@onecli/ui/components/skeleton";
-import { ConnectMain } from "@/app/(connect)/_components/connect-main";
-import { ButtonSkeleton } from "@/lib/components/button-skeleton";
 import { PageCard } from "@/lib/components/page-card";
+import { ApproveMain } from "./approve-main";
+import { CardPart } from "./card-part";
 
 /**
  * The page while it finds its vault and reads what waits, in the card's
- * own shape: the title, then who asks (the mark and three lines), what it
- * does, the request, the time left, then Deny and Approve over the one
- * line under them. Each bar keeps its line's height, so nothing moves when
- * the card lands.
+ * own shape: the small title, then the app's mark with what the request
+ * does and the time left, what it makes, who asks, the request's own line,
+ * and Deny and Approve side by side. Each bar keeps its line's height, so
+ * the top does not move when the card lands.
  */
 export const ApproveSkeleton = () => (
-  <ConnectMain aria-busy="true">
+  <ApproveMain aria-busy="true" className="gap-3">
     <span className="sr-only">Loading</span>
-    <Skeleton className="my-1 h-6 w-56" aria-hidden="true" />
+    <Skeleton className="my-0.5 h-4 w-36" aria-hidden="true" />
     <PageCard aria-hidden="true">
-      <div className="flex items-center gap-3 border-b px-5 py-4">
-        <Skeleton className="size-9 shrink-0" />
-        <div className="flex flex-col gap-0.5">
-          <Skeleton className="my-0.5 h-4 w-40" />
-          <Skeleton className="my-0.5 h-3 w-32" />
-          <Skeleton className="my-0.5 h-3 w-24" />
+      <CardPart className="flex items-start gap-3 border-b">
+        <Skeleton className="size-11 shrink-0" />
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center justify-between gap-4">
+            <Skeleton className="my-0.5 h-5 w-40" />
+            <Skeleton className="h-4 w-20" />
+          </div>
+          <Skeleton className="my-0.5 h-4 w-28" />
         </div>
+      </CardPart>
+      <CardPart className="flex flex-col gap-3">
+        <Skeleton className="my-0.5 h-5 w-3/4" />
+        <Skeleton className="h-24 w-full" />
+      </CardPart>
+      <CardPart className="border-t py-3">
+        <Skeleton className="h-4 w-56 max-w-full" />
+      </CardPart>
+      <div className="flex h-10 items-center border-t px-5 pointer-coarse:h-11">
+        <Skeleton className="h-4 w-28" />
       </div>
-      <div className="flex flex-col gap-4 p-5">
-        <Skeleton className="my-1 h-5 w-48" />
-        <Skeleton className="h-8 w-full" />
-        <Skeleton className="my-0.5 h-4 w-28" />
-      </div>
-      <div className="bg-muted/40 flex flex-col gap-3 border-t px-5 py-4">
-        <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
-          <ButtonSkeleton label="Deny" outline className="max-sm:h-11" />
-          <ButtonSkeleton label="Approve" className="max-sm:h-11" />
-        </div>
-        <Skeleton className="my-0.5 h-3 w-64 max-w-full" />
-      </div>
+      <CardPart className="grid grid-cols-2 gap-2.5 border-t">
+        <Skeleton className="h-10 pointer-coarse:h-11" />
+        <Skeleton className="h-10 pointer-coarse:h-11" />
+      </CardPart>
     </PageCard>
-  </ConnectMain>
+  </ApproveMain>
 );

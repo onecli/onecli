@@ -59,14 +59,17 @@ const { V2ApiError } = await import("@/lib/api/v2-client");
 const { aService } = await import("@/lib/screens/services/service-fixtures");
 
 const TOKEN = "ops_planted-service-account-token-0123456789";
-const CODE = `${"a".repeat(64)}_${"b".repeat(64)}`;
+// The shape of a Bitwarden access token, its seed the bytes 0 to 15. Put
+// together here, so the file holds no key-shaped literal.
+const SEED = btoa(String.fromCharCode(...Array(16).keys()));
+const ACCESS_TOKEN = `0.00000000-0000-4000-8000-000000000001.plantedClientSecret0123456789:${SEED}`;
 
 const source = (provider: string, usedBy = 0): VaultSource => ({
   id: `src-${provider}`,
   provider,
   name: null,
   status: "paired",
-  capabilities: { browse: provider === "onepassword", search: false },
+  capabilities: { browse: true, search: false },
   usedBy,
   sessionsCanList: false,
   lastConnectedAt: null,
@@ -158,19 +161,19 @@ describe("the page", () => {
 
   it("names a live problem, says what to do, and checks again when asked", async () => {
     api.list.mockResolvedValue(page([source("bitwarden")]));
-    api.get.mockResolvedValueOnce(
-      live(source("bitwarden"), "listener_offline"),
-    );
+    api.get.mockResolvedValueOnce(live(source("bitwarden"), "rejected"));
     const user = show();
     const bitwarden = await row("Bitwarden");
-    expect(await bitwarden.findByText("Listener offline")).toBeInTheDocument();
-    expect(bitwarden.getByText("aac listen").tagName).toBe("CODE");
+    expect(await bitwarden.findByText("Rejected")).toBeInTheDocument();
+    const hint =
+      "This connection no longer works. Reconnect with an access token.";
+    expect(bitwarden.getByText(hint)).toBeInTheDocument();
     api.get.mockResolvedValueOnce(live(source("bitwarden")));
     await user.click(
       bitwarden.getByRole("button", { name: "Check again: Bitwarden" }),
     );
     expect(await bitwarden.findByText("Connected")).toBeInTheDocument();
-    expect(bitwarden.queryByText("aac listen")).toBeNull();
+    expect(bitwarden.queryByText(hint)).toBeNull();
     expect(api.get).toHaveBeenCalledTimes(2);
   });
 
@@ -243,7 +246,7 @@ describe("connecting", () => {
     await waitFor(() => expect(api.list).toHaveBeenCalledTimes(2));
   });
 
-  it("sends the Bitwarden pairing code, with the command as code", async () => {
+  it("sends the Bitwarden access token", async () => {
     api.list.mockResolvedValue(page([]));
     api.connect.mockResolvedValue(source("bitwarden"));
     const user = show();
@@ -251,13 +254,12 @@ describe("connecting", () => {
       await screen.findByRole("button", { name: "Connect Bitwarden" }),
     );
     const dialog = within(await screen.findByRole("dialog"));
-    expect(dialog.getByText("aac listen --psk").tagName).toBe("CODE");
-    await user.type(dialog.getByLabelText("Pairing code"), CODE);
+    await user.type(dialog.getByLabelText("Access token"), ACCESS_TOKEN);
     await user.click(dialog.getByRole("button", { name: "Connect" }));
     await waitFor(() =>
       expect(api.connect).toHaveBeenCalledWith("v1", {
         provider: "bitwarden",
-        pairingCode: CODE,
+        accessToken: ACCESS_TOKEN,
       }),
     );
   });
@@ -276,7 +278,7 @@ describe("connecting", () => {
     ).toBeInTheDocument();
     expect(
       dialog.getByText(
-        "Replaces the current connection. Keys keep their items.",
+        "Replaces the current connection. Keys stop working if the new token cannot read their values.",
       ),
     ).toBeInTheDocument();
     await user.type(dialog.getByLabelText("Service account token"), TOKEN);

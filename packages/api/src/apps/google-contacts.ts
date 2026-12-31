@@ -1,5 +1,6 @@
 import type { AppDefinition } from "./types";
 import {
+  GOOGLE_SCOPE,
   buildGoogleAuthUrl,
   exchangeGoogleCode,
   googleConfigFields,
@@ -62,6 +63,24 @@ export const googleContacts: AppDefinition = {
         access: "read",
       },
     ],
+    // "Other contacts" and the directory are permissions of their own: the
+    // contacts permission reads neither.
+    toolScopes: {
+      read: [`${GOOGLE_SCOPE}contacts`, `${GOOGLE_SCOPE}contacts.readonly`],
+      write: [`${GOOGLE_SCOPE}contacts`],
+      tools: {
+        get_person: [
+          `${GOOGLE_SCOPE}contacts`,
+          `${GOOGLE_SCOPE}contacts.readonly`,
+          `${GOOGLE_SCOPE}contacts.other.readonly`,
+          `${GOOGLE_SCOPE}directory.readonly`,
+        ],
+        list_other_contacts: [`${GOOGLE_SCOPE}contacts.other.readonly`],
+        search_other_contacts: [`${GOOGLE_SCOPE}contacts.other.readonly`],
+        list_directory: [`${GOOGLE_SCOPE}directory.readonly`],
+        search_directory: [`${GOOGLE_SCOPE}directory.readonly`],
+      },
+    },
     buildAuthUrl: buildGoogleAuthUrl,
     exchangeCode: exchangeGoogleCode,
   },

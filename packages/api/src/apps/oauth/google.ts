@@ -6,6 +6,9 @@ import type {
 } from "../types";
 import { completeCodeExchange } from "./code-exchange";
 
+/** What every Google scope but the identity ones starts with. */
+export const GOOGLE_SCOPE = "https://www.googleapis.com/auth/";
+
 /**
  * Build a Google OAuth 2.0 authorization URL.
  * Shared by all Google Workspace app integrations.
@@ -15,6 +18,8 @@ export const buildGoogleAuthUrl = ({
   redirectUri,
   scopes,
   state,
+  accountHint,
+  chooseAccount,
 }: OAuthBuildAuthUrlParams): string => {
   const url = new URL("https://accounts.google.com/o/oauth2/v2/auth");
   url.searchParams.set("client_id", appCredentials.clientId!);
@@ -23,7 +28,15 @@ export const buildGoogleAuthUrl = ({
   url.searchParams.set("scope", scopes.join(" "));
   url.searchParams.set("state", state);
   url.searchParams.set("access_type", "offline");
-  url.searchParams.set("prompt", "consent");
+  // One more account: "Choose an account" first, or Google goes on with the
+  // one the browser is signed in to.
+  url.searchParams.set(
+    "prompt",
+    chooseAccount ? "select_account consent" : "consent",
+  );
+  // Signing an existing connection in again: name its account, so Google
+  // opens on the permissions screen and not on "Choose an account".
+  if (accountHint) url.searchParams.set("login_hint", accountHint);
   return url.toString();
 };
 
