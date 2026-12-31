@@ -48,6 +48,10 @@ model Organization {
   // organization a person has. The gateway reads it: a session of a marked
   // organization sends only the calls that carry one of its services.
   unclaimedUntil          DateTime? @map("unclaimed_until")
+  // The chat apps that may not connect over MCP, by key (`mcp/apps.ts`): a
+  // known app, or "other" for every app OneCLI does not know. An app OneCLI
+  // learns later is on until an admin turns it off.
+  mcpAppsOff              String[]  @default(["other"]) @map("mcp_apps_off")
   createdAt               DateTime  @default(now()) @map("created_at")
   updatedAt               DateTime  @updatedAt @map("updated_at")
 
@@ -463,7 +467,7 @@ model AgentSession {
   // identity started it, and once that account is gone: the session then
   // finds nothing.
   startedByUserId     String?   @map("started_by_user_id")
-  // "dashboard" | "key" | "request" | "identity"
+  // "dashboard" | "key" | "request" | "identity" | "mcp"
   startedVia          String    @map("started_via")
   // The managing key that started it, when a key did. Not a relation: the
   // id stays as a record after the key is gone.
@@ -473,6 +477,11 @@ model AgentSession {
   startedByIdentityId String?   @map("started_by_identity_id")
   // The auth key that identity used. Not a relation, as the key above.
   startedByAuthKeyId  String?   @map("started_by_auth_key_id")
+  // The chat app a person connected over MCP, as the client id it proved
+  // (the address of its identity document). Set only with `started_via`
+  // "mcp". The organization's switch for that app ends the sessions it
+  // names. It never widens what a session may do.
+  startedByMcpClient  String?   @map("started_by_mcp_client")
   // null: it ends only when someone ends it.
   expiresAt           DateTime? @map("expires_at")
   endedAt             DateTime? @map("ended_at")
@@ -1089,6 +1098,10 @@ model AppConnection {
   // Set by the gateway when the provider refuses the OAuth refresh token
   // (`invalid_grant`): the account must be reconnected. Cleared by a reconnect.
   reauthRequiredAt   DateTime?            @map("reauth_required_at")
+  // The `reauthRequiredAt` the vault's owners were mailed about, so one
+  // refusal is mailed once. A reconnect leaves it: the next refusal has a
+  // later time, and is mailed again.
+  reauthNoticeFor    DateTime?            @map("reauth_notice_for")
   // When the credential was last set: by its connect, a reconnect, or the
   // gateway's token refresh.
   rotatedAt          DateTime             @default(now()) @map("rotated_at")
@@ -1119,6 +1132,8 @@ model AppConnection {
   @@index([organizationId, provider])
   @@index([scope])
   @@index([appConfigId])
+  // The reconnect notice's read: the connections refused lately.
+  @@index([reauthRequiredAt])
   @@map("app_connections")
 }
 
@@ -1333,6 +1348,46 @@ model CliAuthSession {
   createdAt     DateTime @default(now()) @map("created_at")
 
   @@map("cli_auth_sessions")
+}
+
+// One sign-in of a chat app over MCP (OAuth 2.1, an authorization code with
+// PKCE): from the app's request, through a person's approval, to the one use
+// of its code. No secret is kept. The code is stored as a hash, and the
+// session's token is made when the code is used and is shown once.
+model McpAuthorization {
+  id               String    @id @default(uuid())
+  // What the app sent, checked for shape when stored. The client is checked
+  // against its own identity document before a person is shown anything.
+  clientId         String    @map("client_id")
+  redirectUri      String    @map("redirect_uri")
+  state            String?
+  codeChallenge    String    @map("code_challenge")
+  // Set when the app asked for one vault's own address: the only vault this
+  // sign-in can be approved for.
+  resourceVaultId  String?   @map("resource_vault_id")
+  // The request is void after this, approved or not.
+  expiresAt        DateTime  @map("expires_at")
+  // The approval. Every column below is unset until a person approves.
+  approvedAt       DateTime? @map("approved_at")
+  userId           String?   @map("user_id")
+  organizationId   String?   @map("organization_id")
+  vaultId          String?   @map("vault_id")
+  // true: every service of the vault. false: the ones in `serviceIds`.
+  allServices      Boolean   @default(false) @map("all_services")
+  serviceIds       String[]  @map("service_ids")
+  // When the session will end. null on an approved row: when someone ends it.
+  sessionExpiresAt DateTime? @map("session_expires_at")
+  codeHash         String?   @unique @map("code_hash")
+  codeExpiresAt    DateTime? @map("code_expires_at")
+  // The one use of the code, and the session it started. A second use ends
+  // that session.
+  redeemedAt       DateTime? @map("redeemed_at")
+  agentSessionId   String?   @map("agent_session_id")
+  createdAt        DateTime  @default(now()) @map("created_at")
+
+  // The hourly job deletes rows whose request ran out.
+  @@index([expiresAt])
+  @@map("mcp_authorizations")
 }
 
 // One device-code sign-in to an LLM provider (OpenAI / ChatGPT) a person

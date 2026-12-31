@@ -14,9 +14,10 @@ import { websocketUpgrade } from "../src/websocket.js";
  *
  * Its sessions send only calls that carry a credential of their own. Every
  * other call is answered by the gateway with `claim_required` and never
- * sent, on every way a call can leave: inside TLS, over plain HTTP, as a
- * WebSocket upgrade and on the open lane. The calls it does send are capped
- * by the hour. A session of an ordinary organization is unchanged.
+ * sent, on every way a call can leave: inside TLS, over plain HTTP, by the
+ * gateway's address, as a WebSocket upgrade and on the open lane. The calls
+ * it does send are capped by the hour. A session of an ordinary organization
+ * is unchanged.
  *
  * The seeded key stands in for the Test key. It serves `/v1/*` of the stub
  * only, so one host shows both sides: a path the key serves is sent, and a
@@ -44,7 +45,7 @@ const WORLD: WorldSpec = {
 /** The answer for `named`, an app's name or a bare host. */
 const claimRequired = (named: string, provider: string) => ({
   error: "claim_required",
-  message: `${named} is not connected yet: this OneCLI account waits for your person to claim it. It ends on 9 Mar. Run \`onecli status\` for the link.`,
+  message: `${named} is not connected yet: this OneCLI account waits for your person to claim it. It ends on 9 Mar. Run \`onecli status\` for the link, or send your person the one your sign-up gave you.`,
   provider,
 });
 
@@ -180,6 +181,46 @@ describe("an unclaimed account", () => {
     expect(plain.requests()).toHaveLength(0);
   });
 
+  // An agent with no CLI calls by the gateway's address. Its vault is
+  // nobody's until the claim, so a link to add the app there helps no one.
+  scenario("answers claim_required by the gateway's address", async (cx) => {
+    const tls = await cx.upstreamTls();
+    tls.respond({ status: 200, body: '{"ok":"tls"}' });
+    await seedUnclaimed(cx);
+    const gw = await cx.startGateway();
+    const ask = async (target: string) => {
+      const res = await fetch(`${gw.origin}/r/${target}`, {
+        headers: { authorization: `Bearer ${cx.ids.sessionToken}` },
+      });
+      return {
+        status: res.status,
+        decision: res.headers.get("x-onecli-decision"),
+        retry: res.headers.get("x-should-retry"),
+        body: await res.text(),
+      };
+    };
+
+    const app = await ask("api.github.com/user");
+    const bare = await ask("relay.example.invalid/anything");
+    for (const res of [app, bare]) {
+      expect(res.status).toBe(403);
+      expect(res.decision).toBe("claim_required");
+      expect(res.retry).toBe("false");
+      expect(res.body).not.toContain("?add=");
+      expect(res.body).not.toContain("oc_claim_");
+    }
+    expect(JSON.parse(app.body)).toEqual(claimRequired("GitHub", "github"));
+    expect(JSON.parse(bare.body)).toEqual(
+      claimRequired("relay.example.invalid", "relay.example.invalid"),
+    );
+    expect(tls.requests()).toHaveLength(0);
+
+    const served = await ask(`${tls.authority}/v1/get`);
+    expect(served.status).toBe(200);
+    expect(served.body).toBe('{"ok":"tls"}');
+    expect(tls.requests()[0]?.header("x-test-key")).toBe(VALUE);
+  });
+
   scenario("answers claim_required to a WebSocket upgrade", async (cx) => {
     const ws = await cx.upstreamWs();
     await seedUnclaimed(cx);
@@ -261,7 +302,7 @@ describe("an unclaimed account", () => {
     expect(past.json()).toEqual({
       error: "unclaimed_rate_limited",
       message:
-        "This OneCLI account waits for your person to claim it, and until then it sends 120 calls an hour. Wait, then try again. Run `onecli status` for the link.",
+        "This OneCLI account waits for your person to claim it, and until then it sends 120 calls an hour. Wait, then try again. Run `onecli status` for the link, or send your person the one your sign-up gave you.",
       provider: "127.0.0.1",
     });
     expect(plain.requests()).toHaveLength(CALLS_PER_HOUR);

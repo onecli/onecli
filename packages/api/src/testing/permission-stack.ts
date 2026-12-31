@@ -1,3 +1,4 @@
+import { permissionRowsOf } from "../services/permission-service";
 import type { PermissionWrite } from "../services/permission-service";
 import type { NewRule } from "../services/policy-translation/types";
 
@@ -11,25 +12,21 @@ export interface PermissionStackTarget {
 
 /**
  * The rules `writeServicePermissionsInTx` writes for an app service, as the
- * evaluator reads them, with no database: one "Permission <tool>" row per
- * tool in the order of `write.tools`, then the service's own "Permission"
- * row last, so a tool's own level wins over it (first match). For tests
- * that prove a catalog fact through the real evaluator.
+ * evaluator reads them, with no database: the rows of `permissionRowsOf`, in
+ * its order. For tests that prove a catalog fact through the real evaluator.
  */
 export const permissionStack = (
   write: PermissionWrite,
   target: PermissionStackTarget,
 ): NewRule[] =>
-  [
-    ...write.tools.map((t) => ({
-      name: `Permission ${t.tool}`,
-      level: t.level,
-      tools: [t.tool],
-    })),
-    ...(write.service === null
-      ? []
-      : [{ name: "Permission", level: write.service, tools: [] }]),
-  ].map((row, i) => ({
+  permissionRowsOf(
+    {
+      table: "connection",
+      id: target.connectionId,
+      provider: target.provider,
+    },
+    write,
+  ).map((row, i) => ({
     scope: "workspace",
     priority: i + 1,
     isDefault: false,
@@ -42,6 +39,7 @@ export const permissionStack = (
         connectionId: target.connectionId,
         provider: target.provider,
         tools: row.tools,
+        ...(row.method === null ? {} : { method: row.method }),
       },
     ],
     action: row.level === "never" ? "block" : "allow",

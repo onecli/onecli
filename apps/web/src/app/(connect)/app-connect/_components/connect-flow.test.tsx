@@ -103,6 +103,29 @@ describe("ConnectFlow ready screen", () => {
     expect(screen.queryByText(/Auto-connecting/)).toBeNull();
   });
 
+  it("opens on the key form for a connection made with a pasted key", () => {
+    const withKey = {
+      ...baseApp,
+      apiKeyFields: [{ name: "token", label: "Token", placeholder: "…" }],
+    };
+    const { unmount } = render(
+      <ConnectFlow app={withKey} hasDefaults startWithApiKey />,
+    );
+    expect(screen.getByLabelText(/Token/)).toBeInTheDocument();
+    unmount();
+    // Not told so: the sign-in, with the key form one press away.
+    render(<ConnectFlow app={withKey} hasDefaults />);
+    expect(screen.queryByLabelText(/Token/)).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Use an API key instead" }),
+    ).toBeInTheDocument();
+  });
+
+  it("ignores the key form for an app that has none", () => {
+    render(<ConnectFlow app={baseApp} hasDefaults startWithApiKey />);
+    expect(screen.queryByLabelText(/Token/)).toBeNull();
+  });
+
   it("still auto-redirects a plain OAuth app after the countdown", async () => {
     render(<ConnectFlow app={baseApp} hasDefaults />);
     expect(screen.queryByTestId("connect-note")).toBeNull();

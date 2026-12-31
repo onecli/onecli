@@ -398,6 +398,26 @@ describe.skipIf(!PROOF_URL)("always allow over real PostgreSQL", () => {
     }
   });
 
+  it("is not offered for a request the gateway could not keep: nothing is changed, and nothing is decided", async () => {
+    pending = [
+      pendingRow({
+        kept: true,
+        command: "attio records update",
+        commandOnly: true,
+      }),
+      pendingRow({ id: "ap-2", kept: true, command: "attio records update" }),
+    ];
+    stubGateway();
+    // Its words name the answers this request has: it cannot be allowed once.
+    await expect(run(["ap-1", "ap-2"])).rejects.toMatchObject({
+      code: "UNPROCESSABLE",
+      message:
+        "Always allow isn't offered for this request. Approve the command, or deny it.",
+    });
+    expect(decided).toEqual([]);
+    expect((await permissionsOf()).ask).toContain("update_record");
+  });
+
   it("moves the tool from 'needs approval' to 'allowed' on the vault, published, then approves", async () => {
     const before = await permissionsOf();
     expect(before.ask).toContain("update_record");

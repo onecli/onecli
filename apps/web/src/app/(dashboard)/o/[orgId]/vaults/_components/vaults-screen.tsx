@@ -8,7 +8,7 @@ import { PageHeader } from "@dashboard/page-header";
 import { useDebouncedSearch } from "@/hooks/use-debounced-search";
 import { useVaults } from "@/hooks/use-vaults";
 import { V2ApiError } from "@/lib/api/v2-client";
-import { isDeadCursor } from "@/lib/screens/refusals";
+import { failedToShow, isDeadCursor } from "@/lib/screens/refusals";
 import { VAULTS_PAGE_SIZE, type Vault } from "@/lib/api/v2-vaults";
 import { vaultPath, vaultsPath } from "@/lib/navigation";
 import { ListPager } from "@/lib/screens/list-pager";
@@ -121,7 +121,7 @@ export const VaultsScreen = ({ orgId }: VaultsScreenProps) => {
         />
       </div>
 
-      {vaults.isError && !deadLink ? (
+      {failedToShow(vaults) && !deadLink ? (
         <ScreenError
           title="Could not load your vaults"
           requestId={

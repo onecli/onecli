@@ -7,7 +7,7 @@ import {
 
 /** What the gateway did with a request it did not simply pass: blocked
  *  by a rule, rate limited, or held for a person, with how that ended
- *  (approved, denied, ran out). The words and the colour are
+ *  (approved, denied, ran out, cancelled). The words and the colour are
  *  `outcomeWords` and `outcomeVariant`. */
 export const OutcomeBadge = ({ result, approval }: SteppedInOutcome) => (
   <Badge variant={outcomeVariant({ result, approval })}>

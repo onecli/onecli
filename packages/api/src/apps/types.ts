@@ -200,8 +200,10 @@ export interface DirectConnectField {
    *  region). The server side (`resolveMetadata` / `exchangeCredentials`)
    *  must still validate the value: a client can submit anything. */
   options?: OAuthConfigFieldOption[];
-  /** Pre-selected choice for an `options` field; must be one of its
-   *  values. Submitted even if the user never opens the dropdown. */
+  /** Pre-selected choice for an `options` field (one of its values), or
+   *  the text a text field starts with. Submitted even if the user never
+   *  opens the dropdown, or Advanced. The server side must still fill it
+   *  for a caller that sends none. */
   defaultValue?: string;
   /** Shown (and submitted) only while another field holds this value, e.g.
    *  a CA certificate only when the server certificate is verified. */
@@ -209,6 +211,10 @@ export interface DirectConnectField {
   /** A text file the user picks instead of pasting (a PEM certificate):
    *  rendered as an upload button that reads the file into the value. */
   fileUpload?: { accept: string; label: string };
+  /** On a reconnect, the form starts this field from what the connection
+   *  already holds: its non-secret metadata, under this field's name. The
+   *  app must record the value there. Never for a `secret` field. */
+  prefill?: boolean;
 }
 
 /** Whether a field is on the form for these values: always, unless its

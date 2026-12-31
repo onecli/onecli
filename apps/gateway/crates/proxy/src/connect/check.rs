@@ -300,7 +300,7 @@ async fn check_with(
     cache: &dyn CacheStore,
     meter: &dyn UsageMeter,
 ) -> Result<CheckAnswer, CheckFailure> {
-    let url = reqwest::Url::parse(request.url).map_err(|_| CheckFailure::InvalidUrl)?;
+    let url = inject::settled_path::settled_url(request.url).ok_or(CheckFailure::InvalidUrl)?;
     let scheme = url.scheme();
     if scheme != "http" && scheme != "https" {
         return Err(CheckFailure::InvalidUrl);
@@ -347,6 +347,18 @@ async fn decide(
             CheckDecision::DestinationRefused,
             "The gateway does not send to this address.",
         ));
+    }
+    if inject::settled_path::hides_dot_segment(&path) {
+        return Ok(CheckAnswer {
+            code: Some(crate::response::ERROR_UNCLEAR_PATH.to_string()),
+            ..answer(
+                CheckDecision::Blocked,
+                crate::response::unclear_path_words(
+                    &method,
+                    path.split('?').next().unwrap_or(&path),
+                ),
+            )
+        });
     }
 
     // The rules and the selection, as a real request resolves them, read
@@ -1262,7 +1274,7 @@ mod tests {
         assert_eq!(
             bare.reason,
             "api.elsewhere.test is not connected yet: this OneCLI account waits for your person to claim it. \
-             It ends on 22 Dec. Run `onecli status` for the link."
+             It ends on 22 Dec. Run `onecli status` for the link, or send your person the one your sign-up gave you."
         );
         assert_eq!((bare.service, bare.rule), (None, None));
 

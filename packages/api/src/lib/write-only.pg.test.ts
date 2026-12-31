@@ -39,6 +39,7 @@
  * `/v1/user/api-key/regenerate`, `/v2/keys`).
  */
 import { createHash, randomBytes } from "node:crypto";
+import { OLD_CA } from "../testing/gateway-ca-fixture.js";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Hono } from "hono";
 import { z } from "zod";
@@ -142,12 +143,19 @@ const PARAMS_FOR: Record<string, Record<string, string>> = {
   "/v2/services/:id": { id: SECRET_WS },
   "/v2/services/:id/permissions": { id: SECRET_WS },
   "/v2/services/:id/versions": { id: SECRET_WS },
+  // A connect form's saved fields are a connection's: the vault's seeded
+  // one, and the organization's own.
+  "/v2/services/:id/connect-fields": { id: CONN },
+  "/v2/org/connections/:id/connect-fields": { id: CONN_ORG },
   "/v2/agent-sessions/:id": { id: SEEDED_SESSION },
+  "/v2/agent-sessions/me/approvals/:id": { id: HELD_REQUEST },
   "/v2/vaults/:id/machines": { id: WS },
   "/v2/machines/:id": { id: MACHINE },
   "/v2/machines/:id/auth-keys": { id: MACHINE },
   "/v2/me/devices/:id": { id: CLI_DEVICE },
   "/v2/org/rules/:id": { id: RULE_ORG },
+  // No such request: see NOT_REACHED.
+  "/v2/mcp-authorizations/:id": { id: "wo-proof-no-request" },
   "/v2/organization-logos/:organizationId/:key": {
     organizationId: ORG,
     key: IMAGE_KEY,
@@ -200,6 +208,8 @@ const NOT_REACHED: Record<string, string> = {
     "Reads the repository list live from GitHub with an installation key. The test dials nothing.",
   "/v1/favicon":
     "Fetches an icon from the network for a domain in the query. It reads no stored row.",
+  "/v2/mcp-authorizations/:id":
+    "Answers a signed-in person only, and only after the chat app's identity document is read from the network. The test dials nothing. mcp-authorizations.pg.test.ts compares the whole answer.",
 };
 
 /**
@@ -277,6 +287,23 @@ const cleanup = async () => {
 const asWorkspace = { authorization: SESSION, "x-workspace-id": WS };
 const asOrganization = { authorization: SESSION, "x-organization-id": ORG };
 
+/**
+ * An answer's text. A stream of events (`GET /v2/changes`) never ends by
+ * itself, so its first event is read and the stream is closed: that is
+ * what it says before anything happens.
+ */
+const textOf = async (res: Response): Promise<string> => {
+  const stream = res.headers.get("content-type")?.includes("text/event-stream");
+  if (!stream || !res.body) return res.text();
+  const reader = res.body.getReader();
+  try {
+    const { value } = await reader.read();
+    return new TextDecoder().decode(value);
+  } finally {
+    await reader.cancel();
+  }
+};
+
 describe.skipIf(!PROOF_URL)("no GET returns a stored value (V-12)", () => {
   beforeAll(async () => {
     process.env.DATABASE_URL = PROOF_URL;
@@ -284,8 +311,8 @@ describe.skipIf(!PROOF_URL)("no GET returns a stored value (V-12)", () => {
     process.env.CREDENTIAL_PEPPER_SECRET ??=
       "pg-proof-credential-pepper-0123456789ab";
     process.env.GATEWAY_INTERNAL_SECRET = GATEWAY_SECRET;
-    // The container config route answers only when it has a CA to hand out.
-    process.env.GATEWAY_CA_CERT = "wo-proof-ca";
+    // The routes for the gateway's certificates answer only when there is one.
+    process.env.GATEWAY_CA_CERT = OLD_CA;
     // The egress feed answers only when a list is set (a documentation address).
     process.env.EGRESS_IPV4_ADDRESSES = "192.0.2.1";
     process.env.OAUTH_STATE_SECRET = known("oauthstate");
@@ -827,27 +854,42 @@ describe.skipIf(!PROOF_URL)("no GET returns a stored value (V-12)", () => {
             ],
           });
         }
-        if (!/\/(v1|internal)\/approvals\/pending/.test(String(input))) {
-          return realFetch(input, init);
+        const approvalDoor =
+          /\/(?:v1|internal)\/approvals\/(pending|session|[^/?]+\/outcome)\?/.exec(
+            String(input),
+          );
+        if (!approvalDoor) return realFetch(input, init);
+        // The call as the gateway holds it, for whoever the door is asked
+        // about: a person's list names the seeded session, a session's own
+        // doors name that session.
+        const held = {
+          id: HELD_REQUEST,
+          workspaceId: WS,
+          method: "POST",
+          host: "api.example.com",
+          path: "/things",
+          headers: { cookie: VALUES.connectionToken },
+          bodyPreview: VALUES.workspaceSecret,
+          rawBody: { text: VALUES.orgSecret, truncated: false },
+          summary: { action: "Make a thing", details: [] },
+          session: {
+            id:
+              new URL(String(input)).searchParams.get("sessionId") ??
+              SEEDED_SESSION,
+            name: SEEDED_SESSION,
+          },
+        };
+        if (approvalDoor[1] === "pending" || approvalDoor[1] === "session") {
+          return Response.json({ requests: [held] });
         }
-        return new Response(
-          JSON.stringify({
-            requests: [
-              {
-                id: HELD_REQUEST,
-                workspaceId: WS,
-                method: "POST",
-                host: "api.example.com",
-                path: "/things",
-                headers: { cookie: VALUES.connectionToken },
-                bodyPreview: VALUES.workspaceSecret,
-                rawBody: { text: VALUES.orgSecret, truncated: false },
-                summary: { action: "Make a thing", details: [] },
-                session: { id: SEEDED_SESSION, name: SEEDED_SESSION },
-              },
-            ],
-          }),
-        );
+        return Response.json({
+          ...held,
+          state: "waiting",
+          createdAt: "2026-01-01T00:00:00Z",
+          expiresAt: "2026-01-01T00:15:00Z",
+          answer: null,
+          readAgain: false,
+        });
       });
 
     // An agent session on the seeded vault with every service of it. Its
@@ -912,7 +954,7 @@ describe.skipIf(!PROOF_URL)("no GET returns a stored value (V-12)", () => {
           failed.push(`${path} (${res.status})`);
         }
         // The answer's headers count too (a redirect's Location).
-        const body = [await res.text(), ...res.headers.values()].join("\n");
+        const body = [await textOf(res), ...res.headers.values()].join("\n");
         const leak = leakIn(body);
         if (leak) leaks.push(`${path} (${res.status}) holds "${leak}"`);
         for (const [name, slices] of Object.entries(credentials)) {
@@ -975,8 +1017,16 @@ describe.skipIf(!PROOF_URL)("no GET returns a stored value (V-12)", () => {
       [`/v2/approvals?vault=${WS}`, asOrganization, HELD_REQUEST],
       // A session's own reads carry its vault and the rows it was given.
       ["/v2/agent-sessions/me", asSession, WS],
+      ["/v2/agent-sessions/me/gateway-ca", asSession, "BEGIN CERTIFICATE"],
       ["/v2/agent-sessions/me/services", asSession, SECRET_WS],
       ["/v2/agent-sessions/me/services", asSession, CONN],
+      // Its own waiting call, listed and read alone.
+      ["/v2/agent-sessions/me/approvals", asSession, HELD_REQUEST],
+      [
+        `/v2/agent-sessions/me/approvals/${HELD_REQUEST}`,
+        asSession,
+        HELD_REQUEST,
+      ],
       [`/v2/agent-sessions/${sessionId}`, asOrganization, SECRET_WS],
       ["/v2/agent-sessions", asOrganization, sessionId],
       // The sign-up's own read carries the name it gave its machine.

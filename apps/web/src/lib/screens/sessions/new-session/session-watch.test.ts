@@ -19,6 +19,7 @@ const startedBy = (
   identity: kind
     ? { id: "i1", name: "x", kind, paused: false, deleted: false }
     : null,
+  mcpApp: null,
 });
 
 const row = (

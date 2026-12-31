@@ -8,6 +8,7 @@
 
 mod provider;
 pub mod public;
+pub mod rotation;
 
 pub use provider::install_crypto_provider;
 
@@ -22,10 +23,13 @@ use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
     KeyUsagePurpose, PKCS_ECDSA_P256_SHA256,
 };
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use rustls::ServerConfig;
+use rustls::client::danger::ServerCertVerifier;
+use rustls::client::WebPkiServerVerifier;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+use rustls::{CertificateError, RootCertStore, ServerConfig};
 use time::OffsetDateTime;
 use tokio::fs;
+use tokio::io::AsyncWriteExt;
 use tracing::info;
 
 /// CA certificate validity: 10 years.
@@ -101,7 +105,8 @@ impl CertificateAuthority {
         ) {
             if !key_pem.is_empty() && !cert_pem.is_empty() {
                 info!("loading CA from environment variables");
-                return Self::load_from_pem(&key_pem, &cert_pem);
+                return Self::from_pem(&key_pem, &cert_pem)
+                    .context("loading the CA from GATEWAY_CA_KEY and GATEWAY_CA_CERT");
             }
         }
 
@@ -112,7 +117,9 @@ impl CertificateAuthority {
 
         if key_path.exists() && cert_path.exists() {
             info!(key = %key_path.display(), cert = %cert_path.display(), "loading existing CA");
-            Self::load_from_disk(&key_path, &cert_path).await
+            let pair = rotation::DiskStore::new(data_dir).running().await?;
+            Self::from_pem(&pair.key, &pair.cert)
+                .with_context(|| format!("loading the CA from {}", gateway_dir.display()))
         } else {
             info!(dir = %gateway_dir.display(), "generating new CA");
             fs::create_dir_all(&gateway_dir)
@@ -174,29 +181,49 @@ impl CertificateAuthority {
         der_to_pem(self.ca_cert_der.as_ref())
     }
 
-    /// Load CA from PEM strings (key + certificate).
-    /// Used when CA is provided via environment variables (cloud mode).
-    fn load_from_pem(key_pem: &str, cert_pem: &str) -> Result<Self> {
-        let key_pem = key_pem.trim();
-        let cert_pem = cert_pem.trim();
-        let ca_key = KeyPair::from_pem(key_pem).context("parsing CA private key from env var")?;
+    /// The SHA-256 of the certificate sent after every leaf, in hex: which
+    /// CA this gateway signs with.
+    pub fn fingerprint(&self) -> String {
+        hex::encode(ring::digest::digest(
+            &ring::digest::SHA256,
+            &self.ca_cert_der,
+        ))
+    }
 
-        let mut reader = cert_pem.as_bytes();
-        let ca_cert_der = rustls_pemfile::certs(&mut reader)
+    /// When the certificate sent after every leaf stops being valid.
+    pub fn not_after(&self) -> Result<OffsetDateTime> {
+        not_after(&self.ca_cert_der)
+    }
+
+    /// Load a CA from its key and its certificate list, both PEM.
+    ///
+    /// The first certificate is the one sent after every leaf, so it must
+    /// hold the signing key: a list in the wrong order, or a key without its
+    /// certificate, is an error here rather than a gateway every client
+    /// refuses. The rest of the list is for the API, which hands it to agents
+    /// (see [`rotation`]).
+    ///
+    /// rcgen signs with a `Certificate` as the issuer, and only makes one by
+    /// signing it. So the issuer is made again from the same key and params:
+    /// its name and key identifier are those of the CA the gateway minted.
+    fn from_pem(key_pem: &str, cert_pem: &str) -> Result<Self> {
+        let ca_key = KeyPair::from_pem(key_pem.trim()).context("parsing CA private key")?;
+        let ca_cert_der = certificates(cert_pem)?
+            .into_iter()
             .next()
-            .context("no certificate found in GATEWAY_CA_CERT env var")?
-            .context("parsing CA certificate PEM from env var")?;
-
+            .context("no certificate found")?;
         let ca_cert = Self::build_ca_params()
             .self_signed(&ca_key)
             .context("re-creating CA certificate for signing")?;
-
-        Ok(Self {
+        let ca = Self {
             ca_cert,
             ca_key,
             ca_cert_der,
             leaf_cache: DashMap::new(),
-        })
+        };
+        ca.ensure_signs_for(&ca.ca_cert_der)
+            .context("the first certificate does not belong to the CA key")?;
+        Ok(ca)
     }
 
     // ── Private ──────────────────────────────────────────────────────────
@@ -224,7 +251,7 @@ impl CertificateAuthority {
     /// secret store (the Helm chart's Secret, Secrets Manager) mint it once
     /// with this and hand the two files back through
     /// `GATEWAY_CA_KEY`/`GATEWAY_CA_CERT`. Minted by THIS binary rather than
-    /// by openssl on purpose: `load_from_pem` re-self-signs the CA with
+    /// by openssl on purpose: `from_pem` re-self-signs the CA with
     /// rcgen's own key-identifier method, so a CA whose SubjectKeyIdentifier
     /// was computed differently issues leaves whose AuthorityKeyIdentifier
     /// never matches, and every TLS client rejects the chain. Only a CA rcgen
@@ -259,20 +286,8 @@ impl CertificateAuthority {
 
         let ca_cert_der = ca_cert.der().clone();
 
-        let key_pem = ca_key.serialize_pem();
-        fs::write(key_path, key_pem.as_bytes())
-            .await
-            .context("writing CA private key")?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600)).ok();
-        }
-
-        let cert_pem = der_to_pem(ca_cert_der.as_ref());
-        fs::write(cert_path, cert_pem.as_bytes())
-            .await
-            .context("writing CA certificate")?;
+        write_file(key_path, &ca_key.serialize_pem(), 0o600).await?;
+        write_file(cert_path, &der_to_pem(&ca_cert_der), 0o644).await?;
 
         info!(
             cn = LOCAL_CA_CN,
@@ -289,44 +304,17 @@ impl CertificateAuthority {
         })
     }
 
-    /// Load an existing CA from PEM files on disk.
-    ///
-    /// rcgen's `signed_by()` requires a `Certificate` reference as the issuer.
-    /// Since `Certificate` can only be created via `self_signed()` / `signed_by()`,
-    /// we re-create it by self-signing with the same key and params. The issuer DN
-    /// in leaf certs will match the original CA cert because the params are identical.
-    /// The original CA cert DER (from disk) is used in leaf cert chains and for
-    /// the public PEM download.
-    async fn load_from_disk(key_path: &Path, cert_path: &Path) -> Result<Self> {
-        let key_pem = fs::read_to_string(key_path)
-            .await
-            .context("reading CA private key")?;
-        let ca_key = KeyPair::from_pem(&key_pem).context("parsing CA private key")?;
-
-        // Load original certificate DER (used in cert chains + PEM download)
-        let cert_pem = fs::read_to_string(cert_path)
-            .await
-            .context("reading CA certificate")?;
-        let mut reader = cert_pem.as_bytes();
-        let ca_cert_der = rustls_pemfile::certs(&mut reader)
-            .next()
-            .context("no certificate found in PEM file")?
-            .context("parsing CA certificate PEM")?;
-
-        // Re-create a Certificate for use as issuer in signed_by().
-        // Same key + same DN = leaf certs will chain correctly to the original CA.
-        let ca_cert = Self::build_ca_params()
-            .self_signed(&ca_key)
-            .context("re-creating CA certificate for signing")?;
-
-        info!("loaded existing CA certificate");
-
-        Ok(Self {
-            ca_cert,
-            ca_key,
-            ca_cert_der,
-            leaf_cache: DashMap::new(),
-        })
+    /// Check that a client which trusts only `certificate` accepts what this
+    /// CA signs, with the verifier such a client would run.
+    fn ensure_signs_for(&self, certificate: &CertificateDer<'_>) -> Result<()> {
+        const NAME: &str = "gateway.invalid";
+        let key =
+            KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).context("generating leaf key pair")?;
+        let leaf = Self::leaf_params(NAME)?
+            .signed_by(&key, &self.ca_cert, &self.ca_key)
+            .context("signing leaf certificate")?;
+        verify(leaf.der(), certificate, NAME, UnixTime::now())?;
+        Ok(())
     }
 
     /// Build leaf certificate params for a hostname.
@@ -458,6 +446,78 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyServerCert {
             SignatureScheme::ED25519,
             SignatureScheme::ED448,
         ]
+    }
+}
+
+/// Replace a file in one step, so a reader sees the old text or the new, and
+/// a private one is never readable by others.
+async fn write_file(path: &Path, text: &str, mode: u32) -> Result<()> {
+    let mut new = path.as_os_str().to_owned();
+    new.push(".new");
+    let write = async {
+        match fs::remove_file(&new).await {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(mode);
+        #[cfg(not(unix))]
+        let _ = mode;
+        let mut file = options.open(&new).await?;
+        file.write_all(text.as_bytes()).await?;
+        file.sync_all().await?;
+        fs::rename(&new, path).await
+    };
+    write
+        .await
+        .with_context(|| format!("writing {}", path.display()))
+}
+
+/// Every certificate of a PEM list, in order.
+fn certificates(pem: &str) -> Result<Vec<CertificateDer<'static>>> {
+    rustls_pemfile::certs(&mut pem.as_bytes())
+        .collect::<std::io::Result<_>>()
+        .context("parsing CA certificate PEM")
+}
+
+/// Verify `leaf` for `name` at `now`, trusting `root` alone.
+fn verify(
+    leaf: &CertificateDer<'_>,
+    root: &CertificateDer<'_>,
+    name: &'static str,
+    now: UnixTime,
+) -> Result<(), rustls::Error> {
+    let mut roots = RootCertStore::empty();
+    roots.add(root.clone().into_owned())?;
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+        .build()
+        .map_err(|e| rustls::Error::General(e.to_string()))?
+        .verify_server_cert(
+            leaf,
+            &[],
+            &ServerName::try_from(name).expect("a name"),
+            &[],
+            now,
+        )
+        .map(|_| ())
+}
+
+/// When a certificate stops being valid. Nothing in the tree reads a
+/// certificate's dates directly, but the verifier names the end date when it
+/// refuses an expired one, and at the end of time every certificate is.
+fn not_after(certificate: &CertificateDer<'_>) -> Result<OffsetDateTime> {
+    let end_of_time = UnixTime::since_unix_epoch(Duration::from_secs(u64::MAX));
+    match verify(certificate, certificate, "gateway.invalid", end_of_time) {
+        Err(rustls::Error::InvalidCertificate(CertificateError::ExpiredContext {
+            not_after,
+            ..
+        })) => Ok(OffsetDateTime::from_unix_timestamp(
+            not_after.as_secs().try_into()?,
+        )?),
+        other => anyhow::bail!("could not read the certificate's end date: {other:?}"),
     }
 }
 
@@ -653,7 +713,7 @@ mod tests {
     /// takes) and issues leaves a real TLS client verifies against the minted
     /// certificate. Checked with rustls's own webpki verifier, exactly what
     /// curl/node do at the proxy. An externally minted CA (openssl) passes the
-    /// load and FAILS this verify, because `load_from_pem` re-self-signs with
+    /// load and FAILS this verify, because `from_pem` re-self-signs with
     /// rcgen's key-identifier method, which is why the chart mints through
     /// the gateway binary.
     #[tokio::test]
@@ -670,7 +730,7 @@ mod tests {
         assert!(key_pem.starts_with("-----BEGIN PRIVATE KEY-----"));
         assert!(cert_pem.starts_with("-----BEGIN CERTIFICATE-----"));
 
-        let ca = CertificateAuthority::load_from_pem(&key_pem, &cert_pem).expect("load pair");
+        let ca = CertificateAuthority::from_pem(&key_pem, &cert_pem).expect("load pair");
         assert_eq!(ca.ca_cert_pem(), cert_pem);
 
         let leaf_der = ca.sign_leaf_der("chain.example.com").expect("sign leaf");
@@ -694,6 +754,33 @@ mod tests {
                 rustls::pki_types::UnixTime::now(),
             )
             .expect("a leaf signed by the loaded CA chains to the minted certificate");
+    }
+
+    /// A list in the wrong order, or a key without its certificate, stops the
+    /// boot: the gateway would sign what no client accepts.
+    #[test]
+    fn a_key_that_is_not_the_first_certificates_is_refused() {
+        let (ours, other) = (test_ca(), test_ca());
+        let key = ours.ca_key.serialize_pem();
+        let (cert, other_cert) = (ours.ca_cert_pem(), other.ca_cert_pem());
+
+        assert!(CertificateAuthority::from_pem(&key, &format!("{cert}{other_cert}")).is_ok());
+        for wrong in [format!("{other_cert}{cert}"), other_cert] {
+            let error = CertificateAuthority::from_pem(&key, &wrong)
+                .err()
+                .expect("a mismatch is refused");
+            assert_eq!(
+                error.to_string(),
+                "the first certificate does not belong to the CA key"
+            );
+        }
+        assert!(CertificateAuthority::from_pem(&key, "").is_err());
+    }
+
+    #[test]
+    fn a_ca_ends_ten_years_after_it_was_minted() {
+        let left = test_ca().not_after().expect("end date") - OffsetDateTime::now_utc();
+        assert_eq!(left.whole_days(), CA_VALIDITY_DAYS - 1);
     }
 
     #[tokio::test]

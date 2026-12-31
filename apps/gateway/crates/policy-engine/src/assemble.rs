@@ -47,7 +47,10 @@ fn decode_targets(
         .map(|r| match r.kind.as_str() {
             "network" => Target::Network {
                 host_pattern: r.host_pattern.clone().unwrap_or_default(),
-                path_pattern: r.path_pattern.clone(),
+                path_pattern: r
+                    .path_pattern
+                    .as_deref()
+                    .map(|p| inject::settled_path::settled(p).into_owned()),
                 method: r.method.clone(),
             },
             "app" => match &r.app_provider {

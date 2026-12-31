@@ -2,11 +2,8 @@ import { describe, expect } from "vitest";
 
 import { startForwardProxy } from "../src/forward-proxy.js";
 import { GATEWAY_APP_URL } from "../src/gateway.js";
-import {
-  stringFields,
-  throughProxy,
-  type ProxyResponse,
-} from "../src/proxy.js";
+import type { HttpResponse } from "../src/http.js";
+import { stringFields, throughProxy } from "../src/proxy.js";
 import { scenario, type Cx } from "../src/scenario.js";
 import type { WorldSpec } from "../src/fixtures.js";
 
@@ -37,8 +34,8 @@ const requestThroughProvider = async (
   world: WorldSpec,
   url: string,
 ): Promise<{
-  res: ProxyResponse;
-  /** The answer's string fields. Absence is read on `res.json()`: a
+  res: HttpResponse;
+  /** The answer's string fields. Absence is read on `res.gatewayAnswer()`: a
    * field that came back as another type is not absent. */
   body: ReturnType<typeof stringFields>;
   upstreamCalls: number;
@@ -61,7 +58,7 @@ const requestThroughProvider = async (
     });
     return {
       res,
-      body: stringFields(res.json()),
+      body: stringFields(res.gatewayAnswer()),
       upstreamCalls: proxy.requests().length,
       authorization: proxy.requests()[0]?.header("authorization"),
     };
@@ -156,7 +153,7 @@ describe("a connected app the session does not list", () => {
       );
 
       expect(body.error).toBe("no_service");
-      expect(res.json()).not.toHaveProperty("service_id");
+      expect(res.gatewayAnswer()).not.toHaveProperty("service_id");
       const link = new URL(body.url ?? "");
       expect(link.pathname).toBe(`/v/${cx.ids.vault}`);
       expect(link.searchParams.get("add")).toBe("resend");
@@ -176,7 +173,7 @@ describe("a connected app the session does not list", () => {
       );
 
       expect(body.error).toBe("no_service");
-      expect(res.json()).not.toHaveProperty("service_id");
+      expect(res.gatewayAnswer()).not.toHaveProperty("service_id");
       const link = new URL(body.url ?? "");
       expect(link.searchParams.get("add")).toBe("gmail");
     },

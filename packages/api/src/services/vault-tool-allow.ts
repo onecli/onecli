@@ -1,4 +1,5 @@
 import type { Prisma } from "@onecli/db";
+import { permissionWriteOf } from "../lib/permission-levels";
 import { getRuleActionGate } from "../providers";
 import { getServiceLinkHooks } from "../providers/hooks/service-link-hooks";
 import { inTx } from "./audit-service";
@@ -7,12 +8,13 @@ import {
   assertPermissionWrite,
   deleteServicePermissionsInTx,
   loadVaultPermissionRules,
+  permissionRowsOf,
   servicePermissionsFrom,
   toolsWithOwnRow,
+  writeAsks,
   writeServicePermissionsInTx,
 } from "./permission-service";
 import type {
-  PermissionLevel,
   PermissionRuleRow,
   PermissionService,
   PermissionWrite,
@@ -90,17 +92,22 @@ const requireVaultAppService = async (
 };
 
 /**
- * The stored form of what a service's permissions read as: the base, and a
- * row for each tool whose level differs from it.
+ * The write that stores what a service's permissions read as.
+ *
+ * A service that takes one level (`otherSplit` false) is written with one,
+ * whatever rows from before vaults hold: the service's own, which is the
+ * stricter of the two. So the write is never refused for holding two, and
+ * never looser than what was stored.
  */
-const writeOf = (permissions: ServicePermissions): PermissionWrite => ({
-  service: permissions.service,
-  tools: permissions.tools.flatMap((t) =>
-    t.level !== null && t.level !== permissions.service
-      ? [{ tool: t.tool, level: t.level }]
-      : [],
-  ),
-});
+export const writeOf = (permissions: ServicePermissions): PermissionWrite => {
+  const { service, otherSplit, tools } = permissions;
+  return permissionWriteOf({
+    service,
+    otherReads: otherSplit ? permissions.otherReads : service,
+    otherWrites: otherSplit ? permissions.otherWrites : service,
+    tools,
+  });
+};
 
 /**
  * What a write would read back as, through the reader the gateway mirrors.
@@ -109,27 +116,30 @@ const writeOf = (permissions: ServicePermissions): PermissionWrite => ({
 const readingOf = (
   service: PermissionService,
   write: PermissionWrite,
-): ServicePermissions => {
-  const row = (level: PermissionLevel, tools: string[]): PermissionRuleRow => ({
-    action: level === "never" ? "block" : "allow",
-    requireApproval: level === "ask",
-    targets: [
-      {
-        kind: "connection",
-        secretId: null,
-        appConnectionId: service.id,
-        appTools: tools,
-      },
-    ],
-  });
-  return servicePermissionsFrom(service, [
-    ...write.tools.map((t) => row(t.level, [t.tool])),
-    ...(write.service === null ? [] : [row(write.service, [])]),
-  ]);
-};
+): ServicePermissions =>
+  servicePermissionsFrom(
+    service,
+    permissionRowsOf(service, write).map(
+      (row): PermissionRuleRow => ({
+        action: row.level === "never" ? "block" : "allow",
+        requireApproval: row.level === "ask",
+        targets: [
+          {
+            kind: "connection",
+            secretId: null,
+            appConnectionId: service.id,
+            appTools: row.tools,
+            method: row.method,
+          },
+        ],
+      }),
+    ),
+  );
 
 const sameReading = (a: ServicePermissions, b: ServicePermissions): boolean =>
   a.service === b.service &&
+  a.otherReads === b.otherReads &&
+  a.otherWrites === b.otherWrites &&
   a.tools.length === b.tools.length &&
   a.tools.every(
     (t, i) => t.tool === b.tools[i]?.tool && t.level === b.tools[i]?.level,
@@ -189,7 +199,9 @@ export const allowToolsOnVault = (
           )
         : [];
     const write: PermissionWrite = {
-      service: current.service,
+      // The levels for other reads and other writes stay as they are: the
+      // click moves tools only.
+      ...current,
       tools: [
         ...current.tools.filter((t) => !flip.has(t.tool)),
         ...stillAsk,
@@ -202,7 +214,7 @@ export const allowToolsOnVault = (
     if (sameReading(permissions, readingOf(service, write))) {
       return { changed: false };
     }
-    if (write.service === "ask" || write.tools.some((t) => t.level === "ask")) {
+    if (writeAsks(write)) {
       await getRuleActionGate().assertAllowed(
         base(scope),
         gatedActions({ requireApproval: true }),

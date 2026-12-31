@@ -7,8 +7,8 @@
 
 import { randomBytes } from "node:crypto";
 
-import { resolveEnv } from "../lib/env-file.mjs";
-import { ensureSecrets } from "../lib/secrets.mjs";
+import { describeQuotes, resolveEnv } from "../lib/env-file.mjs";
+import { ensureSecrets, SECRET_KEYS } from "../lib/secrets.mjs";
 import {
   databaseVolumeExists,
   detectBindHost,
@@ -24,6 +24,38 @@ import {
   WILDCARD_HOSTS,
 } from "./hosts.mjs";
 import { log } from "./ui.mjs";
+
+/**
+ * The settings setup creates, replaces or prints. Each fits on one line, so
+ * when one spans lines, or sits inside another value, a quote was left open:
+ * setup would create secrets the file already has, or print them as part of
+ * an address.
+ */
+const ONE_LINE_SETTINGS = [
+  ...SECRET_KEYS,
+  "POSTGRES_PASSWORD",
+  "ONECLI_EXTERNAL_URL",
+  "APP_URL",
+  "ONECLI_BIND_HOST",
+  "ONECLI_AGENT_PROXY_ADDRESS",
+  "ONECLI_APP_PORT",
+  "ONECLI_API_PORT",
+  "ONECLI_GATEWAY_PORT",
+  "ONECLI_SETUP_MODE",
+];
+
+/** Stop on a quote left open in the file, before anything reads its values. */
+export const refuseOpenQuotes = (envFile) => {
+  const open = [
+    ...envFile.unclosedQuotes(),
+    ...envFile.swallowingQuotes(ONE_LINE_SETTINGS),
+  ];
+  if (!open.length) return;
+  throw new SetupError(
+    `docker/.env has a quote that is not closed on its own line: ${describeQuotes(open)}. Nothing was changed.`,
+    ["Close or remove the quote there, then re-run pnpm run setup"],
+  );
+};
 
 /**
  * The host agents are given for the gateway, or undefined to keep the

@@ -10,7 +10,13 @@ import {
   secretToService,
 } from "./service-service";
 
-const NO_PERMS = { service: null, tools: [] };
+const NO_PERMS = {
+  service: null,
+  otherReads: null,
+  otherWrites: null,
+  otherSplit: false,
+  tools: [],
+};
 
 /** A key row as `secretSelect` reads it: a pasted value unless overridden. */
 const keyRow = (
@@ -54,7 +60,17 @@ describe("service mapping", () => {
       app: "anthropic",
       hosts: ["api.anthropic.com"],
       state: "ready",
-      permissionSummary: { service: null, allow: 0, ask: 0, never: 0 },
+      permissionSummary: {
+        service: null,
+        otherReads: null,
+        otherWrites: null,
+        exhaustive: false,
+        allow: 0,
+        ask: 0,
+        never: 0,
+        read: { allow: 0, ask: 0, never: 0 },
+        write: { allow: 0, ask: 0, never: 0 },
+      },
       allowPlainHttp: false,
       createdAt: new Date("2026-01-01T00:00:00Z"),
       rotatedAt: new Date("2026-03-01T00:00:00Z"),
@@ -150,6 +166,12 @@ describe("service mapping", () => {
     expect(
       connectionToService({ ...row, label: "octo" }, "v1", NO_PERMS).name,
     ).toBe("octo");
+    // Only a database's tools are every request it can make.
+    expect(service.permissionSummary.exhaustive).toBe(false);
+    expect(
+      connectionToService({ ...row, provider: "postgres" }, "v1", NO_PERMS)
+        .permissionSummary.exhaustive,
+    ).toBe(true);
   });
 
   it("reads a connection's state from its status and sign-in", () => {

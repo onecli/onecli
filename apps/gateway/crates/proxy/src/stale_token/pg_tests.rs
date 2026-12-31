@@ -452,6 +452,7 @@ async fn gateway(
                     &ctx,
                     &approvals,
                     &engine,
+                    crate::kept::from_a_tunnel(&host),
                 )
                 .await
             }

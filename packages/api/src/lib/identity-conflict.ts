@@ -1,10 +1,14 @@
+import type { Prisma } from "@onecli/db";
 import {
   AUDIT_ACTIONS,
   AUDIT_RESOURCES,
   AUDIT_STATUS,
-  recordAuditEvent,
+  writeAuditRowOrThrow,
 } from "../services/audit-service";
-import type { ExistingIdentity } from "../routes/auth-session";
+import type {
+  IdentityDecision,
+  RowIdentityDecision,
+} from "../services/user-identity-service";
 import type { SessionUser } from "../providers/types";
 import type { EmailVouch } from "../hooks";
 
@@ -45,36 +49,77 @@ export const sessionProvesEmail = async (
   (emailVouch !== null && (await emailVouch(session)));
 
 /**
- * Identity-linking policy: a session may re-point an existing user's
- * `externalAuthId` only when it PROVED ownership of the email
- * (`sessionProvesEmail`).
+ * Whether the account's sign-in identity changed after this session signed in.
+ * After a merge or a relink, a token minted earlier (for example a deleted
+ * duplicate profile's ID token, valid up to 1h) must not re-point the account
+ * back: the newest sign-in owns it. This function is the only writer of
+ * successful AUTH audit rows, and it writes each in the transaction of its
+ * re-point, so a re-point always leaves one. No metadata filter is needed.
+ */
+const signedInBeforeIdentityChange = async (
+  tx: Prisma.TransactionClient,
+  userId: string,
+  authenticatedAt: Date,
+): Promise<boolean> =>
+  (await tx.auditLog.findFirst({
+    where: {
+      userId,
+      resource: AUDIT_RESOURCES.AUTH,
+      status: AUDIT_STATUS.SUCCESS,
+      createdAt: { gt: authenticatedAt },
+    },
+    select: { id: true },
+  })) !== null;
+
+/**
+ * Identity-linking policy (an `IdentityDecider`): a session may re-point an
+ * existing user's `externalAuthId` only when it PROVED ownership of the email
+ * (`sessionProvesEmail`) and signed in after the account's last identity
+ * change. Sessions with no `authenticatedAt` (self-host, other providers)
+ * skip the second check.
  *
- * Everything else is rejected. Both outcomes are audited (the sub values are
- * identifiers, kept for forensics): this is the guard that turns "any IdP
- * asserting your email" from a silent account takeover into a 409.
+ * The email proof depends on the session alone, so it is read before the
+ * row is locked (the build's proof may read the database). The stale check
+ * reads the row's audit, so it runs on the locked row.
+ *
+ * Everything else is rejected. Both outcomes are audited in `tx`, fail
+ * closed (the sub values are identifiers, kept for forensics): a link
+ * commits only with its row, which the next decision's stale check reads.
+ * This is the guard that turns "any IdP asserting your email" from a silent
+ * account takeover into a 409.
  */
 export const resolveIdentityConflict = async (
-  existing: ExistingIdentity,
   session: SessionUser,
-): Promise<"link" | "reject"> => {
-  const emailProven = await sessionProvesEmail(session);
-  const decision: "link" | "reject" = emailProven ? "link" : "reject";
+): Promise<RowIdentityDecision> => {
+  const provesEmail = await sessionProvesEmail(session);
+  return async (existing, tx) => {
+    const stale =
+      session.authenticatedAt != null &&
+      (await signedInBeforeIdentityChange(
+        tx,
+        existing.id,
+        session.authenticatedAt,
+      ));
+    const decision: IdentityDecision =
+      !stale && provesEmail ? "link" : "reject";
 
-  await recordAuditEvent({
-    userId: existing.id,
-    userEmail: existing.email,
-    action: AUDIT_ACTIONS.UPDATE,
-    resource: AUDIT_RESOURCES.AUTH,
-    status: decision === "link" ? AUDIT_STATUS.SUCCESS : AUDIT_STATUS.FAILURE,
-    metadata: {
-      decision,
-      federatedProvider: session.federatedProvider ?? null,
-      identityProviders: session.identityProviders ?? null,
-      emailVerified: session.emailVerified ?? null,
-      sessionSub: session.id,
-      previousExternalAuthId: existing.externalAuthId,
-    },
-  });
+    await writeAuditRowOrThrow(tx, {
+      userId: existing.id,
+      userEmail: existing.email,
+      action: AUDIT_ACTIONS.UPDATE,
+      resource: AUDIT_RESOURCES.AUTH,
+      status: decision === "link" ? AUDIT_STATUS.SUCCESS : AUDIT_STATUS.FAILURE,
+      metadata: {
+        decision,
+        federatedProvider: session.federatedProvider ?? null,
+        identityProviders: session.identityProviders ?? null,
+        emailVerified: session.emailVerified ?? null,
+        sessionSub: session.id,
+        previousExternalAuthId: existing.externalAuthId,
+        ...(stale ? { reason: "signed-in-before-identity-change" } : {}),
+      },
+    });
 
-  return decision;
+    return decision;
+  };
 };

@@ -163,6 +163,38 @@ describe("next.config.js rewrites guard", () => {
         .rewrites,
     ).toBeTypeOf("function");
   });
+
+  // The dev proxy's hand list of the api's paths, held to the one definition
+  // (`api-surface.ts`): a new api prefix must be proxied in dev too.
+  it("proxies every path of the api to the api in development", async () => {
+    const {
+      API_SURFACE_PREFIXES,
+      OAUTH_AUTHORIZATION_SERVER_PATH,
+      OAUTH_PROTECTED_RESOURCE_PREFIX,
+    } = await import("@onecli/api/lib/api-surface");
+    const { BETTER_AUTH_BASE_PATH } =
+      await import("@onecli/api/lib/better-auth-contract");
+    vi.stubEnv("INTERNAL_API_URL", "http://api.test");
+    const { rewrites } = await loadConfig({}, "development");
+    const answer = await rewrites?.();
+    const afterFiles =
+      !answer || Array.isArray(answer) ? [] : (answer.afterFiles ?? []);
+    const toApi = afterFiles
+      .filter((rule) => rule.destination.startsWith("http://api.test/"))
+      .map((rule) => rule.source);
+
+    expect(API_SURFACE_PREFIXES).toContain("/mcp");
+    expect(toApi.sort()).toEqual(
+      [
+        ...[
+          ...API_SURFACE_PREFIXES,
+          BETTER_AUTH_BASE_PATH,
+          OAUTH_PROTECTED_RESOURCE_PREFIX,
+        ].map((prefix) => `${prefix}/:path*`),
+        OAUTH_AUTHORIZATION_SERVER_PATH,
+      ].sort(),
+    );
+  });
 });
 
 describe("next.config.js reads the build setting like the shared parser", () => {

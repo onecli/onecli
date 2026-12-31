@@ -46,7 +46,7 @@ const appVersion = resolveAppVersion();
 // under the dev server, so production builds bake no rewrites at all.
 const isDev = process.env.NODE_ENV === "development";
 
-// Where the dev server proxies `/v1`, `/v2`, better-auth and the gateway to. These are
+// Where the dev server proxies the api's paths and the gateway to. These are
 // the services' addresses on the local network — deliberately NOT the public
 // `API_URL`/`GATEWAY_API_URL`: a dev who points those at a tunnel would send
 // the proxy hop back out through the tunnel it came from (web → tunnel → web,
@@ -57,6 +57,19 @@ const devApiUrl = (
 const devGatewayUrl = (
   process.env.GATEWAY_INTERNAL_URL ?? "http://localhost:10255"
 ).replace(/\/+$/, "");
+
+// The api's paths the dev server proxies, as rewrite sources: its prefixes
+// and its two well-known OAuth paths (packages/api/src/lib/api-surface.ts),
+// and better-auth's `/auth`. Next loads this file with plain Node, so it
+// cannot import that .ts module. next-config-bake.test.ts pins the two equal.
+const DEV_API_SOURCES = [
+  "/v1/:path*",
+  "/v2/:path*",
+  "/mcp/:path*",
+  "/auth/:path*",
+  "/.well-known/oauth-authorization-server",
+  "/.well-known/oauth-protected-resource/:path*",
+];
 
 /** @type {import('next').NextConfig} */
 const nextConfig = {
@@ -144,9 +157,10 @@ const nextConfig = {
     ? undefined
     : async () => ({
         afterFiles: [
-          { source: "/v1/:path*", destination: `${devApiUrl}/v1/:path*` },
-          { source: "/v2/:path*", destination: `${devApiUrl}/v2/:path*` },
-          { source: "/auth/:path*", destination: `${devApiUrl}/auth/:path*` },
+          ...DEV_API_SOURCES.map((source) => ({
+            source,
+            destination: `${devApiUrl}${source}`,
+          })),
           { source: "/gw/:path*", destination: `${devGatewayUrl}/:path*` },
         ],
       }),

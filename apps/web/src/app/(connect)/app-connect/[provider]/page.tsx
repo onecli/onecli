@@ -17,6 +17,9 @@ interface Props {
     /** The freshly-created connection (the callback's success redirect) —
      * distinct from `connectionId`, which means "re-authenticate". */
     connected?: string;
+    /** `api_key`: the connection was made with a pasted key, so an app
+     *  that also signs in opens on its key form. */
+    method?: string;
     /** The vault the connect is for. */
     vaultId?: string;
     orgId?: string;
@@ -48,6 +51,7 @@ export default async function ConnectPage({ params, searchParams }: Props) {
     message,
     connectionId,
     connected,
+    method,
     vaultId,
     orgId,
     settingsOrg,
@@ -132,6 +136,7 @@ export default async function ConnectPage({ params, searchParams }: Props) {
       errorMessage={message}
       connectionId={connectionId}
       connectedId={connected}
+      startWithApiKey={method === "api_key"}
       vaultId={vaultId}
       orgId={orgId}
       settingsOrgId={settingsOrg ?? orgId}

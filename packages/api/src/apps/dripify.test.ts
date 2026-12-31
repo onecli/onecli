@@ -1,8 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { dripify } from "./dripify";
 import { dripifyPermissions } from "./app-permissions/dripify";
-import { hostPatternsOf, methodsOf } from "./app-permissions/types";
-import { hostMatches, pathMatches } from "../lib/path-match";
+import { catalogToolsFor } from "../testing/catalog-tools";
 
 const resolveMetadata =
   dripify.connectionMethod.type === "api_key"
@@ -63,20 +62,7 @@ describe("dripify resolveMetadata", () => {
 // never reaches sending a message, the POST lead lookup is a read, adding
 // leads to a campaign is a write, and the MCP server is reached only by its
 // own tool, on its own path of the web app's host.
-const toolsFor = (method: string, host: string, path: string) =>
-  dripifyPermissions.groups
-    .flatMap((g) => g.tools)
-    .filter((t) => {
-      const methods = methodsOf(t);
-      return (
-        (methods.length === 0 || methods.includes(method)) &&
-        hostPatternsOf(t).some((h) => hostMatches(host, h)) &&
-        [t.pathPattern, ...(t.aliasPatterns ?? [])].some((p) =>
-          pathMatches(path, p),
-        )
-      );
-    })
-    .map((t) => t.id);
+const toolsFor = catalogToolsFor(dripifyPermissions);
 
 describe("dripify permission catalog", () => {
   const API = "api.dripify.com";

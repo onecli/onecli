@@ -17,6 +17,7 @@ import type {
   AgentSessionListQuery,
   AgentSessionSummary,
 } from "@/lib/api/v2-agent-sessions";
+import { aSummary, permissionsAt } from "./service-fixtures";
 
 // The address the screen reads and moves. The router (a real navigation)
 // and the shallow pair (a move in place) are apart: see the stand-in.
@@ -64,7 +65,7 @@ const popup = vi.hoisted(() => ({
   open: vi.fn<
     (
       provider: string,
-      options?: { connectionId?: string; vaultId?: string },
+      options?: { connectionId?: string; vaultId?: string; method?: string },
     ) => Window | null
   >(),
 }));
@@ -120,7 +121,7 @@ const KEY: Service = {
   app: null,
   hosts: ["api.stripe.com"],
   state: "ready",
-  permissionSummary: { service: "allow", allow: 0, ask: 0, never: 0 },
+  permissionSummary: aSummary(),
   allowPlainHttp: false,
   createdAt: "2026-11-02T10:00:00.000Z",
   rotatedAt: "2026-11-02T10:00:00.000Z",
@@ -155,16 +156,15 @@ const CATALOGUE = [
   catalogued("postgres", "PostgreSQL", true),
 ];
 
-const KEY_PERMISSIONS: ServicePermissions = { service: "allow", tools: [] };
-const APP_PERMISSIONS: ServicePermissions = {
-  service: "ask",
+const KEY_PERMISSIONS: ServicePermissions = permissionsAt("allow");
+const APP_PERMISSIONS = permissionsAt("ask", {
   tools: [
     { tool: "list_charges", class: "read", level: "allow" },
     { tool: "get_customer", class: "read", level: "allow" },
     { tool: "create_refund", class: "write", level: "ask" },
     { tool: "delete_customer", class: "write", level: "never" },
   ],
-};
+});
 
 const API_SENTENCE = "A policy rule names this key. Remove it first.";
 const refusal = (status: number) =>
@@ -280,7 +280,7 @@ describe("a service: reading", () => {
     ).toBeInTheDocument();
     expect(servicesApi.get).toHaveBeenCalledWith("svc1");
     expect(screen.getByText("API key")).toBeInTheDocument();
-    expect(screen.getByText("Never sent to agents")).toBeInTheDocument();
+    expect(screen.getByText("Value", { selector: "dt" })).toBeInTheDocument();
     expect(screen.getByText("api.stripe.com")).toBeInTheDocument();
 
     // The vault is read by the id the service gave.
@@ -337,15 +337,38 @@ describe("a service: reading", () => {
     expect(nav.router.push).not.toHaveBeenCalled();
   });
 
-  it("shows an app as a connected app with every host, no value row, and Reconnect in its menu", async () => {
+  it("shows an app that signs in with Configure beside its app, its id, no secret row, and Reconnect in its menu", async () => {
     anApp();
     show("svc2");
     expect(
       await screen.findByRole("heading", { level: 2, name: "Stripe" }),
     ).toBeInTheDocument();
     expect(screen.getByText("Connected app")).toBeInTheDocument();
-    expect(screen.getByText("files.stripe.com")).toBeInTheDocument();
-    expect(screen.queryByText(/Never sent to agents/)).toBeNull();
+    // A sign-in holds no secret a person gave: no row for one, and
+    // Configure is beside the app.
+    expect(screen.queryByText("Secret", { selector: "dt" })).toBeNull();
+    const app = screen.getByText("App", { selector: "dt" })
+      .nextElementSibling as HTMLElement;
+    expect(
+      await within(app).findByRole("button", { name: "Configure" }),
+    ).toBeInTheDocument();
+    // Its id, to copy. The hosts are its app's, the same for everyone.
+    const id = screen.getByText("ID", { selector: "dt" })
+      .nextElementSibling as HTMLElement;
+    expect(id).toHaveTextContent("svc2");
+    expect(
+      within(id).getByRole("button", { name: "Copy the ID" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Works on")).toBeNull();
+    expect(screen.queryByText("files.stripe.com")).toBeNull();
+    expect(screen.queryByText("Value", { selector: "dt" })).toBeNull();
+    // The vault leads the id.
+    expect(screen.getAllByRole("term").map((term) => term.textContent)).toEqual(
+      ["App", "Vault", "Name", "ID", "Added", "Last used"],
+    );
+    expect(
+      screen.getByText("Name", { selector: "dt" }).nextElementSibling,
+    ).toHaveTextContent(/^Stripe$/);
     // Only an app is signed in to again.
     await userEvent.click(screen.getByRole("button", { name: "More" }));
     const menu = within(await screen.findByRole("menu"));
@@ -356,6 +379,8 @@ describe("a service: reading", () => {
 
   /** The value beside a term of the service's facts. */
   const fact = (term: string) => screen.getByText(term).nextElementSibling;
+  /** The app's name on its row, apart from a Configure button beside it. */
+  const appNamed = () => fact("App")?.firstElementChild;
 
   // A service carries the app's id. Its name comes from the apps list.
   it("names an app by its name in the apps list", async () => {
@@ -363,7 +388,7 @@ describe("a service: reading", () => {
     show("svc2");
     await screen.findByRole("heading", { level: 2, name: "Stripe" });
     await waitFor(() =>
-      expect(fact("App")).toHaveTextContent(/^Stripe Payments$/),
+      expect(appNamed()).toHaveTextContent(/^Stripe Payments$/),
     );
     expect(appsApi.list).toHaveBeenCalledTimes(1);
     expect(screen.queryByText("Database")).toBeNull();
@@ -376,7 +401,7 @@ describe("a service: reading", () => {
     show("svc2");
     await screen.findByRole("heading", { level: 2, name: "Stripe" });
     await waitFor(() => expect(appsApi.list).toHaveBeenCalled());
-    expect(fact("App")).toHaveTextContent(/^stripe$/);
+    expect(appNamed()).toHaveTextContent(/^stripe$/);
     expect(screen.queryByText(API_SENTENCE)).toBeNull();
     expect(screen.getByRole("button", { name: "More" })).toBeInTheDocument();
   });
@@ -392,7 +417,7 @@ describe("a service: reading", () => {
     show("svc2");
     await screen.findByRole("heading", { level: 2, name: "Orders database" });
     expect(await screen.findByText("Database")).toBeInTheDocument();
-    expect(fact("App")).toHaveTextContent(/^PostgreSQL$/);
+    expect(appNamed()).toHaveTextContent(/^PostgreSQL$/);
   });
 
   it("names an LLM key's provider, and asks for no apps list for a key", async () => {
@@ -521,7 +546,7 @@ describe("a service: what agents may do with a key", () => {
     // Nothing is sent until Save.
     expect(servicesApi.putPermissions).not.toHaveBeenCalled();
 
-    servicesApi.putPermissions.mockResolvedValue({ service: "ask", tools: [] });
+    servicesApi.putPermissions.mockResolvedValue(permissionsAt("ask"));
     await userEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() =>
       expect(screen.getByRole("button", { name: "Save" })).toBeDisabled(),
@@ -573,10 +598,7 @@ describe("a service: what agents may do with a key", () => {
     // A new choice clears the refusal, and Save works again.
     await userEvent.click(ctl.getByRole("radio", { name: "Never" }));
     expect(screen.queryByRole("alert")).toBeNull();
-    servicesApi.putPermissions.mockResolvedValue({
-      service: "never",
-      tools: [],
-    });
+    servicesApi.putPermissions.mockResolvedValue(permissionsAt("never"));
     await userEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() =>
       expect(servicesApi.putPermissions).toHaveBeenLastCalledWith("svc1", {
@@ -602,7 +624,7 @@ describe("a service: what agents may do with a key", () => {
 
   it("a key with nothing set shows none selected, and says so", async () => {
     aKey();
-    servicesApi.permissions.mockResolvedValue({ service: null, tools: [] });
+    servicesApi.permissions.mockResolvedValue(permissionsAt(null));
     show();
     expect(await chosen(KEY_CONTROL)).toEqual([]);
     expect(
@@ -645,7 +667,7 @@ describe("a service: what agents may do with an app", () => {
     const refund = await control("create_refund");
     await userEvent.click(refund.getByRole("radio", { name: "Never" }));
     servicesApi.putPermissions.mockImplementation(async (_id, write) => ({
-      service: write.service,
+      ...permissionsAt(write.service),
       tools: APP_PERMISSIONS.tools.map((tool) => ({
         ...tool,
         level:
@@ -713,14 +735,87 @@ describe("a service: what agents may do with an app", () => {
     });
   });
 
-  it("a tool with nothing set shows none selected and says Not set", async () => {
+  it("an app whose two levels can differ has a row for other reads and one for other writes", async () => {
     anApp({
-      service: null,
+      ...APP_PERMISSIONS,
+      service: "ask",
+      otherReads: "ask",
+      otherWrites: "allow",
+      otherSplit: true,
+    });
+    show("svc2");
+    const s = await section();
+    expect(
+      s.getAllByRole("heading", { level: 3 }).map((h) => h.textContent),
+    ).toEqual(["Read-only", "Write / delete", "Not listed above"]);
+    expect(await chosen("Other reads")).toEqual(["Needs approval"]);
+    expect(await chosen("Other writes")).toEqual(["Always allow"]);
+    expect(s.queryByRole("group", { name: "Other requests" })).toBeNull();
+    expect(
+      s.getByText("A GET or HEAD request that is none of the tools above."),
+    ).toBeInTheDocument();
+    expect(
+      s.getByText(
+        "Any other request that is none of the tools above: create, update, delete.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+  });
+
+  it("other reads is saved by itself: other writes and every tool stay", async () => {
+    const split: ServicePermissions = {
+      ...APP_PERMISSIONS,
+      service: "allow",
+      otherReads: "allow",
+      otherWrites: "allow",
+      otherSplit: true,
+    };
+    anApp(split);
+    show("svc2");
+    const reads = await control("Other reads");
+    await userEvent.click(reads.getByRole("radio", { name: "Needs approval" }));
+    expect(await chosen("Other writes")).toEqual(["Always allow"]);
+    expect(await chosen("list_charges")).toEqual(["Always allow"]);
+    servicesApi.putPermissions.mockResolvedValue(split);
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(servicesApi.putPermissions).toHaveBeenCalled());
+    // The service's level is the stricter of the two. The looser is sent
+    // beside it, and each tool that differs keeps its own.
+    expect(firstCall(servicesApi.putPermissions)?.[1]).toEqual({
+      service: "ask",
+      otherWrites: "allow",
       tools: [
-        { tool: "list_charges", class: "read", level: null },
-        { tool: "create_refund", class: "write", level: "ask" },
+        { tool: "list_charges", level: "allow" },
+        { tool: "get_customer", level: "allow" },
+        { tool: "delete_customer", level: "never" },
       ],
     });
+  });
+
+  it("an app that takes one level keeps the one row, whatever is stored", async () => {
+    anApp({
+      ...APP_PERMISSIONS,
+      service: "ask",
+      otherReads: "allow",
+      otherWrites: "ask",
+      otherSplit: false,
+    });
+    show("svc2");
+    expect(await chosen("Other requests")).toEqual(["Needs approval"]);
+    const s = await section();
+    expect(s.queryByRole("group", { name: "Other reads" })).toBeNull();
+    expect(s.queryByRole("group", { name: "Other writes" })).toBeNull();
+  });
+
+  it("a tool with nothing set shows none selected and says Not set", async () => {
+    anApp(
+      permissionsAt(null, {
+        tools: [
+          { tool: "list_charges", class: "read", level: null },
+          { tool: "create_refund", class: "write", level: "ask" },
+        ],
+      }),
+    );
     show("svc2");
     expect(await chosen("list_charges")).toEqual([]);
     expect(await chosen("create_refund")).toEqual(["Needs approval"]);
@@ -731,13 +826,163 @@ describe("a service: what agents may do with an app", () => {
   });
 
   it("an app with no listed tools has one row for every request", async () => {
-    anApp({ service: "ask", tools: [] });
+    anApp(permissionsAt("ask"));
     show("svc2");
     const s = await section();
     expect(
       s.getAllByRole("heading", { level: 3 }).map((h) => h.textContent),
     ).toEqual(["Requests"]);
     expect(await chosen("Every request")).toEqual(["Needs approval"]);
+  });
+});
+
+describe("a service: turning an app back on from Never", () => {
+  /** The app with every level at Never, as the API reads it back. */
+  const OFF = permissionsAt("never", {
+    tools: APP_PERMISSIONS.tools.map((tool) => ({ ...tool, level: "never" })),
+  });
+  const NOTE = /^Never: no agent session gets this service's credential/;
+
+  const pick = async (label: string, level: string) =>
+    userEvent.click((await control(label)).getByRole("radio", { name: level }));
+  const setAll = async (group: string, level: string) => {
+    await userEvent.click(
+      (await section()).getByRole("button", {
+        name: new RegExp(`^${group}: .*Set all$`),
+      }),
+    );
+    await userEvent.click(
+      await screen.findByRole("menuitem", { name: `Set all to ${level}` }),
+    );
+  };
+
+  it.each<{
+    way: string;
+    split?: boolean;
+    act: () => Promise<void>;
+    write: PermissionsWrite;
+  }>([
+    {
+      way: "one tool",
+      act: () => pick("list_charges", "Always allow"),
+      write: {
+        service: "never",
+        tools: [{ tool: "list_charges", level: "allow" }],
+      },
+    },
+    {
+      way: "a group's menu",
+      act: () => setAll("Read-only", "Always allow"),
+      write: {
+        service: "never",
+        tools: [
+          { tool: "list_charges", level: "allow" },
+          { tool: "get_customer", level: "allow" },
+        ],
+      },
+    },
+    {
+      way: "the row for other requests",
+      act: () => pick("Other requests", "Needs approval"),
+      write: {
+        service: "ask",
+        tools: OFF.tools.map(({ tool }) => ({ tool, level: "never" })),
+      },
+    },
+    {
+      way: "the row for other reads alone",
+      split: true,
+      act: () => pick("Other reads", "Always allow"),
+      write: { service: "never", otherReads: "allow", tools: [] },
+    },
+    {
+      way: "the row for other writes alone",
+      split: true,
+      act: () => pick("Other writes", "Needs approval"),
+      write: { service: "never", otherWrites: "ask", tools: [] },
+    },
+  ])("$way can be set, and is what is saved", async (sample) => {
+    const { split = false, act, write } = sample;
+    anApp({ ...OFF, otherSplit: split });
+    servicesApi.putPermissions.mockResolvedValue(APP_PERMISSIONS);
+    show("svc2");
+    await act();
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(servicesApi.putPermissions).toHaveBeenCalledWith("svc2", write),
+    );
+  });
+
+  it("picking Never for the last level locks nothing: any of them can be put back before the save", async () => {
+    anApp();
+    show("svc2");
+    await setAll("Read-only", "Never");
+    await setAll("Write / delete", "Never");
+    await pick("Other requests", "Never");
+    const s = await section();
+    for (const radio of s.getAllByRole("radio")) expect(radio).toBeEnabled();
+    await pick("create_refund", "Needs approval");
+    expect(await chosen("create_refund")).toEqual(["Needs approval"]);
+  });
+
+  it("no pick changes the words around the rows: the note follows what is saved", async () => {
+    anApp(OFF);
+    servicesApi.putPermissions.mockResolvedValueOnce(APP_PERMISSIONS);
+    show("svc2");
+    const s = await section();
+    const OTHER = "A request that is none of the tools above.";
+    expect(s.getByText(NOTE)).toBeInTheDocument();
+    expect(s.getByText(OTHER)).toBeInTheDocument();
+    await pick("list_charges", "Always allow");
+    await pick("Other requests", "Always allow");
+    expect(s.getByText(NOTE)).toBeInTheDocument();
+    expect(s.getByText(OTHER)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(s.queryByText(NOTE)).toBeNull());
+
+    // And the other way: Never everywhere says so only once it is saved.
+    await setAll("Read-only", "Never");
+    await setAll("Write / delete", "Never");
+    await pick("Other requests", "Never");
+    expect(s.queryByText(NOTE)).toBeNull();
+    servicesApi.putPermissions.mockResolvedValueOnce(OFF);
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(await s.findByText(NOTE)).toBeInTheDocument();
+  });
+
+  it("the rows wait while a save is on its way, and a refused one keeps the choice", async () => {
+    anApp(OFF);
+    let refuse: (error: Error) => void = () => undefined;
+    servicesApi.putPermissions.mockReturnValue(
+      new Promise((_, reject) => {
+        refuse = reject;
+      }),
+    );
+    show("svc2");
+    await pick("list_charges", "Always allow");
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    const s = await section();
+    await waitFor(() => {
+      for (const radio of s.getAllByRole("radio")) expect(radio).toBeDisabled();
+    });
+    refuse(refusal(500));
+    expect(await screen.findByRole("alert")).toBeInTheDocument();
+    for (const radio of s.getAllByRole("radio")) expect(radio).toBeEnabled();
+    expect(await chosen("list_charges")).toEqual(["Always allow"]);
+  });
+
+  it("an app with no listed tools is turned back on by its one row", async () => {
+    anApp(permissionsAt("never"));
+    servicesApi.putPermissions.mockResolvedValue(permissionsAt("allow"));
+    show("svc2");
+    await pick("Every request", "Always allow");
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(servicesApi.putPermissions).toHaveBeenCalledWith("svc2", {
+        service: "allow",
+        tools: [],
+      }),
+    );
   });
 });
 
@@ -924,6 +1169,270 @@ describe("a service: reconnect an app", () => {
           ?.isInvalidated,
       ).toBe(true),
     );
+  });
+
+  it("Configure opens the app's connect window in its press, and waits on it as Reconnect does", async () => {
+    anApp();
+    show("svc2");
+    await screen.findByRole("heading", { level: 2, name: "Stripe" });
+    popup.open.mockReturnValue(aWindow());
+    const configure = await screen.findByRole("button", { name: "Configure" });
+    await userEvent.click(configure);
+    expect(popup.open.mock.calls).toEqual([
+      ["stripe", { connectionId: "svc2", vaultId: "v1" }],
+    ]);
+    const dialog = within(await screen.findByRole("alertdialog"));
+    expect(
+      dialog.getByRole("heading", { name: "Configure “Stripe”" }),
+    ).toBeInTheDocument();
+    // Stripe Payments signs in.
+    expect(
+      dialog.getByText(/Sign in to Stripe Payments again\./),
+    ).toBeVisible();
+    window.dispatchEvent(
+      new MessageEvent("message", {
+        origin: window.location.origin,
+        data: { type: "app-connected", provider: "stripe" },
+      }),
+    );
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(toast.success).toHaveBeenCalledWith("Stripe Payments reconnected");
+    await waitFor(() => expect(configure).toHaveFocus());
+  });
+
+  it("an app that records which key it holds shows that key's id, masked, in place of its own", async () => {
+    anApp();
+    servicesApi.get.mockResolvedValue({ ...APP, keyId: "AKIA...MPLE" });
+    show("svc2");
+    await screen.findByRole("heading", { level: 2, name: "Stripe" });
+    const keyId = screen.getByText("Key ID", { selector: "dt" })
+      .nextElementSibling as HTMLElement;
+    // Its hidden middle is drawn as dots, as a hidden value is.
+    expect(keyId).toHaveTextContent(/^AKIA••••MPLE$/);
+    // A masked id is not one to copy, and the service's own is not shown.
+    expect(within(keyId).queryByRole("button")).toBeNull();
+    expect(screen.queryByText("ID", { selector: "dt" })).toBeNull();
+    expect(screen.queryByText("svc2")).toBeNull();
+    // Its name is above it.
+    expect(screen.getAllByRole("term").map((term) => term.textContent)).toEqual(
+      ["App", "Vault", "Name", "Key ID", "Added", "Last used"],
+    );
+  });
+
+  it("says whose key an app holds, above its name, when its connection records it", async () => {
+    anApp();
+    servicesApi.get.mockResolvedValue({
+      ...APP,
+      name: "Deploy bot",
+      keyId: "AKIA...MPLE",
+      keyAccount: "123456789012",
+      keyUser: "dana",
+    });
+    show("svc2");
+    await screen.findByRole("heading", { level: 2, name: "Deploy bot" });
+    const beside = (term: string) =>
+      screen.getByText(term, { selector: "dt" }).nextElementSibling;
+    expect(beside("Account")).toHaveTextContent(/^123456789012$/);
+    expect(beside("User")).toHaveTextContent(/^dana$/);
+    expect(beside("Name")).toHaveTextContent(/^Deploy bot$/);
+    expect(screen.getAllByRole("term").map((term) => term.textContent)).toEqual(
+      [
+        "App",
+        "Vault",
+        "Account",
+        "User",
+        "Name",
+        "Key ID",
+        "Added",
+        "Last used",
+      ],
+    );
+  });
+
+  it("holds an AWS key's lines from its row in the list, so none moves when its own read lands", async () => {
+    anApp();
+    const row = { ...APP, app: "aws", name: "Deploy bot" };
+    appsApi.list.mockResolvedValue({
+      data: [{ ...catalogued("aws", "AWS"), connection: "credentials_import" }],
+      nextCursor: null,
+    });
+    let land: (service: ServiceDetails) => void = () => undefined;
+    servicesApi.get.mockReturnValue(
+      new Promise((resolve) => {
+        land = resolve;
+      }),
+    );
+    show("svc2", {}, listed(row));
+    await screen.findByText("Secret", { selector: "dt" });
+    const terms = () =>
+      screen.getAllByRole("term").map((term) => term.textContent);
+    const held = [
+      "App",
+      "Vault",
+      "Account",
+      "User",
+      "Name",
+      "Key ID",
+      "Secret",
+      "Added",
+      "Last used",
+    ];
+    expect(terms()).toEqual(held);
+    land({
+      ...row,
+      sentAs: null,
+      addedBy: null,
+      keyId: "AKIA...MPLE",
+      keyAccount: "123456789012",
+      keyUser: "dana",
+      connectedWith: "credentials_import",
+    });
+    expect(await screen.findByText("123456789012")).toBeInTheDocument();
+    expect(terms()).toEqual(held);
+  });
+
+  it("offers no Configure or Reconnect from the list's row for an app that signs in, until its own read says how it connected", async () => {
+    // The list's row does not say that this one was made with a key.
+    anApp();
+    let land: (service: ServiceDetails) => void = () => undefined;
+    servicesApi.get.mockReturnValue(
+      new Promise((resolve) => {
+        land = resolve;
+      }),
+    );
+    show("svc2", { reconnect: true }, listed(APP));
+    await screen.findByText("Stripe Payments");
+    expect(screen.queryByRole("button", { name: "Configure" })).toBeNull();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "More" }));
+    expect(
+      await screen.findByRole("menuitem", { name: "Reconnect" }),
+    ).toHaveAttribute("aria-disabled", "true");
+    await userEvent.keyboard("{Escape}");
+    land({ ...APP, connectedWith: "api_key" });
+    // Then the dialog the link asked for is up, with the key's words.
+    const dialog = within(await screen.findByRole("alertdialog"));
+    expect(
+      dialog.getByText(/Enter the Stripe Payments credentials again\./),
+    ).toBeVisible();
+    popup.open.mockReturnValue(aWindow());
+    await userEvent.click(dialog.getByRole("button", { name: "Reconnect" }));
+    expect(popup.open.mock.calls).toEqual([
+      ["stripe", { connectionId: "svc2", vaultId: "v1", method: "api_key" }],
+    ]);
+  });
+
+  it("holds Configure's place until the catalogue says how the app connects", async () => {
+    anApp();
+    let land: (page: Awaited<ReturnType<typeof appsApi.list>>) => void = () =>
+      undefined;
+    appsApi.list.mockReturnValue(
+      new Promise((resolve) => {
+        land = resolve;
+      }),
+    );
+    show("svc2");
+    await screen.findByRole("heading", { level: 2, name: "Stripe" });
+    // Nor is its id shown where its name will be.
+    expect(
+      screen.getByText("App", { selector: "dt" }).nextElementSibling,
+    ).toHaveTextContent(/^$/);
+    expect(screen.queryByRole("button", { name: "Configure" })).toBeNull();
+    expect(screen.queryByText("Secret", { selector: "dt" })).toBeNull();
+    land({
+      data: [
+        { ...catalogued("stripe", "Stripe Payments"), connection: "api_key" },
+      ],
+      nextCursor: null,
+    });
+    const configure = await screen.findByRole("button", { name: "Configure" });
+    expect(configure.closest("dd")?.previousElementSibling).toHaveTextContent(
+      /^Secret$/,
+    );
+  });
+
+  it("an app given its keys in a form is asked for them again, not to sign in", async () => {
+    anApp();
+    appsApi.list.mockResolvedValue({
+      data: [
+        { ...catalogued("stripe", "Stripe Payments"), connection: "api_key" },
+      ],
+      nextCursor: null,
+    });
+    show("svc2");
+    await screen.findByRole("heading", { level: 2, name: "Stripe" });
+    await waitFor(() =>
+      expect(
+        screen.getByText("App", { selector: "dt" }).nextElementSibling,
+      ).toHaveTextContent("Stripe Payments"),
+    );
+    // It was given a secret: a row of dots under its id, with Configure.
+    const secret = await waitFor(
+      () =>
+        screen.getByText("Secret", { selector: "dt" })
+          .nextElementSibling as HTMLElement,
+    );
+    expect(secret).toHaveTextContent(/^•+HiddenConfigure$/);
+    expect(screen.getAllByRole("term").map((term) => term.textContent)).toEqual(
+      ["App", "Vault", "Name", "ID", "Secret", "Added", "Last used"],
+    );
+    expect(
+      screen.getByText("App", { selector: "dt" }).nextElementSibling,
+    ).toHaveTextContent(/^Stripe Payments$/);
+    popup.open.mockReturnValue(aWindow());
+    await userEvent.click(
+      within(secret).getByRole("button", { name: "Configure" }),
+    );
+    const dialog = within(await screen.findByRole("alertdialog"));
+    expect(
+      dialog.getByText(/Enter the Stripe Payments credentials again\./),
+    ).toBeVisible();
+    expect(dialog.queryByText(/Sign in/)).toBeNull();
+    expect(dialog.getByRole("status")).toHaveTextContent(
+      /closes when the Stripe Payments credentials are saved/,
+    );
+    window.dispatchEvent(
+      new MessageEvent("message", {
+        origin: window.location.origin,
+        data: { type: "app-connected", provider: "stripe" },
+      }),
+    );
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(toast.success).toHaveBeenCalledWith(
+      "Stripe Payments credentials saved",
+    );
+  });
+
+  it("an app that also signs in, connected with a pasted key, is asked for the key again", async () => {
+    // Stripe Payments signs in, by the catalogue. This connection says it
+    // was made in the key form, and that is what decides.
+    anApp();
+    servicesApi.get.mockResolvedValue({ ...APP, connectedWith: "api_key" });
+    show("svc2");
+    await screen.findByRole("heading", { level: 2, name: "Stripe" });
+    const secret = await waitFor(
+      () =>
+        screen.getByText("Secret", { selector: "dt" })
+          .nextElementSibling as HTMLElement,
+    );
+    expect(secret).toHaveTextContent(/^•+HiddenConfigure$/);
+    // Configure is beside the secret, not beside the app.
+    expect(
+      screen.getByText("App", { selector: "dt" }).nextElementSibling,
+    ).toHaveTextContent(/^Stripe Payments$/);
+    popup.open.mockReturnValue(aWindow());
+    await userEvent.click(
+      within(secret).getByRole("button", { name: "Configure" }),
+    );
+    // The window opens on the key form, not the sign-in.
+    expect(popup.open.mock.calls).toEqual([
+      ["stripe", { connectionId: "svc2", vaultId: "v1", method: "api_key" }],
+    ]);
+    const dialog = within(await screen.findByRole("alertdialog"));
+    expect(
+      dialog.getByText(/Enter the Stripe Payments credentials again\./),
+    ).toBeVisible();
+    expect(dialog.queryByText(/Sign in/)).toBeNull();
   });
 
   it("says when the browser blocked the window, and Try again opens it once more", async () => {
@@ -1297,24 +1806,21 @@ describe("a service: the header and facts, as the mock", () => {
     expect(menu.getByRole("separator")).toBeInTheDocument();
   });
 
-  it("shows the value as dots, never sent to agents, with when it was set", async () => {
+  it("shows the value as dots alone, with no words or date beside them", async () => {
     aKey();
     show();
     await screen.findByRole("heading", { level: 2, name: "Stripe test key" });
     const value = fact("Value") as HTMLElement;
-    expect(value).toHaveTextContent(/^•+Never sent to agentsSet /);
+    expect(value).toHaveTextContent(/^•+HiddenReplace$/);
     expect(within(value).getByText(/^•+$/)).toHaveAttribute(
       "aria-hidden",
       "true",
     );
-    // Replace ends the row: the words wrap beside it, never it under them.
+    // Replace ends the row.
     const replace = within(value).getByRole("button", { name: "Replace" });
     expect(value.lastElementChild).toBe(replace);
     expect(replace).toHaveClass("shrink-0");
-    expect(value.querySelector("time")).toHaveAttribute(
-      "datetime",
-      KEY.rotatedAt,
-    );
+    expect(value.querySelector("time")).toBeNull();
   });
 
   it("shows Sent as and who added a key, from the service's answer", async () => {
@@ -1386,7 +1892,7 @@ describe("a service: its level on the page", () => {
     aKey();
     servicesApi.get.mockResolvedValue({
       ...KEY,
-      permissionSummary: { service: "never", allow: 0, ask: 0, never: 0 },
+      permissionSummary: aSummary({ service: "never" }),
     });
     show();
     await userEvent.click(
@@ -1417,7 +1923,7 @@ describe("a service: its level on the page", () => {
     aKey();
     servicesApi.get.mockResolvedValue({
       ...KEY,
-      permissionSummary: { service: "never", allow: 0, ask: 0, never: 0 },
+      permissionSummary: aSummary({ service: "never" }),
     });
     const first = show();
     expect(
@@ -1429,7 +1935,7 @@ describe("a service: its level on the page", () => {
 
     servicesApi.get.mockResolvedValue({
       ...KEY,
-      permissionSummary: { service: null, allow: 0, ask: 0, never: 0 },
+      permissionSummary: aSummary({ service: null }),
     });
     show();
     expect(
@@ -1542,7 +2048,7 @@ describe("a service: agent sessions that list it", () => {
       await region().findByText(/Could not load the agent sessions/),
     ).toBeInTheDocument();
     expect(region().getByRole("alert")).toHaveTextContent("Request id: req-7");
-    expect(screen.getByText("Never sent to agents")).toBeInTheDocument();
+    expect(screen.getByText("Value", { selector: "dt" })).toBeInTheDocument();
     sessionsApi.list.mockResolvedValue({
       data: [session("s1", "QA run")],
       nextCursor: null,
@@ -1575,6 +2081,15 @@ describe("a service: replace the value", () => {
     show();
     await screen.findByRole("heading", { level: 2, name: "Stripe" });
     expect(screen.queryByRole("button", { name: "Replace" })).toBeNull();
+  });
+
+  it("a key has no Configure: its value is replaced", async () => {
+    aKey();
+    show();
+    await screen.findByRole("button", { name: "Replace" });
+    expect(screen.queryByRole("button", { name: "Configure" })).toBeNull();
+    expect(screen.getByText("Works on", { selector: "dt" })).toBeVisible();
+    expect(screen.queryByText("ID", { selector: "dt" })).toBeNull();
   });
 
   it("sends the value once with the version read, shows it working, then closes and forgets it", async () => {

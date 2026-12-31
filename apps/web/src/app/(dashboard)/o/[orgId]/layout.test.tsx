@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
  * first anyone hears of it (the regression this pins).
  */
 
+vi.mock("@/hooks/use-live-changes", () => ({ useLiveChanges: vi.fn() }));
 vi.mock("@private/plans", () => ({
   useOrgUsage: () => ({ plan: "free" }),
   isFeatureAbovePlan: (feature: string) => feature === "groups",

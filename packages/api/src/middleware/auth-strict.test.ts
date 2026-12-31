@@ -230,6 +230,22 @@ describe("auth middleware — strict API-key mode", () => {
       expect(await res.json()).toEqual({ workspaceId: DEFAULT_WORKSPACE });
     });
 
+    it("a key with its scheme in lower case is read as a key, never passed over for the session", async () => {
+      const lower = (token: string) => ({
+        headers: { authorization: `bearer ${token}` },
+      });
+      const works = await makeApp().request(
+        "/scoped",
+        lower(WORKSPACE_USER_KEY),
+      );
+      expect(await works.json()).toEqual({ workspaceId: TARGET_WORKSPACE });
+      const unknown = await makeApp().request(
+        "/scoped",
+        lower(`oc_${"0".repeat(64)}`),
+      );
+      expect(unknown.status).toBe(401);
+    });
+
     it("a workspace key authenticates to its own workspace", async () => {
       const res = await makeApp().request(
         "/scoped",

@@ -6,6 +6,7 @@ import { useAuth } from "@/providers/auth-provider";
 import { parkReturn } from "@/lib/auth/post-auth-return";
 import { ConnectFrame } from "./_components/connect-frame";
 import { ApproveSkeleton } from "./approve/[vaultId]/[sessionId]/_components/approve-skeleton";
+import { AuthorizeSkeleton } from "./authorize/[requestId]/_components/authorize-skeleton";
 import { ConnectCardSkeleton } from "./o/[orgId]/v/[vaultId]/connect/_components/connect-card-skeleton";
 
 const VAULT_CONNECT = /^\/o\/[^/]+\/v\/[^/]+\/connect\/?$/;
@@ -19,13 +20,16 @@ const VAULT_CONNECT = /^\/o\/[^/]+\/v\/[^/]+\/connect\/?$/;
 const pagePicture = (pathname: string): React.ReactNode =>
   pathname.startsWith("/approve/") ? (
     <ApproveSkeleton />
+  ) : pathname.startsWith("/authorize/") ? (
+    <AuthorizeSkeleton />
   ) : VAULT_CONNECT.test(pathname) ? (
     <ConnectCardSkeleton />
   ) : null;
 
 /**
- * Minimal layout for the pages a link opens (approve, an agent's connect
- * link: `/v/<vault>`, `/o/<org>/v/<vault>/connect`) and the app-connect
+ * Minimal layout for the pages a link opens (approve, a chat app's
+ * request to connect, an agent's connect link: `/v/<vault>`,
+ * `/o/<org>/v/<vault>/connect`) and the app-connect
  * popup window. Requires authentication but renders no sidebar, header,
  * or navigation.
  */

@@ -25,6 +25,8 @@
 //! to an existing record its path names (a GitHub issue, a Drive file) leads
 //! with a link to that record (see `record_links.rs`).
 
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -60,7 +62,7 @@ mod zoom;
 pub use change::ChangeHint;
 pub use records::{ContextField, CurrentRecord, RecordResolver, Subject};
 use records::{Named, RecordRef, Target};
-pub use redact::{is_sensitive_key, is_url_credential, mask_secrets};
+pub use redact::{is_sensitive_key, is_url_credential, mask_secrets, mask_urls};
 
 // ── Limits ───────────────────────────────────────────────────────────────
 
@@ -263,6 +265,34 @@ impl ApprovalSummary {
         }
     }
 
+    /// Mask what is secret in every text the card shows
+    /// ([`redact::mask_text`]), whichever summarizer or read put it there.
+    /// Runs once the rows are final and before [`Self::finalize_title`],
+    /// which reads them.
+    pub fn mask_texts(&mut self) {
+        let cells = self
+            .bulk
+            .iter_mut()
+            .flat_map(|b| &mut b.rows)
+            .flat_map(|r| {
+                let cells = r.new.iter_mut().chain(&mut r.old).chain(&mut r.context);
+                cells.flatten().chain(&mut r.name)
+            });
+        let shown = std::iter::once(&mut self.action)
+            .chain(
+                self.details
+                    .iter_mut()
+                    .flat_map(|d| [&mut d.label, &mut d.value]),
+            )
+            .chain(self.refs.iter_mut().filter_map(|r| r.name.as_mut()))
+            .chain(cells);
+        for text in shown {
+            if let Cow::Owned(masked) = redact::mask_text(text) {
+                *text = masked;
+            }
+        }
+    }
+
     /// Render to a compact plain-text block for consumers without a structured
     /// UI. Always bounded — safe to embed in a fixed-size chat message.
     pub fn render_text(&self) -> String {
@@ -425,9 +455,16 @@ pub fn summarize_request(
 // ── Shared helpers (used across submodules) ──────────────────────────────────
 
 /// Truncate to at most `max` characters (not bytes), appending `…` when cut.
+/// What is secret in a text to cut is masked first
+/// ([`redact::mask_text`]): a URL cut in half no longer shows which part is
+/// a credential.
 pub fn clamp(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         return s.to_string();
+    }
+    let s = redact::mask_text(s);
+    if s.chars().count() <= max {
+        return s.into_owned();
     }
     let kept: String = s.chars().take(max.saturating_sub(1)).collect();
     format!("{kept}…")
@@ -617,6 +654,29 @@ mod tests {
         assert_eq!(clamp("hello", 3), "he…");
         // Multi-byte chars are counted as one each (no mid-codepoint cut).
         assert_eq!(clamp("☃☃☃☃", 2), "☃…");
+        // A URL's credentials go before the cut, wherever it falls.
+        let secret = "s3cr3t".repeat(50);
+        let url = format!("postgres://ada:{secret}@db.example/app");
+        assert_eq!(clamp(&url, 240), "postgres://ada:***@db.example/app");
+        assert_eq!(clamp(&url, 20), "postgres://ada:***@…");
+    }
+
+    #[test]
+    fn a_text_of_the_card_that_is_json_hides_its_secrets() {
+        let mut s = ApprovalSummary::new("Send");
+        s.push("Body", r#"{"password":"LIVE","n":1}"#);
+        s.push("Subject", "[Note] https://x.test/?key=LIVE");
+        s.push("Amount", "[500]");
+        s.mask_texts();
+        let shown: Vec<&str> = s.details.iter().map(|d| d.value.as_str()).collect();
+        assert_eq!(
+            shown,
+            [
+                r#"{"password":"***","n":1}"#,
+                "[Note] https://x.test/?key=***",
+                "[500]"
+            ]
+        );
     }
 
     #[test]

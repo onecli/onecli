@@ -84,7 +84,7 @@ export const errorBodySchema = z
       }),
       docUrl: z.string().optional().openapi({
         description:
-          "A page that says what to do next. On a 401: how an agent gets an agent session.",
+          "A page that says what to do next. On a 401, and on a call that is gone: how an agent gets an agent session. On a path the API does not know: the index of the docs.",
       }),
     }),
   })
@@ -112,6 +112,9 @@ export const idParams = (description: string) =>
 export const requestIdOf = (c: Context): string | null =>
   c.res.headers.get("X-Request-Id");
 
+/** The index of the docs, for a caller that asked for what is not here. */
+export const DOCS_INDEX = "https://onecli.sh/docs/llms.txt";
+
 /** The page an error code points to, when it has one. */
 const docUrlOf = (code: ErrorCode): string | null =>
   code === "unauthenticated" ? authMdUrl() : null;
@@ -121,18 +124,16 @@ export const errorBody = (
   code: ErrorCode,
   message: string,
   details: ErrorDetail[] = [],
-): ErrorBody => {
-  const docUrl = docUrlOf(code);
-  return {
-    error: {
-      code,
-      message,
-      details,
-      requestId: requestIdOf(c),
-      ...(docUrl === null ? {} : { docUrl }),
-    },
-  };
-};
+  docUrl: string | null = docUrlOf(code),
+): ErrorBody => ({
+  error: {
+    code,
+    message,
+    details,
+    requestId: requestIdOf(c),
+    ...(docUrl === null ? {} : { docUrl }),
+  },
+});
 
 /** Answer `/v2`'s error shape with the code's own status. */
 export const errorResponse = (

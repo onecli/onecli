@@ -27,7 +27,12 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch};
 use tracing::{debug, warn};
 
+pub mod command;
 pub mod hold;
+pub mod kept;
+
+pub use command::CommandPasses;
+pub use kept::KeptCalls;
 
 // ── Constants ──────────────────────────────────────────────────────────
 
@@ -88,6 +93,17 @@ pub struct PendingApproval {
     /// a secret), and then no card offers Always allow.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub always_allow_tool: Option<common::always_allow_tool::AlwaysAllowTool>,
+    /// Set for a kept call: the gateway holds the whole call and sends it
+    /// itself when a person approves ([`kept`]). `None` for a held call,
+    /// which waits on its agent's open connection ([`hold`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<kept::Kept>,
+    /// The command this call belongs to, when `onecli exec` said one and
+    /// the call goes out with a credential: a person can then approve the
+    /// whole command ([`command`]). `None` for every other call, and then
+    /// no card offers it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<command::Command>,
     pub created_at: u64,
     pub expires_at: u64,
 }
@@ -137,11 +153,7 @@ impl ApprovalBatch {
         }
         let label = get(BATCH_LABEL_HEADER)
             .map(|l| {
-                let words = l
-                    .split(|c: char| c.is_whitespace() || is_unsafe_in_label(c))
-                    .filter(|w| !w.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                let words = common::exec_run::one_line(&l);
                 let mut capped: String = words.chars().take(BATCH_LABEL_MAX).collect();
                 capped.truncate(capped.trim_end().len());
                 capped
@@ -154,30 +166,23 @@ impl ApprovalBatch {
     }
 }
 
-/// Characters a one-line label must not carry: control characters, and the
-/// bidi controls that could reorder the text around the label on a card.
-fn is_unsafe_in_label(c: char) -> bool {
-    c.is_control()
-        || matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
-}
-
 /// The held request's body, for the approver's "Raw request" view, so the
 /// readable summary can be checked against what will be sent. Captured BEFORE
 /// credential injection (injection only touches headers, the query and the
-/// path), so it never holds a secret the gateway added. Secret-named fields
-/// the agent itself put in the body are masked by the readable card's own key
-/// list ([`summary::mask_secrets`]). Text only: a binary body is flagged, not
-/// shipped.
+/// path), so it never holds a secret the gateway added. What the agent itself
+/// put in the body is masked as on the readable card: secret-named fields and
+/// the credentials of a URL ([`summary::mask_secrets`]). Text only: a binary
+/// body is flagged, not shipped.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RawBody {
-    /// UTF-8 text, at most 8 KiB, cut on a char boundary, with secret-named
-    /// values masked. Empty when `binary`.
+    /// UTF-8 text, at most 8 KiB, cut on a char boundary, with secrets
+    /// masked. Empty when `binary`.
     pub text: String,
     /// The body is longer than `text`.
     pub truncated: bool,
     /// The body is not UTF-8 text, so none of it is shown.
     pub binary: bool,
-    /// At least one secret-named value was masked as `***`.
+    /// At least one secret was masked as `***`.
     #[serde(default)]
     pub redacted: bool,
 }
@@ -224,6 +229,10 @@ impl RawBody {
 pub enum ApprovalDecision {
     Approve,
     Deny,
+    /// Approve the whole command the call belongs to ([`command`]): one run
+    /// of it goes without asking. A call that waits on its connection goes
+    /// out as part of its run. Of any other, nothing is sent.
+    ApproveCommand,
 }
 
 /// A submitted decision plus the identity that made it.
@@ -341,6 +350,10 @@ async fn wait_in_memory(
 
 // ── ApprovalGuard ──────────────────────────────────────────────────────
 
+/// What a guard runs when it is dropped while armed: its lane's close of the
+/// request's log row ([`ApprovalGuard::on_dropped`]).
+pub type OnDropped = Box<dyn FnOnce() + Send>;
+
 /// RAII guard that cleans up a pending approval if the request is cancelled.
 ///
 /// When an agent disconnects while waiting for approval, tokio drops the
@@ -355,8 +368,7 @@ pub struct ApprovalGuard {
     org_id: String,
     workspace_id: String,
     store: Arc<dyn ApprovalStore>,
-    log_id: Option<String>,
-    pool: Option<sqlx::PgPool>,
+    on_dropped: Option<OnDropped>,
 }
 
 impl ApprovalGuard {
@@ -371,21 +383,23 @@ impl ApprovalGuard {
             org_id,
             workspace_id,
             store,
-            log_id: None,
-            pool: None,
+            on_dropped: None,
         }
     }
 
-    pub fn set_log_context(&mut self, log_id: String, pool: sqlx::PgPool) {
-        self.log_id = Some(log_id);
-        self.pool = Some(pool);
+    /// What to run when the guard is dropped while armed, once the approval
+    /// is out of the store: the request's log row is closed as cancelled.
+    ///
+    /// The lane queues that close where it queued the row itself, so a
+    /// request dropped right after it was held still finds its row.
+    pub fn on_dropped(&mut self, run: OnDropped) {
+        self.on_dropped = Some(run);
     }
 
     /// Prevent cleanup on drop. Call when the decision is handled normally.
     pub fn defuse(&mut self) {
         self.approval_id = None;
-        self.log_id = None;
-        self.pool = None;
+        self.on_dropped = None;
     }
 }
 
@@ -395,24 +409,11 @@ impl Drop for ApprovalGuard {
             let store = Arc::clone(&self.store);
             let org_id = self.org_id.clone();
             let workspace_id = self.workspace_id.clone();
-            let log_id = self.log_id.take();
-            let pool = self.pool.take();
+            let on_dropped = self.on_dropped.take();
             tokio::spawn(async move {
                 store.remove(&org_id, &workspace_id, &id).await;
-                if let (Some(log_id), Some(pool)) = (log_id, pool) {
-                    if let Err(e) = sqlx::query(
-                        "UPDATE request_logs \
-                         SET extra_data = jsonb_set(\
-                             COALESCE(extra_data, '{}'), \
-                             '{decision}', '\"approval_cancelled\"'\
-                         ) WHERE id = $1",
-                    )
-                    .bind(&log_id)
-                    .execute(&pool)
-                    .await
-                    {
-                        warn!(log_id = %log_id, error = %e, "failed to mark cancelled approval log");
-                    }
+                if let Some(run) = on_dropped {
+                    run();
                 }
                 debug!(approval_id = %id, "cleaned up cancelled approval");
             });
@@ -423,7 +424,7 @@ impl Drop for ApprovalGuard {
 // ── Trait ───────────────────────────────────────────────────────────────
 
 #[async_trait]
-pub trait ApprovalStore: Send + Sync {
+pub trait ApprovalStore: KeptCalls + CommandPasses {
     /// Prepare a decision receiver for the given approval ID.
     ///
     /// **Must be called before `store()`** to prevent a race condition where
@@ -444,8 +445,26 @@ pub trait ApprovalStore: Send + Sync {
         id: &str,
     ) -> Option<PendingApproval>;
 
-    /// List all non-expired pending approvals for a workspace.
-    async fn list_pending(&self, org_id: &str, workspace_id: &str) -> Vec<PendingApproval>;
+    /// List all non-expired pending approvals for a workspace. A store
+    /// that could not be asked lists none.
+    async fn list_pending(&self, org_id: &str, workspace_id: &str) -> Vec<PendingApproval> {
+        self.try_list_pending(org_id, workspace_id)
+            .await
+            .unwrap_or_else(|error| {
+                warn!(error = ?error, "the pending approvals could not be listed");
+                Vec::new()
+            })
+    }
+
+    /// [`list_pending`](Self::list_pending) for a caller that must tell a
+    /// store that could not be asked (`Err`) from one that holds none: an
+    /// agent is then told to ask again, never that nothing of its own
+    /// waits.
+    async fn try_list_pending(
+        &self,
+        org_id: &str,
+        workspace_id: &str,
+    ) -> anyhow::Result<Vec<PendingApproval>>;
 
     /// List all non-expired pending approvals across every workspace in an org.
     /// Backs the org poll (`GET /v1/org/approvals/pending`, the private crate's `org_routes`).
@@ -487,6 +506,12 @@ struct InMemoryApprovalStore {
 
     /// Decision delivery: approval_id → watch::Sender<Option<DecisionOutcome>>.
     decisions: DashMap<String, watch::Sender<Option<DecisionOutcome>>>,
+
+    /// Kept calls: everything about them but their cards ([`kept`]).
+    kept: std::sync::Mutex<kept::InMemoryKept>,
+
+    /// Approved commands ([`command`]).
+    passes: DashMap<command::PassKey, command::HeldPass>,
 }
 
 impl InMemoryApprovalStore {
@@ -495,6 +520,22 @@ impl InMemoryApprovalStore {
             pending: DashMap::new(),
             new_notify: DashMap::new(),
             decisions: DashMap::new(),
+            kept: std::sync::Mutex::default(),
+            passes: DashMap::new(),
+        }
+    }
+
+    /// Wake whoever long-polls for this approval's workspace or organization.
+    fn notify_new(&self, approval: &PendingApproval) {
+        let notify_key = format!("{}:{}", approval.organization_id, approval.workspace_id);
+        if let Some(sender) = self.new_notify.get(&notify_key) {
+            let _ = sender.send(()); // ok if no receivers
+        }
+
+        // Wake a cross-workspace org poll too (keyed by org only — distinct from
+        // the "{org}:{workspace}" per-workspace key, so the two never collide).
+        if let Some(sender) = self.new_notify.get(&approval.organization_id) {
+            let _ = sender.send(());
         }
     }
 
@@ -534,19 +575,7 @@ impl ApprovalStore for InMemoryApprovalStore {
 
     async fn store(&self, approval: &PendingApproval) -> anyhow::Result<()> {
         self.pending.insert(approval.id.clone(), approval.clone());
-
-        // Notify any long-pollers for this workspace.
-        let notify_key = format!("{}:{}", approval.organization_id, approval.workspace_id);
-        if let Some(sender) = self.new_notify.get(&notify_key) {
-            let _ = sender.send(()); // ok if no receivers
-        }
-
-        // Wake a cross-workspace org poll too (keyed by org only — distinct from
-        // the "{org}:{workspace}" per-workspace key, so the two never collide).
-        if let Some(sender) = self.new_notify.get(&approval.organization_id) {
-            let _ = sender.send(());
-        }
-
+        self.notify_new(approval);
         Ok(())
     }
 
@@ -560,19 +589,28 @@ impl ApprovalStore for InMemoryApprovalStore {
         if entry.expires_at > unix_now() {
             Some(entry.value().clone())
         } else {
+            // A kept call out of time stays until it is settled ([`kept`]).
+            let held = entry.kept.is_none();
             drop(entry); // release guard before mutation
-            self.pending.remove(id);
+            if held {
+                self.pending.remove(id);
+            }
             None
         }
     }
 
-    async fn list_pending(&self, _org_id: &str, workspace_id: &str) -> Vec<PendingApproval> {
+    async fn try_list_pending(
+        &self,
+        _org_id: &str,
+        workspace_id: &str,
+    ) -> anyhow::Result<Vec<PendingApproval>> {
         let now = unix_now();
-        self.pending
+        Ok(self
+            .pending
             .iter()
             .filter(|e| e.workspace_id == workspace_id && e.expires_at > now)
             .map(|e| e.value().clone())
-            .collect()
+            .collect())
     }
 
     async fn list_pending_for_org(&self, org_id: &str) -> Vec<PendingApproval> {
@@ -624,11 +662,13 @@ pub fn unix_now() -> u64 {
 }
 
 /// Remove expired approvals and close their waiters without inventing a review.
+/// A kept call out of time is left for whoever settles it ([`kept`]), and
+/// settled calls go once their own time is up.
 fn cleanup_expired(store: &InMemoryApprovalStore, now: u64) {
     let expired: Vec<String> = store
         .pending
         .iter()
-        .filter(|e| e.expires_at <= now)
+        .filter(|e| e.kept.is_none() && e.expires_at <= now)
         .map(|e| e.id.clone())
         .collect();
 
@@ -640,6 +680,12 @@ fn cleanup_expired(store: &InMemoryApprovalStore, now: u64) {
     if !expired.is_empty() {
         debug!(count = expired.len(), "cleaned up expired approvals");
     }
+
+    store
+        .kept
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .drop_expired(now);
 }
 
 /// Background task that cleans up expired approvals every 30 seconds.
@@ -650,7 +696,9 @@ fn start_cleanup_task(store: Arc<InMemoryApprovalStore>) {
         let mut interval = tokio::time::interval(Duration::from_secs(CLEANUP_INTERVAL_SECS));
         loop {
             interval.tick().await;
-            cleanup_expired(&store, unix_now());
+            let now = unix_now();
+            cleanup_expired(&store, now);
+            store.passes.retain(|_, pass| !pass.expired(now));
 
             // Prune notification channels for workspaces with no pending approvals.
             // Prevents unbounded growth of the new_notify map over time.
@@ -738,6 +786,19 @@ pub fn pending_approval_row(a: &PendingApproval) -> serde_json::Value {
         // The tool an Always allow click flips, or null (see the field).
         "alwaysAllowTool": a.always_allow_tool,
         "session": { "id": a.session_id, "name": a.session_name },
+        // A kept call is sent by the gateway on approval; a held one waits
+        // on its agent's connection.
+        "kept": a.kept.is_some(),
+        "state": a.kept.as_ref().map_or("waiting", |kept| kept.state.as_str()),
+        // The command's line as its agent gave it, or null: a card with one
+        // can be answered for the whole command.
+        "command": a.command.as_ref().map(|command| &command.text),
+        // Whether approving that command covers its reads only: this call
+        // only reads, as the gateway judged it.
+        "commandReadsOnly": a.command.as_ref().is_some_and(|command| command.reads),
+        // Its command is the one thing to approve: its call is not stored.
+        "commandOnly": a.kept.as_ref().is_some_and(|kept| kept.command_only),
+        "sendFailure": a.kept.as_ref().filter(|kept| kept.unreachable).map(|_| "unreachable"),
         "createdAt": format_unix_ts(a.created_at),
         "expiresAt": format_unix_ts(a.expires_at),
     });
@@ -902,6 +963,36 @@ mod tests {
         assert_eq!(pending_approval_row(&a)["rawBody"]["text"], "{}");
     }
 
+    /// A row says its command as it is shown, and what approving it covers.
+    /// Nothing else of the command leaves the gateway.
+    #[test]
+    fn a_row_says_its_command_and_what_approving_it_covers() {
+        let mut a = make_approval("ap-1", "ws-1");
+        let row = pending_approval_row(&a);
+        assert!(row["command"].is_null());
+        assert_eq!(row["commandReadsOnly"], false);
+        assert_eq!(row["commandOnly"], false);
+
+        let command = |reads| command::Command {
+            text: "aws s3 ls".to_string(),
+            exact: "the-digest".to_string(),
+            run: "the-run".to_string(),
+            service: "the-service".to_string(),
+            reads,
+        };
+        a.command = Some(command(true));
+        let row = pending_approval_row(&a);
+        assert_eq!(row["command"], "aws s3 ls");
+        assert_eq!(row["commandReadsOnly"], true);
+        let text = row.to_string();
+        for inside in ["the-digest", "the-run", "the-service"] {
+            assert!(!text.contains(inside), "{inside}");
+        }
+
+        a.command = Some(command(false));
+        assert_eq!(pending_approval_row(&a)["commandReadsOnly"], false);
+    }
+
     use super::*;
 
     async fn new_store() -> Arc<dyn ApprovalStore> {
@@ -950,6 +1041,8 @@ mod tests {
             batch: None,
             rule_id: None,
             always_allow_tool: None,
+            kept: None,
+            command: None,
             created_at: now,
             expires_at: now + APPROVAL_TIMEOUT_SECS,
         }
@@ -974,6 +1067,8 @@ mod tests {
             batch: None,
             rule_id: None,
             always_allow_tool: None,
+            kept: None,
+            command: None,
             created_at: 0,
             expires_at: 1, // expired long ago
         }

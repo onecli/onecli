@@ -10,6 +10,7 @@ import {
   type V2ApprovalDecision,
 } from "@/lib/api/v2-approvals";
 import { approvalRefusalWords } from "@/lib/screens/activity/approval-refusal";
+import { COMMAND_APPROVED } from "@/lib/screens/activity/command-words";
 import { requestIdOf, retryUnlessRefused } from "@/lib/screens/refusals";
 
 /** How often the waiting box looks again. The bell long-polls on its own. */
@@ -53,10 +54,13 @@ const DONE: Record<V2ApprovalDecision, string> = {
   approve: "Approved.",
   deny: "Denied.",
   always_allow: "Approved. This tool is now always allowed.",
+  // Never the command itself: it may hold private text.
+  approve_command: `${COMMAND_APPROVED}.`,
 };
 
 /**
- * Approve or deny one waiting request, or always allow its tool. Both the
+ * Approve or deny one waiting request, always allow its tool, or approve
+ * the command it came from. Both the
  * box's list and the bell's are read again afterwards, so the two never
  * disagree about what waits. Always allow also changes a service's
  * permission, so every permission and every service list (whose rows count

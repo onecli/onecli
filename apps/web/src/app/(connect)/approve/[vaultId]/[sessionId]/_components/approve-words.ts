@@ -1,5 +1,10 @@
 import type { AgentSessionStartedBy } from "@/lib/api/v2-agent-sessions";
 import type { V2Approval } from "@/lib/api/v2-approvals";
+import {
+  canFinishThisRun,
+  canRunItOnce,
+  COMMAND_APPROVED,
+} from "@/lib/screens/activity/command-words";
 import { starterLabel } from "@/lib/screens/sessions/session-words";
 
 /** The heading when what waits could not be read: the tab's title
@@ -51,17 +56,32 @@ export const SESSION_ENDED = {
 /** The button into the dashboard. */
 export const OPEN_IN_ONECLI = "Open in OneCLI";
 
-/** What the person answered. */
-export type Answer = "approved" | "denied";
+/** What the person answered. A command is approved one of two ways:
+ *  `command_approved` for a request OneCLI kept, which is not sent, and
+ *  `command_approved_sent` for one that waits on its open connection,
+ *  which goes out. */
+export type Answer =
+  | "approved"
+  | "denied"
+  | "command_approved"
+  | "command_approved_sent";
+
+/** The answers that approved one request, or denied it. */
+type RequestAnswer = Extract<Answer, "approved" | "denied">;
 
 /** Above the next card, right after an answer. */
 export const ANSWERED_LINE: Record<Answer, string> = {
   approved: "Previous request approved.",
   denied: "Previous request denied.",
+  command_approved: `${COMMAND_APPROVED}.`,
+  command_approved_sent: `${COMMAND_APPROVED}.`,
 };
 
 /** The page after the last answer, when nothing else waits. */
-export const ANSWER_DONE: Record<Answer, { title: string; words: string }> = {
+export const ANSWER_DONE: Record<
+  RequestAnswer,
+  { title: string; words: string }
+> = {
   approved: {
     title: "Request approved",
     words: "The call goes ahead. You can close this tab.",
@@ -70,6 +90,19 @@ export const ANSWER_DONE: Record<Answer, { title: string; words: string }> = {
     title: "Request denied",
     words: "The call was not sent. You can close this tab.",
   },
+};
+
+/** The same page after any answer. After a command was approved it says
+ *  what the agent, named by its session, can do now. */
+export const answerDone = (
+  answer: Answer,
+  sessionName: string,
+): { title: string; words: string } => {
+  if (answer === "command_approved")
+    return { title: COMMAND_APPROVED, words: canRunItOnce(sessionName) };
+  if (answer === "command_approved_sent")
+    return { title: COMMAND_APPROVED, words: canFinishThisRun(sessionName) };
+  return ANSWER_DONE[answer];
 };
 
 /** What the request does, in one line: the API's own words, else the

@@ -16,6 +16,10 @@ import type {
 } from "@/lib/api/v2-services";
 import type { Vault } from "@/lib/api/v2-vaults";
 import type { AddServiceStart } from "./add-service-words";
+import {
+  aSummary,
+  permissionsAt,
+} from "@/lib/screens/services/service-fixtures";
 
 const hasPrivate = existsSync(
   path.resolve(import.meta.dirname, "../../../private"),
@@ -96,7 +100,7 @@ const KEY: Service = {
   app: null,
   hosts: ["api.stripe.com"],
   state: "ready",
-  permissionSummary: { service: "allow", allow: 0, ask: 0, never: 0 },
+  permissionSummary: aSummary(),
   allowPlainHttp: false,
   createdAt: "2026-11-02T10:00:00.000Z",
   rotatedAt: "2026-11-02T10:00:00.000Z",
@@ -221,7 +225,7 @@ const ready = () => {
     data: [vault("v1", "Engineering"), vault("v2", "Staging")],
     nextCursor: null,
   });
-  servicesApi.permissions.mockResolvedValue({ service: "allow", tools: [] });
+  servicesApi.permissions.mockResolvedValue(permissionsAt("allow"));
 };
 
 describe("Add service: the dialog", () => {
@@ -704,7 +708,7 @@ const APP_SERVICE: Service = {
   app: "app-2",
   hosts: ["api.app2.example"],
   state: "ready",
-  permissionSummary: { service: "ask", allow: 2, ask: 1, never: 0 },
+  permissionSummary: aSummary({ service: "ask", allow: 2, ask: 1, never: 0 }),
   allowPlainHttp: false,
   createdAt: "2026-11-25T10:00:00.000Z",
   rotatedAt: "2026-11-25T10:00:00.000Z",

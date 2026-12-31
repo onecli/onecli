@@ -14,3 +14,10 @@ export const strictnessRank = (rule: NewRule): number => {
   if (rule.rateLimit !== null) return 2;
   return 3;
 };
+
+/**
+ * Whether the rule holds a request back (blocks it, asks a person, or counts
+ * it) rather than letting it through. Mirrors `polarity_of` (evaluate.rs).
+ */
+export const ruleRestricts = (rule: NewRule): boolean =>
+  strictnessRank(rule) < 3;

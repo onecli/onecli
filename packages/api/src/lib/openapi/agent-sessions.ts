@@ -27,6 +27,7 @@ import {
 } from "../credentials";
 import { pageArgs, pageQuerySchema, pageSchema, toPage } from "./cursor";
 import { errorJson, errorResponse, idParams } from "./errors";
+import { mcpAppLabelSchema } from "./mcp-app-schema";
 import { v2Route } from "./route";
 import { callerOf } from "./caller";
 
@@ -146,7 +147,7 @@ export const sessionStartedBySchema = z
   .object({
     via: z.enum(SESSION_VIAS).openapi({
       description:
-        "dashboard: a person in the dashboard. key: an API key. request: a person approved the agent's own request. identity: a machine identity's auth key, or a device key (onecli run on a signed-in device).",
+        "dashboard: a person in the dashboard. key: an API key. request: a person approved the agent's own request. identity: a machine identity's auth key, or a device key (onecli run on a signed-in device). mcp: a person connected a chat app over MCP.",
     }),
     person: z.string().nullable().openapi({
       description:
@@ -162,6 +163,12 @@ export const sessionStartedBySchema = z
     identity: sessionStartingIdentitySchema.nullable().openapi({
       description:
         "For identity: the identity that started it. null otherwise.",
+    }),
+    // A union, not `.nullable()`: that would mark the shared `McpApp`
+    // itself as nullable, for every answer that names one.
+    mcpApp: z.union([mcpAppLabelSchema, z.null()]).openapi({
+      description:
+        "For mcp: the chat app the person connected. null otherwise.",
     }),
   })
   .openapi("AgentSessionStartedBy");

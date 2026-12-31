@@ -39,6 +39,9 @@ spec:
         - name: {{ $web }}
           port: 10254
     - matches:
+        {{- range (include "onecli.routes.apiExactPaths" . | fromYamlArray) }}
+        - path: { type: Exact, value: {{ . | quote }} }
+        {{- end }}
         {{- range (include "onecli.routes.apiPrefixes" . | fromYamlArray) }}
         - path: { type: PathPrefix, value: {{ . | quote }} }
         {{- end }}

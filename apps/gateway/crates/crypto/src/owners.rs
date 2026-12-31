@@ -76,6 +76,21 @@ pub const GATEWAY_CACHE: Cell = Cell {
     column: "sealed",
 };
 
+/// A call the gateway keeps until a person approves it, in the approval
+/// store. Not a database row: the row is the vault and the approval
+/// (`<vault>:<approval>`), so a sealed call opens only as that approval's.
+pub const KEPT_CALL: Cell = Cell {
+    table: "gateway_kept_calls",
+    column: "call",
+};
+
+/// The answer a kept call got, beside it under the same row. Its own
+/// column, so an answer never opens as a call and a call never as an answer.
+pub const KEPT_ANSWER: Cell = Cell {
+    table: "gateway_kept_calls",
+    column: "answer",
+};
+
 /// An owner for tests that seal or open old-format values, which open for
 /// any owner. A test about owner binding builds its own owners instead.
 pub const TEST_OWNER: CiphertextOwner<'static> = CiphertextOwner {
@@ -106,6 +121,8 @@ mod tests {
                 "connectionData.encrypted",
             ),
             (GATEWAY_CACHE, "gateway_cache", "sealed"),
+            (KEPT_CALL, "gateway_kept_calls", "call"),
+            (KEPT_ANSWER, "gateway_kept_calls", "answer"),
         ];
         for (cell, table, column) in pins {
             assert_eq!((cell.table, cell.column), (table, column));
@@ -121,6 +138,8 @@ mod tests {
             EXTERNAL_SOURCE_ONEPASSWORD_TOKEN,
             EXTERNAL_SOURCE_BITWARDEN_PAIRING,
             GATEWAY_CACHE,
+            KEPT_CALL,
+            KEPT_ANSWER,
         ] {
             let aad = cell.owner("org_1", "row_1").aad("k1").expect("valid owner");
             assert!(aad.starts_with("onecli:v2|key=k1|org=org_1|"));

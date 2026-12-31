@@ -42,7 +42,7 @@ describe("timeless governance", () => {
         method: "POST",
       });
       expect(res.status, path).toBe(403);
-      expect(res.json(), path).toMatchObject({
+      expect(res.gatewayAnswer(), path).toMatchObject({
         error: "blocked_by_policy",
         rule_name: "block-timeless",
       });
@@ -92,7 +92,7 @@ describe("timeless governance", () => {
           method,
         });
         expect(res.status, `${method} ${path}`).toBe(403);
-        expect(res.json(), `${method} ${path}`).toMatchObject({
+        expect(res.gatewayAnswer(), `${method} ${path}`).toMatchObject({
           rule_name: "block-mcp",
         });
       }
@@ -105,7 +105,9 @@ describe("timeless governance", () => {
           method: "POST",
         });
         expect(res.status, path).toBe(403);
-        expect(res.json(), path).toMatchObject({ rule_name: "backstop" });
+        expect(res.gatewayAnswer(), path).toMatchObject({
+          rule_name: "backstop",
+        });
       }
     },
   );
@@ -142,13 +144,13 @@ describe("timeless governance", () => {
       token: cx.ids.sessionToken,
       method: "POST",
     });
-    expect(rest.json()).toMatchObject({ rule_name: "block-send-bot" });
+    expect(rest.gatewayAnswer()).toMatchObject({ rule_name: "block-send-bot" });
 
     const mcp = await throughProxy(gw.origin, {
       url: `http://${HOST}/mcp/`,
       token: cx.ids.sessionToken,
       method: "POST",
     });
-    expect(mcp.json()).toMatchObject({ rule_name: "backstop" });
+    expect(mcp.gatewayAnswer()).toMatchObject({ rule_name: "backstop" });
   });
 });

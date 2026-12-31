@@ -24,27 +24,31 @@ const { PrismaClientKnownRequestError } = vi.hoisted(() => {
   return { PrismaClientKnownRequestError: HoistedPrismaError };
 });
 
+/** A user row as the mock stores it. */
+interface StoredUser {
+  id: string;
+  email: string;
+  externalAuthId: string;
+  name?: string | null;
+}
+
 const state = vi.hoisted(() => ({
   session: null as SessionUser | null,
-  dbUser: null as {
-    id: string;
-    email: string;
-    externalAuthId: string;
-    name?: string | null;
-  } | null,
+  dbUser: null as StoredUser | null,
   /**
    * Rows the reads after the first one find, in order (a row another
    * request wrote in between). Unset: every read finds `dbUser`.
    */
-  laterReads: [] as ({
-    id: string;
-    email: string;
-    externalAuthId: string;
-    name?: string | null;
-  } | null)[],
-  /** Errors the next upserts throw, in order, before they write. */
-  upsertErrors: [] as Error[],
-  upserts: [] as Record<string, unknown>[],
+  laterReads: [] as (StoredUser | null)[],
+  /**
+   * The row the re-point's read under the lock finds (another request
+   * re-pointed it in between). Unset: the row the last read found.
+   */
+  rowAtLock: null as StoredUser | null,
+  lastRead: null as StoredUser | null,
+  /** Errors the next writes throw, in order (each is still recorded). */
+  writeErrors: [] as Error[],
+  writes: [] as { op: "create" | "update"; data: Record<string, unknown> }[],
   defaultWorkspace: null as { id: string; organizationId: string } | null,
   bootstraps: 0,
   /** What the bootstrap answers: made a new organization, or found one. */
@@ -55,39 +59,66 @@ const state = vi.hoisted(() => ({
   order: [] as string[],
 }));
 
-vi.mock("@onecli/db", () => ({
-  Prisma: { JsonNull: null, PrismaClientKnownRequestError },
-  db: {
-    // The read of the oldest vault shared with a person who made none:
-    // nothing is shared with anyone here.
-    workspace: { findFirst: async () => null },
-    user: {
-      findUnique: async () => {
-        const later = state.order.includes("findUnique");
-        state.order.push("findUnique");
-        const row =
-          later && state.laterReads.length > 0
-            ? state.laterReads.shift()
-            : state.dbUser;
-        return row
-          ? {
-              id: row.id,
-              email: row.email,
-              externalAuthId: row.externalAuthId,
-              name: row.name ?? null,
-            }
-          : null;
+vi.mock("@onecli/db", () => {
+  const asRead = (row: StoredUser | null | undefined) =>
+    row
+      ? {
+          id: row.id,
+          email: row.email,
+          externalAuthId: row.externalAuthId,
+          name: row.name ?? null,
+        }
+      : null;
+  const write =
+    (op: "create" | "update") =>
+    async (args: { data: Record<string, unknown> }) => {
+      state.order.push(op);
+      state.writes.push({ op, data: args.data });
+      const error = state.writeErrors.shift();
+      if (error) throw error;
+      return { id: "user-1", email: "guy@acme.com", name: "Guy" };
+    };
+  return {
+    Prisma: { JsonNull: null, PrismaClientKnownRequestError },
+    db: {
+      // The read of the oldest vault shared with a person who made none:
+      // nothing is shared with anyone here.
+      workspace: { findFirst: async () => null },
+      user: {
+        findUnique: async () => {
+          const later = state.order.includes("findUnique");
+          state.order.push("findUnique");
+          const row =
+            later && state.laterReads.length > 0
+              ? state.laterReads.shift()
+              : state.dbUser;
+          state.lastRead = row ?? null;
+          return asRead(row);
+        },
+        create: write("create"),
+        update: write("update"),
       },
-      upsert: async (args: Record<string, unknown>) => {
-        state.order.push("upsert");
-        state.upserts.push(args);
-        const error = state.upsertErrors.shift();
-        if (error) throw error;
-        return { id: "user-1", email: "guy@acme.com", name: "Guy" };
-      },
+      // The re-point's transaction: the row lock, the read under it, and
+      // its write.
+      $transaction: async (run: (tx: unknown) => Promise<unknown>) =>
+        run({
+          $queryRaw: async () => {
+            state.order.push("lock");
+            return [];
+          },
+          user: {
+            // The lock's read: the row only while it still has the email.
+            findFirst: async (args: { where: { email: string } }) => {
+              state.order.push("read-locked");
+              const row = state.rowAtLock ?? state.lastRead;
+              return row?.email === args.where.email ? asRead(row) : null;
+            },
+            update: write("update"),
+          },
+        }),
     },
-  },
-}));
+  };
+});
 
 // The org/workspace side is stateful: the default (proj-1) takes the
 // established-user path (no bootstrap); onUserCreated-seam tests null it to
@@ -143,8 +174,10 @@ beforeEach(() => {
   state.session = null;
   state.dbUser = null;
   state.laterReads = [];
-  state.upsertErrors = [];
-  state.upserts = [];
+  state.rowAtLock = null;
+  state.lastRead = null;
+  state.writeErrors = [];
+  state.writes = [];
   state.defaultWorkspace = { id: "proj-1", organizationId: "org-1" };
   state.bootstraps = 0;
   state.bootstrapCreated = true;
@@ -171,11 +204,11 @@ describe("GET /auth/session identity-conflict seam", () => {
 
     const res = await app.request("/");
     expect(res.status).toBe(200);
-    expect(state.upserts).toHaveLength(1);
+    expect(state.writes).toHaveLength(1);
   });
 
-  it("returns 409 and skips the upsert when the hook rejects", async () => {
-    initSessionHooks({ resolveIdentityConflict: () => "reject" });
+  it("returns 409 and skips the write when the hook rejects", async () => {
+    initSessionHooks({ resolveIdentityConflict: () => () => "reject" });
     state.session = { id: "evil-sub", email: "guy@acme.com" };
     state.dbUser = {
       id: "user-1",
@@ -187,7 +220,7 @@ describe("GET /auth/session identity-conflict seam", () => {
     expect(res.status).toBe(409);
     const body = (await res.json()) as { error: string };
     expect(body.error).toContain("different sign-in identity");
-    expect(state.upserts).toHaveLength(0);
+    expect(state.writes).toHaveLength(0);
   });
 
   it("never consults the hook when the sub matches", async () => {
@@ -195,7 +228,7 @@ describe("GET /auth/session identity-conflict seam", () => {
     initSessionHooks({
       resolveIdentityConflict: () => {
         consulted = true;
-        return "reject";
+        return () => "reject";
       },
     });
     state.session = { id: "same-sub", email: "guy@acme.com" };
@@ -210,12 +243,106 @@ describe("GET /auth/session identity-conflict seam", () => {
     expect(consulted).toBe(false);
   });
 
+  it("never writes the identity of a row that already has it", async () => {
+    // A request that read its identity as current must not point the row
+    // back to it: another sign-in may have re-pointed it since the read.
+    state.session = { id: "same-sub", email: "guy@acme.com" };
+    state.dbUser = {
+      id: "user-1",
+      email: "guy@acme.com",
+      externalAuthId: "same-sub",
+    };
+
+    expect((await app.request("/")).status).toBe(200);
+    expect(state.writes).toHaveLength(1);
+    expect(state.writes[0]?.op).toBe("update");
+    expect(state.writes[0]?.data).not.toHaveProperty("externalAuthId");
+  });
+
+  it("asks about the session before the lock, and decides on the row as the lock finds it", async () => {
+    const decidedOn: string[] = [];
+    initSessionHooks({
+      resolveIdentityConflict: () => {
+        state.order.push("decide-session");
+        return (existing) => {
+          state.order.push("decide-row");
+          decidedOn.push(existing.externalAuthId);
+          return "link";
+        };
+      },
+    });
+    state.session = { id: "new-sub", email: "guy@acme.com" };
+    state.dbUser = {
+      id: "user-1",
+      email: "guy@acme.com",
+      externalAuthId: "old-sub",
+    };
+    // Another sign-in re-pointed the row after this request read it.
+    state.rowAtLock = { ...state.dbUser, externalAuthId: "newer-sub" };
+
+    expect((await app.request("/")).status).toBe(200);
+    expect(decidedOn).toEqual(["newer-sub"]);
+    // What the session proves is read with no lock held.
+    expect(state.order).toEqual([
+      "findUnique",
+      "decide-session",
+      "lock",
+      "read-locked",
+      "decide-row",
+      "update",
+    ]);
+    expect(state.writes[0]?.data.externalAuthId).toBe("new-sub");
+  });
+
+  it("decides nothing on a row re-pointed to this identity meanwhile", async () => {
+    let consulted = false;
+    initSessionHooks({
+      resolveIdentityConflict: () => () => {
+        consulted = true;
+        return "reject";
+      },
+    });
+    state.session = { id: "new-sub", email: "guy@acme.com" };
+    state.dbUser = {
+      id: "user-1",
+      email: "guy@acme.com",
+      externalAuthId: "old-sub",
+    };
+    state.rowAtLock = { ...state.dbUser, externalAuthId: "new-sub" };
+
+    expect((await app.request("/")).status).toBe(200);
+    expect(consulted).toBe(false);
+    expect(state.writes).toHaveLength(1);
+  });
+
+  it("refuses a row whose email changed after it was read, and writes nothing", async () => {
+    let consulted = false;
+    initSessionHooks({
+      resolveIdentityConflict: () => () => {
+        consulted = true;
+        return "link";
+      },
+    });
+    state.session = { id: "new-sub", email: "guy@acme.com" };
+    state.dbUser = {
+      id: "user-1",
+      email: "guy@acme.com",
+      externalAuthId: "old-sub",
+    };
+    // A directory renamed the person between this request's read and lock.
+    state.rowAtLock = { ...state.dbUser, email: "renamed@acme.com" };
+
+    expect((await app.request("/")).status).toBe(409);
+    expect(consulted).toBe(false);
+    expect(state.writes).toHaveLength(0);
+  });
+
   it("never consults the hook for a brand-new email", async () => {
     let consulted = false;
     initSessionHooks({
       resolveIdentityConflict: () => {
         consulted = true;
-        return "reject";
+        return () => "reject";
       },
     });
     state.session = { id: "new-sub", email: "new@acme.com" };
@@ -228,18 +355,15 @@ describe("GET /auth/session identity-conflict seam", () => {
 });
 
 describe("GET /auth/session: the person's name", () => {
-  /** The one upsert's two arms: a new row, and the row already there. */
-  const upsert = () =>
-    state.upserts[0] as {
-      create: Record<string, unknown>;
-      update: Record<string, unknown>;
-    };
+  /** What the one write wrote. */
+  const written = () => state.writes[0]?.data ?? {};
 
   it("names a new row after the sign-in", async () => {
     state.session = { id: "sub", email: "alex@example.com", name: "Alex Kim" };
 
     expect((await app.request("/")).status).toBe(200);
-    expect(upsert().create.name).toBe("Alex Kim");
+    expect(state.writes[0]?.op).toBe("create");
+    expect(written().name).toBe("Alex Kim");
   });
 
   it("keeps the name the person saved over the sign-in's", async () => {
@@ -252,7 +376,7 @@ describe("GET /auth/session: the person's name", () => {
     };
 
     expect((await app.request("/")).status).toBe(200);
-    expect(upsert().update).not.toHaveProperty("name");
+    expect(written()).not.toHaveProperty("name");
   });
 
   it("fills in a row a directory made without a name", async () => {
@@ -265,7 +389,7 @@ describe("GET /auth/session: the person's name", () => {
     };
 
     expect((await app.request("/")).status).toBe(200);
-    expect(upsert().update.name).toBe("Alex Kim");
+    expect(written().name).toBe("Alex Kim");
   });
 });
 
@@ -289,7 +413,7 @@ describe("GET /auth/session beforeIdentitySync seam", () => {
 
     const res = await app.request("/");
     expect(res.status).toBe(200);
-    expect(state.order).toEqual(["beforeIdentitySync", "findUnique", "upsert"]);
+    expect(state.order).toEqual(["beforeIdentitySync", "findUnique", "update"]);
   });
 
   it("a failure fails the request instead of provisioning around it", async () => {
@@ -309,7 +433,7 @@ describe("GET /auth/session beforeIdentitySync seam", () => {
     const res = await app.request("/");
     expect(res.status).toBe(500);
     expect(state.bootstraps).toBe(0);
-    expect(state.upserts).toHaveLength(0);
+    expect(state.writes).toHaveLength(0);
   });
 
   it("the default is a no-op (cloud is unaffected)", async () => {
@@ -322,12 +446,12 @@ describe("GET /auth/session beforeIdentitySync seam", () => {
 
     const res = await app.request("/");
     expect(res.status).toBe(200);
-    expect(state.order).toEqual(["findUnique", "upsert"]);
+    expect(state.order).toEqual(["findUnique", "update"]);
   });
 });
 
 describe("GET /auth/session ensureSessionMembership seam", () => {
-  it("calls the hook with the session and the upserted user, before workspace resolution", async () => {
+  it("calls the hook with the session and the written user, before workspace resolution", async () => {
     const calls: Array<{ sessionId: string; userId: string }> = [];
     initSessionHooks({
       ensureSessionMembership: async (session, user) => {
@@ -387,8 +511,8 @@ describe("GET /auth/session onUserCreated seam", () => {
 
     const res = await app.request("/");
     expect(res.status).toBe(200);
-    // The upsert mock always returns guy@acme.com — the assertion pins that
-    // the hook sees the upserted user, not the session.
+    // The write mock always returns guy@acme.com — the assertion pins that
+    // the hook sees the written user, not the session.
     expect(calls).toEqual([{ email: "guy@acme.com", bootstrappedOrg: true }]);
     expect(state.bootstraps).toBe(1);
   });
@@ -591,7 +715,7 @@ describe("GET /auth/session says when it made the person's own organization", ()
 });
 
 describe("GET /auth/session sessionEnforcer seam", () => {
-  it("returns 401 with the denial body when the enforcer rejects (after the upsert/JIT, never a 500)", async () => {
+  it("returns 401 with the denial body when the enforcer rejects (after the user write/JIT, never a 500)", async () => {
     initSessionEnforcer(async () => ({
       error: "Your organization requires single sign-on.",
       code: "sso_required",
@@ -608,9 +732,9 @@ describe("GET /auth/session sessionEnforcer seam", () => {
     const body = (await res.json()) as { error: string; code: string };
     expect(body.code).toBe("sso_required");
     expect(body.error).toContain("single sign-on");
-    // Placement proof: the upsert already ran — enforcement is post-identity,
+    // Placement proof: the user write already ran — enforcement is post-identity,
     // pre-workspace.
-    expect(state.upserts).toHaveLength(1);
+    expect(state.writes).toHaveLength(1);
   });
 
   it("an allowing enforcer leaves the session untouched", async () => {
@@ -646,7 +770,7 @@ describe("GET /auth/session sessionThrottle seam", () => {
       ),
     );
     // A session that WOULD bootstrap: reaching the handler produces a 200 and
-    // an upsert (the passing test below) — so an empty write log here proves
+    // a user write (the passing test below) — so an empty write log here proves
     // the refusal happened ahead of the handler, not inside it.
     state.session = { id: "sub-1", email: "guy@acme.com" };
 
@@ -657,7 +781,7 @@ describe("GET /auth/session sessionThrottle seam", () => {
     // MUTATION-TESTED (placement): move the throttle after the handler's
     // session read and these go non-empty.
     expect(state.order).toEqual([]);
-    expect(state.upserts).toHaveLength(0);
+    expect(state.writes).toHaveLength(0);
   });
 
   it("the default (onprem) throttle is null and requests pass untouched", async () => {
@@ -665,7 +789,7 @@ describe("GET /auth/session sessionThrottle seam", () => {
 
     const res = await app.request("/");
     expect(res.status).toBe(200);
-    expect(state.upserts).toHaveLength(1);
+    expect(state.writes).toHaveLength(1);
   });
 });
 
@@ -690,7 +814,7 @@ describe("GET /auth/session: a first sign-in from two tabs at once", () => {
       onUserCreated: () => {
         seen.created += 1;
       },
-      resolveIdentityConflict: () => {
+      resolveIdentityConflict: () => () => {
         seen.conflicts += 1;
         return "reject";
       },
@@ -707,7 +831,7 @@ describe("GET /auth/session: a first sign-in from two tabs at once", () => {
   it("the tab whose insert lost writes once more onto the other tab's row, and lands in the organization", async () => {
     const seen = record();
     state.laterReads = [otherTabsRow];
-    state.upsertErrors = [clash()];
+    state.writeErrors = [clash()];
     // The other tab made the organization; this bootstrap finds it.
     state.bootstrapCreated = false;
 
@@ -718,15 +842,13 @@ describe("GET /auth/session: a first sign-in from two tabs at once", () => {
     expect("madeOwnOrganization" in body).toBe(false);
     expect(state.order).toEqual([
       "findUnique",
-      "upsert",
+      "create",
       "findUnique",
-      "upsert",
+      "update",
     ]);
     // The second write is onto the row it found: the name the other tab
     // saved is kept.
-    expect(
-      (state.upserts[1] as { update: Record<string, unknown> }).update,
-    ).not.toHaveProperty("name");
+    expect(state.writes[1]?.data).not.toHaveProperty("name");
     // Still a first sign-in, so it asks for the person's organization.
     expect(seen.isNewUser).toEqual([true]);
     expect(state.bootstraps).toBe(1);
@@ -739,51 +861,51 @@ describe("GET /auth/session: a first sign-in from two tabs at once", () => {
   it("the second write decides on the row it found: another identity's row is still refused", async () => {
     const seen = record();
     state.laterReads = [{ ...otherTabsRow, externalAuthId: "someone-else" }];
-    state.upsertErrors = [clash()];
+    state.writeErrors = [clash()];
 
     const res = await app.request("/");
     expect(res.status).toBe(409);
     expect(seen.conflicts).toBe(1);
-    expect(state.upserts).toHaveLength(1);
+    expect(state.writes).toHaveLength(1);
   });
 
   it("a clash with no row under this email is not retried", async () => {
     record();
     state.laterReads = [null];
-    state.upsertErrors = [clash()];
+    state.writeErrors = [clash()];
 
     const res = await app.request("/");
     expect(res.status).toBe(500);
-    expect(state.order).toEqual(["findUnique", "upsert", "findUnique"]);
+    expect(state.order).toEqual(["findUnique", "create", "findUnique"]);
   });
 
   it("a clash on a row this request already read is not retried", async () => {
     record();
     state.dbUser = { ...otherTabsRow };
-    state.upsertErrors = [clash()];
+    state.writeErrors = [clash()];
 
     const res = await app.request("/");
     expect(res.status).toBe(500);
-    expect(state.order).toEqual(["findUnique", "upsert"]);
+    expect(state.order).toEqual(["findUnique", "update"]);
   });
 
   it("any other failure of the first write is not retried", async () => {
     record();
     state.laterReads = [otherTabsRow];
-    state.upsertErrors = [new Error("connection lost")];
+    state.writeErrors = [new Error("connection lost")];
 
     const res = await app.request("/");
     expect(res.status).toBe(500);
-    expect(state.order).toEqual(["findUnique", "upsert"]);
+    expect(state.order).toEqual(["findUnique", "create"]);
   });
 
   it("a second clash is not retried again", async () => {
     record();
     state.laterReads = [otherTabsRow, otherTabsRow];
-    state.upsertErrors = [clash(), clash()];
+    state.writeErrors = [clash(), clash()];
 
     const res = await app.request("/");
     expect(res.status).toBe(500);
-    expect(state.upserts).toHaveLength(2);
+    expect(state.writes).toHaveLength(2);
   });
 });

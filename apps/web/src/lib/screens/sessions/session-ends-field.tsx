@@ -33,6 +33,9 @@ export interface SessionEndsFieldProps {
   disabled?: boolean;
   /** The field's word. Unset: "Ends". */
   label?: string;
+  /** The line under "When I end it". Unset: what it means for a session's
+   *  token. */
+  noEndNote?: string;
   /** The word beside the choice, on one line, where the screen is wide
    *  enough: for a form of short rows. Unset: the word over it. */
   inline?: boolean;
@@ -49,6 +52,7 @@ export const SessionEndsField = ({
   dayProblem,
   disabled,
   label = "Ends",
+  noEndNote = "Its token works until someone ends the session.",
   inline = false,
 }: SessionEndsFieldProps) => {
   const choiceId = useId();
@@ -137,7 +141,7 @@ export const SessionEndsField = ({
             inline && "sm:text-right",
           )}
         >
-          Its token works until someone ends the session.
+          {noEndNote}
         </p>
       ) : null}
     </div>

@@ -200,6 +200,53 @@ describe("resolvePublicOrigins — ONECLI_EXTERNAL_URL validation", () => {
   });
 });
 
+describe("resolvePublicOrigins: the MCP addresses", () => {
+  it("the MCP origin is the api's unless one is named", () => {
+    const api = resolvePublicOrigins({
+      externalUrl: "https://onecli.acme.com",
+    });
+    expect(api.mcp).toBe(api.api);
+    expect(api.sources.mcp).toEqual({ source: "derived" });
+    const named = resolvePublicOrigins({
+      externalUrl: "https://onecli.acme.com",
+      mcpUrl: "https://MCP.acme.com/",
+    });
+    expect(named.mcp).toBe("https://MCP.acme.com");
+    expect(named.sources.mcp).toEqual({
+      source: "set",
+      envVar: "ONECLI_MCP_URL",
+    });
+  });
+
+  it("no gateway is named for MCP calls unless the operator names one", () => {
+    expect(resolvePublicOrigins({}).mcpGateway).toBeUndefined();
+    expect(resolvePublicOrigins({ mcpGatewayUrl: "  " }).mcpGateway).toBe(
+      undefined,
+    );
+    expect(
+      resolvePublicOrigins({ mcpGatewayUrl: "http://gateway:10255/" })
+        .mcpGateway,
+    ).toBe("http://gateway:10255");
+  });
+
+  it.each([
+    ["ONECLI_MCP_URL", "mcpUrl"],
+    ["ONECLI_MCP_GATEWAY_URL", "mcpGatewayUrl"],
+  ] as const)("%s is read strictly: a plain origin", (name, field) => {
+    for (const value of [
+      "mcp.acme.com",
+      "https://mcp.acme.com/mcp",
+      "https://mcp.acme.com?x=1",
+      "https://user:pass@mcp.acme.com",
+      "ftp://mcp.acme.com",
+    ]) {
+      const refused = () => resolvePublicOrigins({ [field]: value });
+      expect(refused).toThrowError(OriginConfigError);
+      expect(refused).toThrowError(`${name}="${value}" is not a plain origin.`);
+    }
+  });
+});
+
 describe("resolvePublicOrigins — agent proxy address", () => {
   it("prefers the new name and validates it", () => {
     const r = resolvePublicOrigins({

@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -22,6 +23,7 @@ import type { AgentSession } from "@/lib/api/v2-agent-sessions";
 import type { App } from "@/lib/api/v2-apps";
 import type { V2Page } from "@/lib/api/v2-client";
 import type { Named } from "@/lib/api/v2-usage";
+import { aSummary } from "@/lib/screens/services/service-fixtures";
 
 // The address the log reads and moves. The router (a real navigation)
 // and the shallow pair (a move in place) are apart: see the stand-in.
@@ -126,6 +128,7 @@ const row = (n: number, over: Partial<ActivityRow> = {}): ActivityRow => ({
   latencyMs: 41,
   result: "allowed",
   approval: null,
+  answeredBy: null,
   serviceIds: ["svc1"],
   services: [{ id: "svc1", name: "GitHub" }],
   ...over,
@@ -151,11 +154,30 @@ const show = (search = "") => {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
-  return render(
+  const shown = render(
     <QueryClientProvider client={client}>
       <ActivityLog orgId="o1" vaultId="v1" />
     </QueryClientProvider>,
   );
+  return {
+    ...shown,
+    /** Reads the log again behind what is shown, as a change notice does. */
+    readAgain: () => act(() => client.invalidateQueries()),
+  };
+};
+
+/** Does `move` with the clock stopped: the rows it holds still are held for
+ *  the whole test, however slow the machine. How long they are held is
+ *  `use-just-pointed-at.test.ts`'s. */
+const clockStopped = (move: () => void) => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    move();
+    // A dialog gives focus back on the next tick.
+    act(() => vi.advanceTimersByTime(1));
+  } finally {
+    vi.useRealTimers();
+  }
 };
 
 beforeAll(() => {
@@ -410,7 +432,7 @@ describe("the request log", () => {
     expect(activityApi.list).toHaveBeenCalledWith({ vault: "v1" }, null);
   });
 
-  it("a held request says how it ended: Approved, Denied or Ran out, and Asked for approval while that is not known", async () => {
+  it("a held request says how it ended: Approved, Denied, Ran out or Cancelled, and Asked for approval while that is not known", async () => {
     activityApi.list.mockResolvedValue(
       page([
         row(1, { result: "approval", approval: "approved" }),
@@ -418,6 +440,8 @@ describe("the request log", () => {
         row(3, { result: "approval", approval: "expired", status: 403 }),
         row(4, { result: "approval", approval: null }),
         row(5, { result: "blocked", status: 403 }),
+        // Cancelled by its agent: nothing was sent, so it keeps its 202.
+        row(6, { result: "approval", approval: "cancelled", status: 202 }),
       ]),
     );
     show();
@@ -431,6 +455,7 @@ describe("the request log", () => {
       ["Ran out", "ask"],
       ["Asked for approval", "ask"],
       ["Blocked", "never"],
+      ["Cancelled", "ask"],
     ]);
   });
 
@@ -611,6 +636,77 @@ describe("the request log", () => {
     await userEvent.click(screen.getByRole("button", { name: /try again/i }));
     expect(await screen.findByRole("table")).toBeVisible();
   });
+
+  it("keeps its rows when one read behind them fails, and shows the next one's", async () => {
+    activityApi.list.mockResolvedValue(page([row(1)]));
+    const { readAgain } = show();
+    await screen.findByText("/repos/1");
+
+    activityApi.list.mockRejectedValue(refusal(500));
+    await readAgain();
+    expect(screen.getByText("/repos/1")).toBeVisible();
+    expect(screen.queryByText("Could not load the requests")).toBeNull();
+
+    activityApi.list.mockResolvedValue(page([row(2), row(1)]));
+    await readAgain();
+    expect(await screen.findByText("/repos/2")).toBeVisible();
+  });
+
+  describe("under a pointer on its way to a row", () => {
+    const paths = () =>
+      screen.getAllByText(/^\/repos\//).map((path) => path.textContent);
+
+    /** A log of one row, with the pointer on it as another one lands. */
+    const pointedAtAsOneLands = async () => {
+      activityApi.list.mockResolvedValue(page([row(1)]));
+      const shown = show();
+      await screen.findByText("/repos/1");
+      clockStopped(() => fireEvent.pointerMove(screen.getByText("41ms")));
+      activityApi.list.mockResolvedValue(
+        page([row(2), row(1, { latencyMs: 42 })]),
+      );
+      await shown.readAgain();
+      expect(await screen.findByText("42ms")).toBeVisible();
+      return shown;
+    };
+
+    it("keeps its rows in place, each with its newest answer, until the pointer leaves", async () => {
+      await pointedAtAsOneLands();
+      expect(paths()).toEqual(["/repos/1"]);
+
+      fireEvent.pointerLeave(screen.getByText("42ms").closest("tbody")!);
+      expect(paths()).toEqual(["/repos/2", "/repos/1"]);
+    });
+
+    it("keeps them too when a whole page of newer requests came in", async () => {
+      const { readAgain } = await pointedAtAsOneLands();
+      activityApi.list.mockResolvedValue(page([row(8), row(9)]));
+      await readAgain();
+      expect(paths()).toEqual(["/repos/1"]);
+    });
+
+    it("draws another list at once, though it has the same row", async () => {
+      await pointedAtAsOneLands();
+      activityApi.list.mockResolvedValue(page([row(9), row(1)]));
+      // Back, or a filter from the keyboard: the pointer has not left.
+      act(() => nav.shallow.push("?result=blocked"));
+      expect(await screen.findByText("/repos/9")).toBeVisible();
+      expect(paths()).toEqual(["/repos/9", "/repos/1"]);
+    });
+  });
+
+  it("takes its rows away once the API refuses them", async () => {
+    activityApi.list.mockResolvedValue(page([row(1)]));
+    const { readAgain } = show();
+    await screen.findByText("/repos/1");
+
+    activityApi.list.mockRejectedValue(refusal(403));
+    await readAgain();
+    expect(
+      await screen.findByText("Could not load the requests"),
+    ).toBeVisible();
+    expect(screen.queryByText("/repos/1")).toBeNull();
+  });
 });
 
 /** The value beside a term in the open details. */
@@ -647,7 +743,7 @@ describe("a request's details", () => {
         app: "github",
         name: "GitHub",
         state: "ready",
-        permissionSummary: { service: "allow", allow: 0, ask: 0, never: 0 },
+        permissionSummary: aSummary(),
         shared: { usable: true },
       },
     ];
@@ -773,6 +869,12 @@ describe("a request's details", () => {
           latencyMs: 53,
         }),
         row(4, { result: "approval", approval: null, latencyMs: 54 }),
+        row(5, {
+          result: "approval",
+          approval: "cancelled",
+          status: 202,
+          latencyMs: 55,
+        }),
       ]),
     );
     show();
@@ -782,6 +884,7 @@ describe("a request's details", () => {
       ["52ms", "Approved", "allow"],
       ["53ms", "Ran out", "ask"],
       ["54ms", "Asked for approval", "ask"],
+      ["55ms", "Cancelled", "ask"],
     ] as const) {
       await userEvent.click(within(table).getByText(latency));
       const dialog = await screen.findByRole("dialog");
@@ -799,6 +902,121 @@ describe("a request's details", () => {
       await userEvent.keyboard("{Escape}");
       await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     }
+  });
+
+  it("says who approved or denied a held request, in the log and in its details", async () => {
+    activityApi.list.mockResolvedValue(
+      page([
+        row(1, {
+          result: "approval",
+          approval: "approved",
+          answeredBy: { person: "Dana Levi", left: false },
+          latencyMs: 51,
+        }),
+        row(2, {
+          result: "approval",
+          approval: "denied",
+          answeredBy: { person: "Sam Ortiz", left: true },
+          latencyMs: 52,
+        }),
+        row(3, {
+          result: "approval",
+          approval: "approved",
+          answeredBy: { person: null, left: true },
+          latencyMs: 53,
+        }),
+        // Who answered is not known, and nobody answered: no such line.
+        row(4, { result: "approval", approval: "approved", latencyMs: 54 }),
+        row(5, { result: "approval", approval: "expired", latencyMs: 55 }),
+      ]),
+    );
+    show();
+    const table = await screen.findByRole("table");
+    for (const [latency, term, words] of [
+      ["51ms", "Approved by", "Dana Levi"],
+      ["52ms", "Denied by", "Sam Ortiz (left)"],
+      ["53ms", "Approved by", "A former member"],
+      ["54ms", null, null],
+      ["55ms", null, null],
+    ] as const) {
+      const cell = within(table).getByText(latency);
+      if (words) expect(cell.closest("tr")).toHaveTextContent(words);
+      await userEvent.click(cell);
+      const dialog = await screen.findByRole("dialog");
+      if (term) expect(fact(dialog, term)).toHaveTextContent(words);
+      else
+        expect(
+          within(dialog).queryByText(/ by$/, { selector: "dt" }),
+        ).toBeNull();
+      await userEvent.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    }
+  });
+
+  it("follows a held request that is answered while they are open, even once its row is off the page", async () => {
+    const held = row(1, { result: "approval", status: 202 });
+    activityApi.list.mockResolvedValue(page([held]));
+    const { readAgain } = show();
+    await screen.findByRole("table");
+    await userEvent.click(screen.getByText("41ms"));
+    const dialog = await screen.findByRole("dialog");
+    expect(fact(dialog, "Result")).toHaveTextContent("Asked for approval");
+
+    // Newer requests fill the page, and then it is answered.
+    let now = held;
+    activityApi.list.mockImplementation(async ({ from }) =>
+      page(from === held.createdAt ? [now] : [row(3), row(2)]),
+    );
+    await readAgain();
+    expect(fact(dialog, "Result")).toHaveTextContent("Asked for approval");
+    now = row(1, { result: "approval", approval: "approved" });
+    await readAgain();
+    await waitFor(() =>
+      expect(fact(dialog, "Result")).toHaveTextContent("Approved"),
+    );
+    expect(fact(dialog, "Status")).toHaveTextContent("200");
+    expect(activityApi.list).toHaveBeenLastCalledWith(
+      {
+        vault: "v1",
+        session: "a1",
+        result: "approval",
+        from: held.createdAt,
+        to: held.createdAt,
+      },
+      null,
+    );
+  });
+
+  it("reads nothing more of a request that is over", async () => {
+    activityApi.list.mockResolvedValue(page([row(1)]));
+    show();
+    await screen.findByRole("table");
+    await userEvent.click(screen.getByText("41ms"));
+    await screen.findByRole("dialog");
+    expect(activityApi.list).toHaveBeenCalledTimes(1);
+  });
+
+  it("holds the log still behind them, so closing finds their row where it was", async () => {
+    activityApi.list.mockResolvedValue(page([row(1)]));
+    const { readAgain } = show();
+    await screen.findByRole("table");
+    await userEvent.click(screen.getByText("41ms"));
+    const dialog = await screen.findByRole("dialog");
+
+    activityApi.list.mockResolvedValue(page([row(2), row(1)]));
+    await readAgain();
+    expect(screen.queryByText("/repos/2")).toBeNull();
+
+    clockStopped(() => fireEvent.keyDown(dialog, { key: "Escape" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", {
+          name: "Details of GET api.github.com/repos/1",
+        }),
+      ).toHaveFocus(),
+    );
+    expect(screen.queryByText("/repos/2")).toBeNull();
   });
 
   it("opens from the keyboard on the endpoint, and gives focus back to it on close", async () => {

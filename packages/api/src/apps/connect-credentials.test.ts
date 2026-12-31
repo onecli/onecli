@@ -261,7 +261,11 @@ describe("resolveConnectCredentials", () => {
       ORG,
     );
     expect(result).toMatchObject({ ok: true });
-    expect(result.ok && result.metadata).toEqual({ email: "ada@acme.io" });
+    // With the form that made it: an app can offer one beside its sign-in.
+    expect(result.ok && result.metadata).toEqual({
+      email: "ada@acme.io",
+      connectedWith: "api_key",
+    });
   });
 
   it("validates credentials_import group fields by privateKey presence", async () => {

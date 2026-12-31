@@ -48,6 +48,7 @@ describe("the activity and usage answers have no value-named field", () => {
   it("an activity row has exactly the fields the log draws from", () => {
     expect(Object.keys(activitySchema.shape).sort()).toEqual(
       [
+        "answeredBy",
         "approval",
         "sessionId",
         "sessionName",
@@ -71,6 +72,12 @@ describe("the activity and usage answers have no value-named field", () => {
         .filter((name) => name.startsWith("services."))
         .sort(),
     ).toEqual(["services.id", "services.name"]);
+    // Who answered is a name and whether they left: never a user id.
+    expect(
+      fieldNames(activitySchema)
+        .filter((name) => name.startsWith("answeredBy."))
+        .sort(),
+    ).toEqual(["answeredBy.left", "answeredBy.person"]);
   });
 
   it("the walk sees a nested value-named field", () => {

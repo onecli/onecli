@@ -132,13 +132,18 @@ export const pausedSentence = (startedBy: AgentSessionStartedBy): string => {
  * the machine ("ci-runner"), the device with its person ("ada-mbp, Ada
  * Lovelace's device"), either keeping its name once deleted, else the
  * person, else "A removed account" once theirs is gone. How a person
- * started it (the dashboard, a key, a request) is left out.
+ * started it (the dashboard, a key, a request) is left out, but for a chat
+ * app they connected: "Ada Lovelace from ChatGPT".
  */
 export const starterLabel = ({
   identity,
   person,
+  mcpApp,
 }: AgentSessionStartedBy): string => {
-  if (!identity) return person ?? "A removed account";
+  if (!identity) {
+    const who = person ?? "A removed account";
+    return mcpApp ? `${who} from ${mcpApp.name}` : who;
+  }
   const whose =
     identity.kind === "device" && person ? `, ${person}'s device` : "";
   return `${identity.name}${whose}${identity.deleted ? ", deleted" : ""}`;

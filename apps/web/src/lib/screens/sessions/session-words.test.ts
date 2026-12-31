@@ -25,6 +25,7 @@ const by = (over: Partial<AgentSessionStartedBy>): AgentSessionStartedBy => ({
   keyName: null,
   yourKey: null,
   identity: null,
+  mcpApp: null,
   ...over,
 });
 
@@ -66,6 +67,16 @@ describe("who started a session", () => {
       "Ada Lovelace",
     );
     expect(starterLabel(by({ via: "request" }))).toBe("Ada Lovelace");
+  });
+
+  it("names the chat app a person connected, after the person", () => {
+    const mcpApp = { id: "chatgpt" as const, name: "ChatGPT" };
+    expect(starterLabel(by({ via: "mcp", mcpApp }))).toBe(
+      "Ada Lovelace from ChatGPT",
+    );
+    expect(starterLabel(by({ via: "mcp", person: null, mcpApp }))).toBe(
+      "A removed account from ChatGPT",
+    );
   });
 
   it("says a removed account when the person is gone", () => {
