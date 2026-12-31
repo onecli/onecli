@@ -3,7 +3,8 @@
 // --print-resolved prints the addresses the stack would advertise), and its
 // upgrade of a database from before 3.2 (--upgrade-database and
 // --fix-gateway-data-owner, against a stub docker on PATH). The last tests
-// run a whole update, on stubs. Each case runs against a scratch HOME, so nothing touches a real install.
+// run a whole install or update, on stubs. Each case runs against a scratch
+// HOME, so nothing touches a real install.
 
 import { execFileSync, spawnSync } from "node:child_process";
 import {
@@ -21,8 +22,12 @@ import assert from "node:assert/strict";
 
 const SCRIPT = new URL("./install.sh", import.meta.url).pathname;
 
-const run = (args, env = {}) => {
+const run = (args, env = {}, envFile) => {
   const home = mkdtempSync(join(tmpdir(), "onecli-install-test-"));
+  if (envFile !== undefined) {
+    mkdirSync(join(home, ".onecli"));
+    writeFileSync(join(home, ".onecli", ".env"), envFile);
+  }
   const { status, stdout, stderr } = spawnSync("sh", [SCRIPT, ...args], {
     env: { PATH: process.env.PATH, HOME: home, ...env },
     encoding: "utf8",
@@ -651,122 +656,14 @@ test("the gateway's files are checked with the target gateway image, as root", (
 });
 
 /**
- * A `docker` on PATH for the encryption key step alone. It lists `volumes`
- * (exiting with `lsCode`), and `docker run` runs the script's own command on a
- * folder that stands in for the volume, then exits with `runCode` when set.
- * The folder holds `key` in the key's file, or a folder by that name, which
- * is there and cannot be read, when `unreadable`. It logs each call.
- */
-const stubKeyVolume = ({
-  volumes = [],
-  key,
-  unreadable = false,
-  runCode = 0,
-  lsCode = 0,
-}) => {
-  const bin = mkdtempSync(join(tmpdir(), "onecli-key-stub-"));
-  const log = join(bin, "calls.log");
-  const data = join(bin, "data");
-  mkdirSync(data);
-  const file = join(data, "secret-encryption-key");
-  if (unreadable) mkdirSync(file);
-  else if (key !== undefined) writeFileSync(file, key);
-  writeFileSync(
-    join(bin, "docker"),
-    `#!/bin/sh
-echo "$*" >> "${log}"
-case "$1" in
-  volume) [ ${lsCode} -eq 0 ] || exit ${lsCode}; printf '%s\\n' ${volumes.join(" ")} ;;
-  run)
-    for last in "$@"; do :; done
-    sh -c "$(printf '%s' "$last" | sed 's#/data#${data}#g')"
-    code=$?
-    [ ${runCode} -eq 0 ] || exit ${runCode}
-    exit $code ;;
-esac
-`,
-    { mode: 0o755 },
-  );
-  const calls = () => readFileSync(log, "utf8");
-  return { bin, PATH: `${bin}:${process.env.PATH}`, calls };
-};
-
-const FAKE_KEY = Buffer.alloc(32, 9).toString("base64");
-
-test("a pre-2.0 volume's encryption key is carried over, and never printed", () => {
-  const docker = stubKeyVolume({
-    volumes: ["onecli_app-data"],
-    key: `${FAKE_KEY}\n`,
-  });
-  const r = run(["--provision-encryption-key"], { PATH: docker.PATH });
-  assert.equal(r.status, 0, r.stderr);
-  assert.equal(readEnv(r), `SECRET_ENCRYPTION_KEY=${FAKE_KEY}\n`);
-  assert.ok(!(r.stdout + r.stderr).includes(FAKE_KEY));
-  rmSync(r.home, { recursive: true, force: true });
-  rmSync(docker.bin, { recursive: true, force: true });
-});
-
-test("a new encryption key is made only when no volume holds one", () => {
-  for (const [volumes, reads, key] of [
-    [["onecli_app-data"], true],
-    // An empty file is no key: those images made a new one over it too.
-    [["onecli_app-data"], true, ""],
-    [["old_onecli_app-data", "onecli_pgdata"], false],
-    [[], false],
-  ]) {
-    const docker = stubKeyVolume({ volumes, key });
-    const r = run(["--provision-encryption-key"], { PATH: docker.PATH });
-    assert.equal(r.status, 0, r.stderr);
-    const made = readEnv(r).match(/^SECRET_ENCRYPTION_KEY=(.*)$/m)?.[1];
-    assert.equal(Buffer.from(made, "base64").length, 32);
-    assert.equal(/^run /m.test(docker.calls()), reads, volumes.join());
-    rmSync(r.home, { recursive: true, force: true });
-    rmSync(docker.bin, { recursive: true, force: true });
-  }
-});
-
-test("a volume that could not be read stops the install and writes no key", () => {
-  for (const fixture of [
-    { volumes: ["onecli_app-data"], runCode: 125 },
-    { volumes: ["onecli_app-data"], unreadable: true },
-    // The key came out before the failure: still not a key to trust.
-    { volumes: ["onecli_app-data"], key: FAKE_KEY, runCode: 1 },
-    { lsCode: 1 },
-  ]) {
-    const docker = stubKeyVolume(fixture);
-    const r = run(["--provision-encryption-key"], { PATH: docker.PATH });
-    assert.equal(r.status, 1, JSON.stringify(fixture));
-    assert.match(r.stderr, /Could not check the Docker volume onecli_app-data/);
-    assert.ok(!(r.stdout + r.stderr).includes(FAKE_KEY));
-    assert.throws(() => readEnv(r), { code: "ENOENT" });
-    rmSync(r.home, { recursive: true, force: true });
-    rmSync(docker.bin, { recursive: true, force: true });
-  }
-});
-
-test("an encryption key already in the .env is kept, and the volume not read", () => {
-  const docker = stubKeyVolume({
-    volumes: ["onecli_app-data"],
-    key: `${FAKE_KEY}\n`,
-  });
-  const home = mkdtempSync(join(tmpdir(), "onecli-install-test-"));
-  mkdirSync(join(home, ".onecli"));
-  const env = join(home, ".onecli", ".env");
-  writeFileSync(env, "SECRET_ENCRYPTION_KEY=kept\n");
-  execFileSync("sh", [SCRIPT, "--provision-encryption-key"], {
-    env: { PATH: docker.PATH, HOME: home },
-  });
-  assert.equal(readFileSync(env, "utf8"), "SECRET_ENCRYPTION_KEY=kept\n");
-  assert.throws(() => docker.calls(), { code: "ENOENT" });
-  rmSync(home, { recursive: true, force: true });
-  rmSync(docker.bin, { recursive: true, force: true });
-});
-
-/**
  * A PATH that runs the whole install offline. `docker` logs each call, reports
  * a running stack when `running` (until `down`), and keeps the volumes named.
  * The requested version's `compose pull` exits with `pullCode`, 3.1.0's with
- * `movePullCode`, and `docker run` with `runCode`. With a database volume, its
+ * `movePullCode`, and `docker volume ls` with `lsCode`. Reading a pre-2.0
+ * volume runs the script's own command on a folder that stands in for it, then
+ * exits with `runCode` when set. The folder holds `key` in the key's file, or
+ * a folder by that name, which is there and cannot be read, when `unreadable`.
+ * With a database volume, its
  * postgres answers `tables` (see stubDatabase) once `up` or while the old
  * stack runs, unless `askable` is false, when only a started one answers.
  * `curl` writes a stub compose file and exits with `curlCode` for 3.1.0's.
@@ -783,9 +680,17 @@ const stubUpdate = ({
   askable = true,
   movePullCode = 0,
   curlCode = 0,
+  lsCode = 0,
+  key,
+  unreadable = false,
   runCode = 0,
 }) => {
   const bin = mkdtempSync(join(tmpdir(), "onecli-update-stub-"));
+  const data = join(bin, "data");
+  const keyFile = join(data, "secret-encryption-key");
+  mkdirSync(data);
+  if (unreadable) mkdirSync(keyFile);
+  else if (key !== undefined) writeFileSync(keyFile, key);
   const log = join(bin, "docker.log");
   const up = join(bin, "up");
   const postgres = join(bin, "postgres");
@@ -812,9 +717,14 @@ case "$*" in
 esac
 case "$*" in
   "ps -"*) [ -f "${up}" ] && echo deadbeef; exit 0 ;;
-  "volume ls"*) printf '%s\\n' ${volumes.join(" ")} ;;
+  "volume ls"*) [ ${lsCode} -eq 0 ] || exit ${lsCode}; printf '%s\\n' ${volumes.join(" ")} ;;
   "volume inspect"*) case " ${volumes.join(" ")} " in *" $3 "*) exit 0 ;; esac; exit 1 ;;
-  "run "*) exit ${runCode} ;;
+  "run "*"_app-data:/data:ro"*)
+    for last in "$@"; do :; done
+    sh -c "$(printf '%s' "$last" | sed 's#/data#${data}#g')"
+    code=$?
+    [ ${runCode} -eq 0 ] || exit ${runCode}
+    exit $code ;;
   *vault-move.yml*" pull "*) exit ${movePullCode} ;;
   *" pull") exit ${pullCode} ;;
   *" down"*) rm -f "${up}" "${postgres}" ;;
@@ -841,21 +751,31 @@ while [ $# -gt 0 ]; do [ "$1" = -o ] && printf "services: {}\\n" > "$2"; shift; 
       .map((line) => line.match(/^(3\.1\.0 )?compose -p \S+ -f \S+ (\S+)/))
       .filter(Boolean)
       .map(([, step = "", command]) => `${step}${command}`);
-  return { bin, PATH: `${bin}:${process.env.PATH}`, steps };
+  const volumeRead = () => readFileSync(log, "utf8").includes(":/data:ro");
+  return { bin, PATH: `${bin}:${process.env.PATH}`, steps, volumeRead };
 };
 
-/** A whole update against a stub: what it did, with its scratch files gone. */
-const update = (fixture) => {
+/**
+ * A whole install or update against a stub, on top of `envFile` when given:
+ * what it did, with its scratch files gone.
+ */
+const update = ({ envFile, ...fixture }) => {
   const stub = stubUpdate(fixture);
-  const r = run([], { PATH: stub.PATH, ONECLI_BIND_HOST: "127.0.0.1" });
+  const r = run(
+    [],
+    { PATH: stub.PATH, ONECLI_BIND_HOST: "127.0.0.1" },
+    envFile,
+  );
   const env = readEnv(r);
+  const key = env.match(/^SECRET_ENCRYPTION_KEY=(.*)$/m)?.[1];
   const leftover = existsSync(
     join(r.home, ".onecli", "docker-compose.vault-move.yml"),
   );
   const steps = stub.steps();
+  const volumeRead = stub.volumeRead();
   rmSync(r.home, { recursive: true, force: true });
   rmSync(stub.bin, { recursive: true, force: true });
-  return { ...r, env, leftover, steps };
+  return { ...r, key, leftover, steps, volumeRead };
 };
 
 test("a failed pull exits before it stops a running install", () => {
@@ -946,6 +866,58 @@ test("an unreadable pre-2.0 key stops the update before anything else changes", 
   assert.equal(r.status, 1);
   assert.match(r.stderr, /No new key was made/);
   assert.match(r.stderr, /Your running OneCLI was not stopped/);
-  assert.doesNotMatch(r.env, /^SECRET_ENCRYPTION_KEY=/m);
+  assert.equal(r.key, undefined);
   assert.deepEqual(r.steps, []);
+});
+
+const FAKE_KEY = Buffer.alloc(32, 9).toString("base64");
+
+test("a pre-2.0 volume's encryption key is carried over, and never printed", () => {
+  const r = update({ volumes: ["onecli_app-data"], key: `${FAKE_KEY}\n` });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.key, FAKE_KEY);
+  assert.ok(!(r.stdout + r.stderr).includes(FAKE_KEY));
+});
+
+test("a new encryption key is made only when no volume holds one", () => {
+  for (const [volumes, reads, key] of [
+    [["onecli_app-data"], true],
+    // An empty file is no key: those images made a new one over it too.
+    [["onecli_app-data"], true, ""],
+    [["old_onecli_app-data"], false],
+    [[], false],
+  ]) {
+    const r = update({ volumes, key });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(Buffer.from(r.key, "base64").length, 32);
+    assert.equal(r.volumeRead, reads, volumes.join());
+  }
+});
+
+test("a volume that could not be read stops the install and writes no key", () => {
+  for (const fixture of [
+    { volumes: ["onecli_app-data"], runCode: 125 },
+    { volumes: ["onecli_app-data"], unreadable: true },
+    // The key came out before the failure: still not a key to trust.
+    { volumes: ["onecli_app-data"], key: FAKE_KEY, runCode: 1 },
+    { lsCode: 1 },
+  ]) {
+    const r = update(fixture);
+    assert.equal(r.status, 1, JSON.stringify(fixture));
+    assert.match(r.stderr, /Could not check the Docker volume onecli_app-data/);
+    assert.ok(!(r.stdout + r.stderr).includes(FAKE_KEY));
+    assert.equal(r.key, undefined);
+    assert.deepEqual(r.steps, []);
+  }
+});
+
+test("an encryption key already in the .env is kept, and the volume not read", () => {
+  const r = update({
+    volumes: ["onecli_app-data"],
+    key: `${FAKE_KEY}\n`,
+    envFile: "SECRET_ENCRYPTION_KEY=kept\n",
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.key, "kept");
+  assert.ok(!r.volumeRead);
 });

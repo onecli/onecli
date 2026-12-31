@@ -851,14 +851,6 @@ if [ "$1" = "--provision-postgres-password" ]; then
   exit 0
 fi
 
-# Hidden verification hook: provision only the encryption key against
-# $HOME/.onecli/.env, so tests can assert it with a stub docker on PATH.
-if [ "$1" = "--provision-encryption-key" ]; then
-  mkdir -p "$INSTALL_DIR"
-  provision_encryption_key
-  exit $?
-fi
-
 # Hidden verification hook: print the addresses the stack would advertise.
 if [ "$1" = "--print-resolved" ]; then
   ONECLI_BIND_HOST=$(detect_bind_host)
