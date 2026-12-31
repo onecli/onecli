@@ -3,10 +3,10 @@
 </p>
 
 <p align="center">
-  <a href="#quick-start"><img alt="Quick start" src="assets/nav/start.png" height="42"></a>
-  <a href="https://onecli.sh"><img alt="Website" src="assets/nav/website.png" height="42"></a>
-  <a href="https://onecli.sh/docs"><img alt="Docs" src="assets/nav/docs.png" height="42"></a>
-  <a href="https://discord.gg/PSztzsQB3g"><img alt="Discord" src="assets/nav/discord.png" height="42"></a>
+  <a href="#quick-start"><img alt="Quick start" src="assets/nav/start.svg" width="156" height="42"></a>
+  <a href="https://onecli.sh"><img alt="Website" src="assets/nav/website.svg" width="125" height="42"></a>
+  <a href="https://onecli.sh/docs"><img alt="Docs" src="assets/nav/docs.svg" width="93" height="42"></a>
+  <a href="https://discord.gg/PSztzsQB3g"><img alt="Discord" src="assets/nav/discord.svg" width="120" height="42"></a>
 </p>
 
 <p align="center">
@@ -89,12 +89,15 @@ Agents like Claude Code, Hermes and OpenClaw can't do much without your GitHub t
 A service is a connected app, an API key or an LLM key. The value is encrypted when you save it and nobody sees it again, you included.
 
 <p align="center">
-  <img alt="The OneCLI dashboard showing the Services page of a vault called Engineering. It has five services: API keys for Linear, Sentry and Stripe, and LLM keys for OpenAI and Anthropic. Each row shows the host the key works on and a link to manage what agents may do with it." src="assets/product-vault.png" width="100%">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/product-vault-dark.png">
+    <img alt="The OneCLI dashboard showing the Services page of a vault called Engineering. It has eight services: the connected apps GitHub, Gmail, Linear, Notion, Stripe and Supabase, and LLM keys for Claude and OpenAI. Each row shows the host the service works on, whether agents may read and write with it, and a link to manage its permissions." src="assets/product-vault-light.png" width="100%">
+  </picture>
 </p>
 
 #### 2. Start an agent session
 
-Paste this prompt into the coding agent you already use, such as Claude Code or Codex, then approve its sign-in in your browser:
+Paste this prompt into the coding agent you already use, such as Claude Code or Codex, then approve its sign-in in your browser. The prompt sets you up on OneCLI Cloud. Self-hosting? [Install it first](#self-hosted), then use the prompt your own dashboard shows.
 
 > [!TIP]
 >
@@ -130,7 +133,7 @@ It keeps making API calls the way it always did. The gateway checks that the ses
 
 - **Agents:** Claude Code, Codex, Cursor, Hermes, OpenClaw, OpenCode, or one you wrote yourself.
 - **Sandboxes:** E2B, Daytona, boat, Modal and Vercel Sandbox. An agent in Docker, on a Linux server, in a CI job or on a Mac can use an agent session too. On Windows, use WSL.
-- **Connected apps:** GitHub, GitLab, Gmail, Google Drive, Google Calendar, Linear, Notion, Jira, Salesforce, HubSpot, Sentry, Datadog and more, about 75 apps in all. Most of them sign in with OAuth, so there's no key to copy. On a self-hosted install, those need your own OAuth app first, which you add in Settings.
+- **Connected apps:** GitHub, GitLab, Gmail, Google Drive, Google Calendar, Linear, Notion, Jira, Salesforce, HubSpot, Sentry, Datadog and more, about 75 apps in all. Most of them sign in with OAuth, so there's no key to copy. On a self-hosted install, apps that take a key, like Stripe, Datadog and Vercel, work right away. The OAuth ones need your own OAuth app first, which you add in Settings.
 - **API keys and LLM keys:** Stripe, OpenAI, Anthropic, and anything else that takes a key. Postgres too.
 - **Secret managers:** a vault can also fetch keys on demand from [Bitwarden or 1Password](docs/vault-integration.md), so they're never stored in OneCLI.
 
@@ -145,7 +148,7 @@ It keeps making API calls the way it always did. The gateway checks that the ses
 A vault is a box of services. An agent reaches it through an agent session. What an agent can reach comes down to three rules:
 
 - **One session, one vault.** A session lists the services you picked from its vault, and the agent can use those and nothing else. An agent that needs two vaults gets two sessions.
-- **One service, one vault.** A service belongs to the vault it was added to. When two vaults need the same key, put a copy in each. On OneCLI Cloud an admin can also share one service with several vaults: see the table below.
+- **One service, one vault.** A service belongs to the vault it was added to. When two vaults need the same key, put a copy in each.
 - **A session picks services, not permissions.** What an agent may do with a service is set on the service, and it is the same for every session. If one agent should reach less, give its session fewer services.
 
 <br>
@@ -155,18 +158,20 @@ A vault is a box of services. An agent reaches it through an agent session. What
 ### <img alt="" src="assets/icons/approve.svg" width="24" height="29" align="absmiddle"> Permissions and approvals
 
 <p align="center">
-  <img alt="A GitHub service with three tools: List issues is set to always allow, Create pull request to needs approval, Delete branch to never. Next to it, a held request waits for a person to approve or deny." src="assets/permissions.png" width="100%">
+  <img alt="A GitHub service with three tools: List issues is set to always allow, Create pull request to needs approval, Delete branch to never. Next to it, a request waits for a person to approve or deny." src="assets/permissions.png" width="100%">
 </p>
 
 Permissions live on the service, one tool at a time, and they apply to every agent session that has it.
 
-| Setting                     | What happens to the request                                                                                                          |
-| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| 🟢&nbsp;Always&nbsp;allow   | The gateway attaches the key and sends the request.                                                                                  |
-| 🟡&nbsp;Needs&nbsp;approval | The request waits, for up to 3 minutes, until someone who can use the vault approves or denies it. If nobody answers, it isn't sent. |
-| 🔴&nbsp;Never               | Agents do not get the key. On one tool, that call is refused. On a whole service, a call to its host goes out without the key.       |
+| Setting                     | What happens to the request                                                                                                                                                  |
+| --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 🟢&nbsp;Always&nbsp;allow   | The gateway attaches the key and sends the request.                                                                                                                          |
+| 🟡&nbsp;Needs&nbsp;approval | Nothing is sent yet, and the agent gets a link for its person. Anyone who can use the vault has 15 minutes to approve or deny the request. If nobody answers, it isn't sent. |
+| 🔴&nbsp;Never               | Agents do not get the key. On one tool, that call is refused. On a whole service, a call to its host goes out without the key.                                               |
 
 Every new service starts as always allow: each tool of a connected app, and every API key and LLM key. A session that has it can use it right away. To make an action wait for a person, or to block it, change that tool's setting on the service.
+
+A few requests, such as a Postgres query, wait on their open connection for up to 3 minutes instead. The [approvals guide](https://onecli.sh/docs/guides/approvals) explains both.
 
 <br>
 
@@ -190,9 +195,9 @@ onecli check POST https://api.github.com/repos/acme/app/issues
 onecli exec -- gh issue create --title "Flaky test"
 ```
 
-`onecli exec` works on an agent that's already running. To make it permanent, `onecli attach` writes the OneCLI skill and proxy settings into the agent's own config, and they apply from its next start.
+`onecli exec` covers one command, and works on an agent that's already running. On the agent's own machine, `onecli connect` covers every command: it adds the session's settings to the shell's login profile, which new login shells read, and to Claude Code's settings if Claude Code is set up there.
 
-The commands come from the [OneCLI CLI](https://github.com/onecli/onecli-cli): `curl -fsSL onecli.sh/cli/install | sh`. There are SDKs for [Node.js](https://github.com/onecli/node-sdk) and [Python](https://github.com/onecli/python-sdk) as well.
+The commands come from the [OneCLI CLI](https://github.com/onecli/onecli-cli): `curl -fsSL https://onecli.sh/cli/install | sh`. There are SDKs for [Node.js](https://github.com/onecli/node-sdk) and [Python](https://github.com/onecli/python-sdk) as well.
 
 <br>
 
@@ -220,12 +225,12 @@ You get **5,000 credits a month** at no cost. You spend one credit each time One
 #### <img alt="" src="assets/icons/server.svg" width="18" height="22" align="absmiddle"> Self-hosted
 
 ```bash
-git clone https://github.com/onecli/onecli.git && cd onecli
-pnpm install
-pnpm run setup
+curl -fsSL https://onecli.sh/install | sh
 ```
 
-Setup runs the stack in Docker and prints its address when it finishes: http://localhost:10254 on macOS and Windows, the Docker bridge address (usually http://172.17.0.1:10254) on Linux. Open it, create your account and paste the prompt the dashboard shows into your coding agent. It includes your install's address.
+All it needs is Docker with Compose 2.24 or newer. On Windows, run it in WSL. It starts OneCLI and prints the dashboard's address. Open it, create your account and paste the prompt the dashboard shows into your coding agent.
+
+Your own install doesn't use credits. To read the code first, [set it up from a clone](docs/self-hosting.md#from-a-clone).
 
 </td>
 </tr>
@@ -239,16 +244,7 @@ On Kubernetes, use the [Helm chart](charts/onecli/README.md): `helm install onec
 
 Everything in this repository is Apache-2.0, and it's the whole product for one person: as many vaults, services and agent sessions as you want, plus the gateway, the dashboard, the API and the CLI.
 
-A team needs more than that: other people, vaults they share, single sign-on. That part is [OneCLI Cloud](https://onecli.sh), which we host.
-
-|                                                             | Open source | OneCLI Cloud |
-| ----------------------------------------------------------- | :---------: | :----------: |
-| Vaults, services, agent sessions, permissions and approvals |     ✅      |      ✅      |
-| Hosting                                                     |     You     |    OneCLI    |
-| Members, invites and roles                                  |     ➖      |      ✅      |
-| Vaults shared with chosen people                            |     ➖      |      ✅      |
-| Shared services: keys and apps an admin shares with vaults  |     ➖      |      ✅      |
-| Single sign-on, groups and user provisioning                |     ➖      |      ✅      |
+For a team, [OneCLI Cloud](https://onecli.sh) adds members and roles, shared vaults and services, and single sign-on. We host it.
 
 <br>
 
@@ -258,7 +254,7 @@ A team needs more than that: other people, vaults they share, single sign-on. Th
 
 - **Encrypted at rest.** Values are stored with AES-256-GCM and only decrypted at the moment a request needs them.
 - **Write-only.** You can put a value in. No API route gives one back, whether the caller is an agent, the dashboard or the CLI.
-- **Encrypted in transit.** On OneCLI Cloud the hop from the agent to the gateway is TLS as well. A self-hosted gateway takes agents over plain HTTP until you give it a certificate, so keep its port private.
+- **Encrypted in transit.** The hop from the agent to the gateway is TLS too: always on OneCLI Cloud, and on your own install once you give the gateway a certificate. Until then that hop is plain HTTP, so keep the gateway's port private.
 - **Fails closed.** When the gateway can't tell whether a request is allowed, it doesn't send it.
 - **SOC 2 Type II.** OneCLI Cloud has a SOC 2 Type II report. You can find it in the [trust center](https://trust.onecli.sh).
 

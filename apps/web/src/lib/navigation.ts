@@ -259,6 +259,21 @@ export const sessionPath = (
   return `${vaultPath(orgId, vaultId, "sessions")}?${query.toString()}`;
 };
 
+/** `?request=` on the approve page: the request to show first. */
+export const APPROVE_REQUEST_PARAM = "request";
+
+/**
+ * `/approve/<vaultId>/<sessionId>?request=<requestId>`: the page that shows
+ * what waits for one agent session, opened on that request. It names no
+ * organization: the page finds the vault's.
+ */
+export const approvePath = (
+  vaultId: string,
+  sessionId: string,
+  requestId: string,
+): string =>
+  `/approve/${seg(vaultId)}/${seg(sessionId)}?${new URLSearchParams({ [APPROVE_REQUEST_PARAM]: requestId }).toString()}`;
+
 /** `/o/<orgId>/usage/activity`: Usage's Activity tab, the request log
  *  over every vault the person can use. */
 export const usageActivityPath = (orgId: string): string =>
@@ -411,6 +426,11 @@ export interface AppConnectOptions {
   /** Go to the app's sign-in at once, with no countdown (a link the
    *  person opened to connect just this). */
   now?: boolean;
+  /** One more account of an app the vault has. */
+  another?: boolean;
+  /** The agent session whose link opened the connect: the page it ends on
+   *  offers to let that session use the app. */
+  sessionId?: string;
 }
 
 /** `/app-connect/<app>`: the connect window of one app. */
@@ -423,6 +443,8 @@ export const appConnectPath = (
     settingsOrgId,
     method,
     now,
+    another,
+    sessionId,
   }: AppConnectOptions = {},
 ): string => {
   const query = new URLSearchParams();
@@ -432,6 +454,8 @@ export const appConnectPath = (
   if (settingsOrgId) query.set("settingsOrg", settingsOrgId);
   if (method) query.set("method", method);
   if (now) query.set("start", "now");
+  if (another) query.set("another", "1");
+  if (sessionId) query.set("session", sessionId);
   const qs = query.toString();
   return `/app-connect/${seg(appId)}${qs ? `?${qs}` : ""}`;
 };

@@ -33,7 +33,11 @@ const pagesOf = (vaults: Vault[], firstPageVaults: Vault[]) => ({
   data: { vaults, firstPageVaults, pagesRead: 1 },
 });
 
-const ASK = { kind: "add_host", host: "api.example.com" } as const;
+const ASK = {
+  kind: "add_host",
+  host: "api.example.com",
+  session: null,
+} as const;
 
 afterEach(() => {
   cleanup();
@@ -53,6 +57,16 @@ describe("a connect link's pick of a vault", () => {
     expect(field).toHaveTextContent("Shared");
     fireEvent.click(screen.getByRole("button", { name: "Continue" }));
     expect(router.push.mock.calls[0]?.[0]).toContain("/v/v1/");
+  });
+
+  it("leaves out the agent session of the link: it is of another vault", () => {
+    const mine = aVault({ id: "v2", name: "Mine", createdByYou: true });
+    read.vaults = pagesOf([mine], [mine]);
+    render(<VaultLinkPick ask={{ ...ASK, session: "ag1" }} />);
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    expect(router.push).toHaveBeenCalledExactlyOnceWith(
+      "/o/o1/v/v2/connect?add=api.example.com",
+    );
   });
 
   it("starts on the vault the person made when the first page has it", () => {

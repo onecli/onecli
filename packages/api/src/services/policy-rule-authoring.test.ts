@@ -130,6 +130,33 @@ describe("createPolicyRule requires at least one target (Layer 2)", () => {
   });
 });
 
+describe("updatePolicyRule asks the gate about a new approval only", () => {
+  const askedFor = async (
+    stored: boolean,
+    requireApproval: boolean | undefined,
+  ) => {
+    state.existing = { ...ruleRow(), action: "allow", requireApproval: stored };
+    await updatePolicyRule(SCOPE, "r1", { name: "R", requireApproval }, USER);
+    return gate.assertAllowed.mock.calls;
+  };
+
+  it("asks when the rule had none", async () => {
+    expect(await askedFor(false, true)).toEqual([[SCOPE, ["manual_approval"]]]);
+  });
+
+  it("does not ask when it has one, loses it, or the edit leaves it out", async () => {
+    for (const [stored, sent] of [
+      [true, true],
+      [true, false],
+      [true, undefined],
+      [false, undefined],
+    ] as const) {
+      gate.assertAllowed.mockClear();
+      expect(await askedFor(stored, sent)).toEqual([[SCOPE, []]]);
+    }
+  });
+});
+
 describe("updatePolicyRule rejects clearing a rule's targets (Layer 2)", () => {
   it("rejects a provided empty targets array with 422", async () => {
     await expect(

@@ -54,8 +54,10 @@ const AwsRoleConnectPage = () => {
       }}
       hasDefaults={true}
       connectionId={connectionId}
+      another={searchParams.get("another") === "1"}
       vaultId={scope.vaultId}
       orgId={scope.orgId}
+      sessionId={searchParams.get("session") ?? undefined}
       preContent={
         <AwsTrustPolicyInfo
           externalId={externalId ?? null}

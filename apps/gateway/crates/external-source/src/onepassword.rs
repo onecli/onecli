@@ -14,21 +14,19 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use crypto::{owners, CryptoService, Secret};
-use dashmap::DashMap;
 use db::ExternalSourceGeneration;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use tokio::time::Instant;
 use tracing::warn;
 
+use crate::listings::Listings;
 use crate::onepassword_api::{self, OpError};
 use crate::session::{Live, SessionState, Sessions};
-use crate::single_flight::SingleFlight;
 use crate::source_ref::{is_dot_segment, segments_after};
-use crate::value_cache::ValueCache;
 use crate::{
-    Connected, EntryKind, EntryQuery, InvalidRef, Problem, SourceEntry, SourceError,
-    SourceProvider, SourceRef, SourceStatus,
+    Connected, EntryKind, InvalidRef, Problem, SourceEntry, SourceError, SourceProvider, SourceRef,
+    SourceStatus,
 };
 
 pub const PROVIDER: &str = "onepassword";
@@ -87,7 +85,6 @@ struct ConnectParams {
 
 struct OpSession {
     token: Secret,
-    generation: ExternalSourceGeneration,
     /// When the token last passed a check, for `status`.
     checked_ok: Mutex<Option<Instant>>,
     /// The levels browsed lately, names only.
@@ -95,8 +92,8 @@ struct OpSession {
 }
 
 impl SessionState for OpSession {
-    fn generation(&self) -> Option<ExternalSourceGeneration> {
-        Some(self.generation)
+    fn same_connection(&self, other: &Self) -> bool {
+        self.token == other.token
     }
 }
 
@@ -135,8 +132,11 @@ impl OnePasswordSourceProvider {
             .ok_or(SourceError::NotConnected)
     }
 
-    /// Read the row and open its token.
-    async fn load(&self, vault_id: &str) -> Result<Option<OpSession>, SourceError> {
+    /// Read the row and open its token. Answers the row's generation too.
+    async fn load(
+        &self,
+        vault_id: &str,
+    ) -> Result<Option<(OpSession, ExternalSourceGeneration)>, SourceError> {
         let row = db::find_external_source(&self.pool, vault_id, PROVIDER)
             .await
             .map_err(|e| {
@@ -163,12 +163,12 @@ impl OnePasswordSourceProvider {
                 warn!(vault_id, error = %e, "1Password: the token could not be opened");
                 SourceError::Unavailable
             })?;
-        Ok(Some(OpSession {
+        let session = OpSession {
             token,
-            generation: row.generation,
             checked_ok: Mutex::new(None),
             listings: Listings::default(),
-        }))
+        };
+        Ok(Some((session, row.generation)))
     }
 
     /// Whether the session's token passes a check now, trusted for
@@ -308,12 +308,13 @@ impl SourceProvider for OnePasswordSourceProvider {
 
     async fn resolve(&self, vault_id: &str, source_ref: &SourceRef) -> Result<Secret, SourceError> {
         let live = self.connected(vault_id).await?;
+        let fetch = || async {
+            onepassword_api::resolve(live.state.token(), source_ref.as_str())
+                .await
+                .map_err(read_error)
+        };
         self.sessions
-            .read(vault_id, &live, source_ref, || async {
-                onepassword_api::resolve(live.state.token(), source_ref.as_str())
-                    .await
-                    .map_err(read_error)
-            })
+            .read(vault_id, &live, source_ref, || self.load(vault_id), fetch)
             .await
     }
 
@@ -326,18 +327,15 @@ impl SourceProvider for OnePasswordSourceProvider {
     async fn entries(
         &self,
         vault_id: &str,
-        query: EntryQuery<'_>,
-    ) -> Result<Vec<SourceEntry>, SourceError> {
-        if query.search.is_some() {
-            return Err(SourceError::NotSupported);
-        }
-        let parent = Parent::of(query.parent)?;
+        parent: Option<&str>,
+    ) -> Result<Arc<[SourceEntry]>, SourceError> {
+        let level = Parent::of(parent)?;
         let live = self.connected(vault_id).await?;
         let token = live.state.token();
         live.state
             .listings
-            .get_or_list(query.parent.unwrap_or_default(), &live.values, || {
-                list(token, parent)
+            .get_or_list(parent.unwrap_or_default(), &live.values, || {
+                list(token, level)
             })
             .await
     }
@@ -382,66 +380,6 @@ async fn list(token: &str, parent: Parent<'_>) -> Result<Vec<SourceEntry>, Sourc
                 .map_err(read_error)?;
             Ok(field_entries(vault, item, listed))
         }
-    }
-}
-
-/// How long a listed level is kept.
-const LISTING_TTL: Duration = Duration::from_secs(60);
-
-/// The levels a session listed lately, by parent id: names only, kept for
-/// [`LISTING_TTL`], so paging and searching a level the API filters itself
-/// is one list call, not one per page or keystroke. A failure is never
-/// kept. They go with their session.
-#[derive(Default)]
-struct Listings {
-    kept: DashMap<Box<str>, (Instant, Arc<[SourceEntry]>)>,
-    in_flight: SingleFlight,
-}
-
-impl Listings {
-    /// One level: the listing kept in the window, else one call to `list`
-    /// at a time. The session's rest ([`ValueCache`]) holds here as for a
-    /// read: no call while it rests, and a limited or unreachable API
-    /// starts one.
-    async fn get_or_list<F, Fut>(
-        &self,
-        parent: &str,
-        values: &ValueCache,
-        list: F,
-    ) -> Result<Vec<SourceEntry>, SourceError>
-    where
-        F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Result<Vec<SourceEntry>, SourceError>>,
-    {
-        if let Some(kept) = self.fresh(parent) {
-            return Ok(kept);
-        }
-        let _turn = self.in_flight.turn(parent).await;
-        if let Some(kept) = self.fresh(parent) {
-            return Ok(kept);
-        }
-        // Inside the turn, so a listing that waited behind one that started
-        // a rest does not call either.
-        if let Some(error) = values.resting(Instant::now()) {
-            return Err(error);
-        }
-        let listed = list().await.inspect_err(|error| {
-            if matches!(error, SourceError::RateLimited | SourceError::Unavailable) {
-                values.rest(*error, Instant::now());
-            }
-        })?;
-        let now = Instant::now();
-        self.kept
-            .retain(|_, (at, _)| now.duration_since(*at) < LISTING_TTL);
-        self.kept
-            .insert(parent.into(), (now, listed.as_slice().into()));
-        Ok(listed)
-    }
-
-    fn fresh(&self, parent: &str) -> Option<Vec<SourceEntry>> {
-        let entry = self.kept.get(parent)?;
-        let (at, listed) = &*entry;
-        (Instant::now().duration_since(*at) < LISTING_TTL).then(|| listed.to_vec())
     }
 }
 
@@ -609,137 +547,6 @@ mod tests {
         }
     }
 
-    fn entry(name: &str) -> SourceEntry {
-        SourceEntry {
-            id: name.into(),
-            kind: EntryKind::Item,
-            name: name.into(),
-            detail: None,
-            source_ref: None,
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_level_is_listed_once_per_window_and_a_failure_is_not_kept() {
-        let listings = Listings::default();
-        let asked = std::sync::atomic::AtomicUsize::new(0);
-        let list = |answer: Result<&'static str, SourceError>| {
-            let asked = &asked;
-            move || async move {
-                asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                answer.map(|name| vec![entry(name)])
-            }
-        };
-        let count = || asked.load(std::sync::atomic::Ordering::SeqCst);
-
-        // A burst of pages or keystrokes: one list call.
-        let values = ValueCache::new(Duration::from_secs(60));
-        let pages = futures_util::future::join_all(
-            (0..5).map(|_| listings.get_or_list("v1", &values, list(Ok("one")))),
-        )
-        .await;
-        assert!(pages
-            .iter()
-            .all(|p| p.as_ref().is_ok_and(|e| e[0].name == "one")));
-        assert_eq!(count(), 1);
-        // Another level is its own call.
-        listings
-            .get_or_list("v2", &values, list(Ok("two")))
-            .await
-            .unwrap();
-        assert_eq!(count(), 2);
-
-        tokio::time::advance(LISTING_TTL + Duration::from_secs(1)).await;
-        assert_eq!(
-            listings
-                .get_or_list("v1", &values, list(Err(SourceError::NotFound)))
-                .await,
-            Err(SourceError::NotFound)
-        );
-        assert_eq!(count(), 3);
-        // The failure was not kept, and the stale listing is gone.
-        assert_eq!(
-            listings
-                .get_or_list("v1", &values, list(Ok("again")))
-                .await
-                .unwrap()[0]
-                .name,
-            "again"
-        );
-        assert_eq!(count(), 4);
-        assert_eq!(listings.kept.len(), 1, "expired levels are dropped");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_listing_keeps_the_sessions_rest() {
-        use crate::value_cache::ERROR_COOLDOWN;
-        let listings = Listings::default();
-        let values = ValueCache::new(Duration::from_secs(60));
-        let asked = std::sync::atomic::AtomicUsize::new(0);
-        let list = |answer: Result<&'static str, SourceError>| {
-            let asked = &asked;
-            move || async move {
-                asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                answer.map(|name| vec![entry(name)])
-            }
-        };
-        let count = || asked.load(std::sync::atomic::Ordering::SeqCst);
-
-        // A limited API rests the session, and a listing that waited
-        // behind that call does not call either.
-        let (first, waiting) = tokio::join!(
-            listings.get_or_list("v1", &values, list(Err(SourceError::RateLimited))),
-            listings.get_or_list("v1", &values, list(Ok("one"))),
-        );
-        assert_eq!(first, Err(SourceError::RateLimited));
-        assert_eq!(waiting, Err(SourceError::RateLimited));
-        assert_eq!(count(), 1);
-        assert_eq!(
-            values.resting(Instant::now()),
-            Some(SourceError::RateLimited)
-        );
-        // The rest holds for every level.
-        assert_eq!(
-            listings.get_or_list("v2", &values, list(Ok("two"))).await,
-            Err(SourceError::RateLimited)
-        );
-        assert_eq!(count(), 1);
-
-        // Once it ends, the API is asked again.
-        tokio::time::advance(ERROR_COOLDOWN + Duration::from_secs(1)).await;
-        assert_eq!(
-            listings
-                .get_or_list("v2", &values, list(Ok("two")))
-                .await
-                .unwrap()[0]
-                .name,
-            "two"
-        );
-        assert_eq!(count(), 2);
-
-        // An unreachable API rests it too. A refusal does not.
-        assert_eq!(
-            listings
-                .get_or_list("v3", &values, list(Err(SourceError::Unavailable)))
-                .await,
-            Err(SourceError::Unavailable)
-        );
-        assert_eq!(
-            values.resting(Instant::now()),
-            Some(SourceError::Unavailable)
-        );
-        tokio::time::advance(ERROR_COOLDOWN + Duration::from_secs(1)).await;
-        assert_eq!(
-            listings
-                .get_or_list("v4", &values, list(Err(SourceError::NotFound)))
-                .await,
-            Err(SourceError::NotFound)
-        );
-        assert_eq!(values.resting(Instant::now()), None);
-    }
-
     // ── Cross-instance revocation, over a real Postgres ─────────────────
     //
     // Two providers over one database stand in for two gateway instances.
@@ -786,6 +593,23 @@ mod tests {
 
         write_connection(&pool, &crypto, &vault, "token-two").await;
         assert_eq!(token_served(&b, &vault).await.as_deref(), Some("token-two"));
+    }
+
+    #[tokio::test]
+    async fn a_token_sealed_again_keeps_its_session() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let vault = seed_workspace(&pool, "vop6").await;
+        let crypto = test_crypto();
+        let b = OnePasswordSourceProvider::new(pool.clone(), Arc::clone(&crypto));
+
+        write_connection(&pool, &crypto, &vault, "token-one").await;
+        let before = b.session(&vault).await.expect("load").expect("session");
+        // What the re-encrypt pass does: the same token, sealed anew.
+        write_connection(&pool, &crypto, &vault, "token-one").await;
+        let after = b.session(&vault).await.expect("load").expect("session");
+        assert!(Arc::ptr_eq(&before, &after));
     }
 
     #[tokio::test]

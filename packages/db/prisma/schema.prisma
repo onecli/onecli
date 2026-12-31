@@ -407,6 +407,13 @@ model User {
   country               String?   @map("country")
   lastLoginAt           DateTime? @map("last_login_at")
   onboardingCompletedAt DateTime? @map("onboarding_completed_at")
+  // When this person first connected a service, and when a call of theirs
+  // first succeeded with one on. Each is set once and never cleared, so
+  // deleting the service does not make the next one a first. The Test key a
+  // new vault starts with sets neither. Written only by a build that measures
+  // activation, and null everywhere else.
+  firstServiceAt        DateTime? @map("first_service_at")
+  firstInjectionAt      DateTime? @map("first_injection_at")
   // Cloud-only (inert in OSS): identity-level deactivation timestamp, set
   // alongside the auth-provider disable when the org owns the identity
   // (e.g. SCIM deprovisioning).
@@ -692,8 +699,8 @@ model Secret {
 }
 
 // A key's earlier values: one row per value a person set (create, a new
-// value, a restore), the newest 10 kept. A token the gateway refreshes is
-// not a version. The ciphertext is sealed for this row, never for the
+// value, a restore), the newest 10 kept. A refreshed token is not a
+// version. The ciphertext is sealed for this row, never for the
 // key's, so it cannot be copied back into the key's row.
 model ServiceVersion {
   id              String   @id @default(uuid())
@@ -1105,12 +1112,21 @@ model AppConnection {
   // When the credential was last set: by its connect, a reconnect, or the
   // gateway's token refresh.
   rotatedAt          DateTime             @default(now()) @map("rotated_at")
+  // Which sign-in the credential belongs to. A person who reconnects moves
+  // it, a token refresh does not. The id stays through a reconnect, which may
+  // be to another account: the gateway holds what a person approved, and the
+  // answers it keeps, to the account they were for.
+  accountVersion     Int                  @default(0) @map("account_version")
   // When the gateway last injected it, written at most once an hour.
   // Null: never used.
   lastUsedAt         DateTime?            @map("last_used_at")
   // Off: the gateway ignores the service, whatever its permission says. A
   // pause a person sets, not a permission.
   enabled            Boolean              @default(true)
+  // Which part of the account the credential reaches, whatever a permission
+  // says: `{"calendars": ["<id>"]}`. The gateway narrows every request with
+  // it. Null: the whole account.
+  accessLimit        Json?                @map("access_limit")
   // Set by a delete: the service is gone for agent sessions and lists, and
   // can be restored until the daily job destroys it 30 days later. Null: live.
   deletedAt          DateTime?            @map("deleted_at") @db.Timestamptz(3)

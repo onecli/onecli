@@ -194,7 +194,10 @@ describe("verified database credentials", () => {
         vaultId: "w",
       });
       fireEvent.click(screen.getByRole("button", { name: "Continue" }));
-      expect(onSuccess).toHaveBeenCalledWith(undefined);
+      expect(onSuccess).toHaveBeenCalledWith({
+        connectionId: "stored",
+        connection: undefined,
+      });
     },
   );
   it("rejects malformed verification and focuses inline feedback without disrupting later edits", async () => {
@@ -240,7 +243,10 @@ describe("verified database credentials", () => {
       "saved",
     ]);
     fireEvent.click(screen.getByRole("button", { name: "Continue" }));
-    expect(onSuccess).toHaveBeenCalledWith({ id: "saved", label: "DB" });
+    expect(onSuccess).toHaveBeenCalledWith({
+      connectionId: "saved",
+      connection: { id: "saved", label: "DB" },
+    });
   });
   it.each([
     [undefined, { id: "org-created", label: "DB" }],
@@ -263,7 +269,10 @@ describe("verified database credentials", () => {
         screen.getByRole("note", { name: "Elevated database access" }),
       ).toBeInTheDocument();
       fireEvent.click(screen.getByRole("button", { name: "Continue" }));
-      expect(onSuccess).toHaveBeenCalledWith(created);
+      expect(onSuccess).toHaveBeenCalledWith({
+        connectionId: id ?? "org-created",
+        connection: created,
+      });
     },
   );
   it("guards rapid clicks and Enter, disables editing and shows specific save/check progress", async () => {

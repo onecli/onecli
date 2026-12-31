@@ -242,12 +242,14 @@ describe.skipIf(!PROOF_URL)("chat apps over MCP (real PostgreSQL)", () => {
   });
 
   describe("the switches", () => {
-    it("a new organization has the five known apps on and other off", async () => {
+    it("a new organization has the seven known apps on and other off", async () => {
       expect(await apps.listMcpApps(ORG)).toEqual([
         { id: "chatgpt", name: "ChatGPT", allowed: true },
         { id: "claude", name: "Claude", allowed: true },
         { id: "claude-code", name: "Claude Code", allowed: true },
         { id: "codex", name: "Codex", allowed: true },
+        { id: "cursor", name: "Grok Bot and Cursor", allowed: true },
+        { id: "muse", name: "Muse", allowed: true },
         { id: "vscode", name: "VS Code", allowed: true },
         { id: "other", name: "Other apps", allowed: false },
       ]);

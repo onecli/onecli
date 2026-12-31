@@ -163,8 +163,8 @@ export interface RuleSpec {
   /** Only evaluated by the EE engine; the OSS stub carries but ignores them. */
   readonly conditions?: ReadonlyArray<ConditionSpec>;
   /**
-   * An access limit ("Resources") on a CONNECTION target: which repositories
-   * or folders the injected credential may reach. Stored in the same
+   * An access limit ("Resources") on a CONNECTION target: which repositories,
+   * folders or calendars the injected credential may reach. Stored in the same
    * `conditions` column as the behavioral list above and mutually exclusive
    * with it: an object is an access limit, an array is behavioral.
    *
@@ -173,7 +173,9 @@ export interface RuleSpec {
    */
   readonly resources?:
     | { readonly repositories: ReadonlyArray<string> }
-    | { readonly folders: ReadonlyArray<string> };
+    | { readonly folders: ReadonlyArray<string> }
+    | { readonly driveFolders: ReadonlyArray<string> }
+    | { readonly calendars: ReadonlyArray<string> };
   readonly identities?: ReadonlyArray<IdentitySpec>;
 }
 
@@ -211,6 +213,12 @@ export interface AppConnectionSpec {
    * a reconnect (`reauth_required_at` set), as the gateway marks it.
    */
   readonly reauthRequired?: boolean;
+  /**
+   * The service's own limit (`access_limit`): how far its credential
+   * reaches, whatever a rule says. Stored as given, so a scenario can store
+   * one no gateway can apply.
+   */
+  readonly accessLimit?: Prisma.InputJsonValue;
   /** As [`SecretSpec.allowPlainHttp`]: defaults to true in the suite. */
   readonly allowPlainHttp?: boolean;
 }
@@ -567,9 +575,9 @@ export const addSecret = async (
 const resourceConditions = (
   resources: NonNullable<RuleSpec["resources"]>,
 ): Record<string, string[]> =>
-  "repositories" in resources
-    ? { repositories: [...resources.repositories] }
-    : { folders: [...resources.folders] };
+  Object.fromEntries(
+    Object.entries(resources).map(([key, entries]) => [key, [...entries]]),
+  );
 
 /** The two condition shapes share one column and cannot coexist. Caught here,
  * loudly, rather than silently preferring one — the same reason the target
@@ -630,6 +638,9 @@ export const seedWorld = async (
         status: "connected",
         allowPlainHttp: connection.allowPlainHttp ?? true,
         ...(connection.metadata ? { metadata: connection.metadata } : {}),
+        ...(connection.accessLimit === undefined
+          ? {}
+          : { accessLimit: connection.accessLimit }),
         ...(connection.reauthRequired === true
           ? { reauthRequiredAt: new Date() }
           : {}),

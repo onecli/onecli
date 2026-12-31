@@ -70,10 +70,9 @@ export const SHARED_CELLS = {
     liveColumn: "connection_data",
     jsonField: "encrypted_service_account_token",
     ownedThrough: "workspace",
-    // A write to this row makes the gateway close and reload the live
-    // session of that vault (it compares the row's generation). Counted
-    // only until that reload is known to be safe.
-    countOnly: true,
+    // A write to this row makes the gateway read it again. It finds the
+    // same token and keeps the vault's live session (`session.rs` in
+    // `apps/gateway/crates/external-source`), so no vault signs in again.
   },
   bitwardenPairing: {
     owner: EXTERNAL_SOURCE_CELLS.bitwardenPairing,
@@ -81,7 +80,13 @@ export const SHARED_CELLS = {
     liveColumn: "connection_data",
     jsonField: "encrypted",
     ownedThrough: "workspace",
-    countOnly: true,
+  },
+  bitwardenToken: {
+    owner: EXTERNAL_SOURCE_CELLS.bitwardenToken,
+    liveTable: "external_sources",
+    liveColumn: "connection_data",
+    jsonField: "encrypted_access_token",
+    ownedThrough: "workspace",
   },
 } as const satisfies Record<string, RewrapCell>;
 

@@ -1,4 +1,10 @@
+import { z } from "zod";
+import { idSchema, lookUpToken } from "./oauth/token-lookup";
 import type { AppDefinition } from "./types";
+
+const organizationsSchema = z.array(
+  z.object({ id: idSchema, name: z.string().nullish() }),
+);
 
 export const sentry: AppDefinition = {
   id: "sentry",
@@ -165,6 +171,20 @@ export const sentry: AppDefinition = {
         } catch {
           // User info fetch failed — continue without metadata
         }
+      }
+
+      // A token is for the one organization picked at sign-in, and Sentry
+      // lists only that one. Several would not say which was picked.
+      const orgs = await lookUpToken(
+        "sentry",
+        "https://sentry.io/api/0/organizations/",
+        organizationsSchema,
+        { headers: { Authorization: `Bearer ${tokenData.access_token}` } },
+      );
+      const org = orgs?.length === 1 ? orgs[0] : undefined;
+      if (org) {
+        metadata.workspaceId = org.id;
+        metadata.workspaceName = org.name;
       }
 
       return { credentials, scopes, metadata };

@@ -21,6 +21,9 @@ export interface ConnectPopupOptions {
   /** The connection was made with a pasted key: an app that also signs in
    *  opens on its key form. Nothing changes for any other app. */
   method?: "api_key";
+  /** One more of an app: a pasted key is kept beside the one that is there,
+   *  never taken for it. Not for a reconnect. */
+  another?: boolean;
   /** Popup height — credentials-import forms need the taller 820. */
   height?: number;
 }
@@ -69,6 +72,7 @@ export const openConnectPopup = (
       vaultId: options?.vaultId,
       orgId: options?.orgId,
       method: options?.method,
+      another: options?.another,
     }),
     `connect-${provider}-${options?.connectionId ?? "new"}`,
     options?.height ?? (github ? GITHUB_POPUP.height : undefined),

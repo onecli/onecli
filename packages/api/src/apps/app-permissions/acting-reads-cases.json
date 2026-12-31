@@ -1,0 +1,404 @@
+[
+  {
+    "host": "ec2.us-east-1.amazonaws.com",
+    "path": "/?Action=TerminateInstances&InstanceId.1=i-1&Version=2016-11-15",
+    "acts": true,
+    "why": "AWS: the Query API runs its Action on a GET"
+  },
+  {
+    "host": "iam.amazonaws.com",
+    "path": "/?Version=2010-05-08&Action=DeleteUser&UserName=a",
+    "acts": true,
+    "why": "AWS: an Action that is not the first parameter"
+  },
+  {
+    "host": "sts.us-east-1.amazonaws.com",
+    "path": "/?action=GetCallerIdentity",
+    "acts": true,
+    "why": "AWS: any Action counts, in any letter case"
+  },
+  {
+    "host": "sqs.eu-west-1.amazonaws.com",
+    "path": "/123/queue?%41ction=DeleteQueue",
+    "acts": true,
+    "why": "AWS: an escaped Action"
+  },
+  {
+    "host": "EC2.us-east-1.amazonaws.com.",
+    "path": "/?Action=RunInstances",
+    "acts": true,
+    "why": "AWS: a host in capitals, with a dot at its end"
+  },
+  {
+    "host": "iot.us-east-1.amazonaws.com",
+    "path": "/confirmdestination/a1b2c3",
+    "acts": true,
+    "why": "AWS: IoT turns a rule's destination on"
+  },
+  {
+    "host": "iot-fips.us-gov-west-1.amazonaws.com",
+    "path": "/confirmdestination/a1b2c3",
+    "acts": true,
+    "why": "AWS: the same, on its FIPS name"
+  },
+  {
+    "host": "iot.us-east-1.api.aws",
+    "path": "/confirmdestination/a1b2c3",
+    "acts": true,
+    "why": "AWS: the same, on the dual-stack ending"
+  },
+  {
+    "host": "iot.us-east-1.amazonaws.com",
+    "path": "/destinations",
+    "acts": false,
+    "why": "AWS: IoT's list of destinations"
+  },
+  {
+    "host": "acme.s3.us-east-1.amazonaws.com",
+    "path": "/confirmdestination/q4.csv",
+    "acts": false,
+    "why": "AWS: an S3 folder with the name of IoT's call"
+  },
+  {
+    "host": "reports-123456789012.s3-object-lambda.us-east-1.amazonaws.com",
+    "path": "/q4.csv",
+    "acts": true,
+    "why": "AWS: an S3 Object Lambda access point runs a customer's function"
+  },
+  {
+    "host": "reports-123456789012.s3-object-lambda-fips.us-gov-west-1.amazonaws.com",
+    "path": "/q4.csv",
+    "acts": true,
+    "why": "AWS: the same, on its FIPS name"
+  },
+  {
+    "host": "reports-a1b2c3--ol-s3.s3.us-east-1.amazonaws.com",
+    "path": "/q4.csv",
+    "acts": true,
+    "why": "AWS: the same, by its alias in a bucket's place"
+  },
+  {
+    "host": "s3.us-east-1.amazonaws.com",
+    "path": "/reports-a1b2c3--ol-s3/q4.csv",
+    "acts": true,
+    "why": "AWS: the same, by its alias in the path"
+  },
+  {
+    "host": "s3-us-west-2.amazonaws.com",
+    "path": "/reports-a1b2c3--ol-s3/q4.csv",
+    "acts": true,
+    "why": "AWS: the same, on one of S3's older hosts"
+  },
+  {
+    "host": "s3.dualstack.us-east-1.amazonaws.com",
+    "path": "/reports-a1b2c3--ol-s3/q4.csv",
+    "acts": true,
+    "why": "AWS: the same, on S3's dual-stack host"
+  },
+  {
+    "host": "bucket.vpce-0f1e-a2b3.s3.us-east-1.vpce.amazonaws.com",
+    "path": "/reports-a1b2c3--ol-s3/q4.csv",
+    "acts": true,
+    "why": "AWS: the same, through a VPC endpoint"
+  },
+  {
+    "host": "s3-object-lambda.s3.us-east-1.amazonaws.com",
+    "path": "/q4.csv",
+    "acts": false,
+    "why": "AWS: a bucket called s3-object-lambda"
+  },
+  {
+    "host": "reports-123456789012.s3-accesspoint.us-east-1.amazonaws.com",
+    "path": "/q4.csv",
+    "acts": false,
+    "why": "AWS: an S3 access point with no function behind it"
+  },
+  {
+    "host": "acme.s3.us-east-1.amazonaws.com",
+    "path": "/report--ol-s3",
+    "acts": false,
+    "why": "AWS: a file with an alias's ending, its bucket in the host"
+  },
+  {
+    "host": "s3-reports.s3.us-east-1.amazonaws.com",
+    "path": "/report--ol-s3",
+    "acts": false,
+    "why": "AWS: the same, in a bucket whose name starts as S3's own label"
+  },
+  {
+    "host": "acme.bucket.vpce-0f1e-a2b3.s3.us-east-1.vpce.amazonaws.com",
+    "path": "/report--ol-s3",
+    "acts": false,
+    "why": "AWS: the same, through a VPC endpoint"
+  },
+  {
+    "host": "s3.us-east-1.amazonaws.com",
+    "path": "/acme/report--ol-s3",
+    "acts": false,
+    "why": "AWS: a file with an alias's ending, its bucket in the path"
+  },
+  {
+    "host": "a1b2c3.execute-api.us-east-1.amazonaws.com",
+    "path": "/prod/orders/42",
+    "acts": true,
+    "why": "AWS: a customer's own API on API Gateway"
+  },
+  {
+    "host": "A1B2C3.Execute-API.eu-west-1.amazonaws.com",
+    "path": "/prod/orders/42",
+    "acts": true,
+    "why": "AWS: a customer's own API, in capitals"
+  },
+  {
+    "host": "a1b2c3-vpce-0f1e.execute-api.us-east-1.vpce.amazonaws.com",
+    "path": "/prod/orders/42",
+    "acts": true,
+    "why": "AWS: a customer's own API, through a VPC endpoint"
+  },
+  {
+    "host": "a1b2c3.execute-api-fips.us-gov-west-1.amazonaws.com",
+    "path": "/prod/orders/42",
+    "acts": true,
+    "why": "AWS: a customer's own API, on its FIPS name"
+  },
+  {
+    "host": "a1b2c3.execute-api.eu-west-1.api.aws",
+    "path": "/prod/orders/42",
+    "acts": true,
+    "why": "AWS: a customer's own API, on the dual-stack ending"
+  },
+  {
+    "host": "a1b2c3.execute-api-fips.us-east-2.api.aws",
+    "path": "/prod/orders/42",
+    "acts": true,
+    "why": "AWS: a customer's own API, FIPS and dual-stack"
+  },
+  {
+    "host": "apigateway.us-east-1.amazonaws.com",
+    "path": "/restapis/a1b2c3/stages",
+    "acts": false,
+    "why": "AWS: the service that manages those APIs reads"
+  },
+  {
+    "host": "execute-api.s3.us-east-1.amazonaws.com",
+    "path": "/q4.csv",
+    "acts": false,
+    "why": "AWS: a bucket with the service's name reads"
+  },
+  {
+    "host": "acme.execute-api.s3.us-east-1.amazonaws.com",
+    "path": "/q4.csv",
+    "acts": false,
+    "why": "AWS: a bucket with the service's name after a dot reads"
+  },
+  {
+    "host": "acme.execute-api.us-east-1.s3.us-east-1.amazonaws.com",
+    "path": "/q4.csv",
+    "acts": false,
+    "why": "AWS: a bucket named like the whole host reads"
+  },
+  {
+    "host": "acme.execute-api.us-east-1.s3.amazonaws.com",
+    "path": "/q4.csv",
+    "acts": false,
+    "why": "AWS: the same, on S3's host with no region reads"
+  },
+  {
+    "host": "acme.execute-api.us-east-1.vpce.s3.us-east-1.amazonaws.com",
+    "path": "/q4.csv",
+    "acts": false,
+    "why": "AWS: a bucket named like a VPC endpoint reads"
+  },
+  {
+    "host": "acme.execute-api.s3.amazonaws.com",
+    "path": "/q4.csv",
+    "acts": false,
+    "why": "AWS: a bucket on S3's host with no region reads"
+  },
+  {
+    "host": "acme.execute-api.s3-us-west-2.amazonaws.com",
+    "path": "/q4.csv",
+    "acts": false,
+    "why": "AWS: a bucket on S3's older host reads"
+  },
+  {
+    "host": "acme.execute-api.s3-accelerate.amazonaws.com",
+    "path": "/q4.csv",
+    "acts": false,
+    "why": "AWS: a bucket on S3's accelerated host reads"
+  },
+  {
+    "host": "acme.execute-api.us-east-1.s3.dualstack.us-east-1.amazonaws.com",
+    "path": "/q4.csv",
+    "acts": false,
+    "why": "AWS: a bucket on S3's dual-stack host reads"
+  },
+  {
+    "host": "acme.execute-api-fips.us-east-1.s3-fips.us-east-1.amazonaws.com",
+    "path": "/q4.csv",
+    "acts": false,
+    "why": "AWS: a bucket on S3's FIPS host reads"
+  },
+  {
+    "host": "execute-api.us-east-1.s3.us-east-1.amazonaws.com",
+    "path": "/q4.csv",
+    "acts": false,
+    "why": "AWS: a bucket whose whole name is the service's reads"
+  },
+  {
+    "host": "acme.s3.us-east-1.amazonaws.com",
+    "path": "/q4.csv",
+    "acts": false,
+    "why": "AWS: an S3 download"
+  },
+  {
+    "host": "acme.s3.us-east-1.amazonaws.com",
+    "path": "/?list-type=2&prefix=a",
+    "acts": false,
+    "why": "AWS: an S3 listing"
+  },
+  {
+    "host": "s3.amazonaws.com",
+    "path": "/acme/q4.csv?versionId=3",
+    "acts": false,
+    "why": "AWS: an S3 download on the host with no region"
+  },
+  {
+    "host": "lambda.us-east-1.amazonaws.com",
+    "path": "/2015-03-31/functions",
+    "acts": false,
+    "why": "AWS: Lambda says what it does in the path"
+  },
+  {
+    "host": "acme.s3.us-east-1.amazonaws.com",
+    "path": "/a?prefix=Action",
+    "acts": false,
+    "why": "AWS: Action as a parameter's value"
+  },
+  {
+    "host": "acme.s3.us-east-1.amazonaws.com",
+    "path": "/a?ActionLog=1",
+    "acts": false,
+    "why": "AWS: Action as part of a parameter's name"
+  },
+  {
+    "host": "acme.my.salesforce.com",
+    "path": "/services/data/v66.0/tooling/executeAnonymous/?anonymousBody=System.debug(1)%3B",
+    "acts": true,
+    "why": "Salesforce: runs the Apex in its query"
+  },
+  {
+    "host": "acme.my.salesforce.com",
+    "path": "/services/data/v66.0/tooling/executeanonymous?anonymousBody=x",
+    "acts": true,
+    "why": "Salesforce: the same, in lower case"
+  },
+  {
+    "host": "acme.my.salesforce.com",
+    "path": "/services/data/v66.0/tooling/execute%41nonymous",
+    "acts": true,
+    "why": "Salesforce: the same, escaped"
+  },
+  {
+    "host": "acme.my.salesforce.com",
+    "path": "/services/apexrest/Orders/42",
+    "acts": true,
+    "why": "Salesforce: an Apex class of the organization's own"
+  },
+  {
+    "host": "acme.my.salesforce.com",
+    "path": "/services/data/v36.0/tooling/runTestsAsynchronous/?classids=01p000000000001",
+    "acts": true,
+    "why": "Salesforce: runs Apex tests"
+  },
+  {
+    "host": "acme.my.salesforce.com",
+    "path": "/services/data/v36.0/tooling/runTestsSynchronous/?classnames=OrderTest",
+    "acts": true,
+    "why": "Salesforce: runs Apex tests and waits for them"
+  },
+  {
+    "host": "acme.my.salesforce.com",
+    "path": "/services/data/v66.0/tooling/query?q=SELECT+Id+FROM+ApexTestResult",
+    "acts": false,
+    "why": "Salesforce: the results of Apex tests"
+  },
+  {
+    "host": "acme.my.salesforce.com",
+    "path": "/services/data/v66.0/sobjects/RunTests__c/describe",
+    "acts": false,
+    "why": "Salesforce: an object of the organization's own called RunTests"
+  },
+  {
+    "host": "acme.my.salesforce.com",
+    "path": "/services/data/v66.0/sobjects/ExecuteAnonymous__c/describe",
+    "acts": false,
+    "why": "Salesforce: an object of the organization's own called ExecuteAnonymous"
+  },
+  {
+    "host": "acme.my.salesforce.com",
+    "path": "/services/data/v66.0/sobjects/Account/describe",
+    "acts": false,
+    "why": "Salesforce: an object's description"
+  },
+  {
+    "host": "acme.my.salesforce.com",
+    "path": "/services/data/v66.0/query?q=SELECT+Id+FROM+Account",
+    "acts": false,
+    "why": "Salesforce: a query"
+  },
+  {
+    "host": "acme.my.salesforce.com",
+    "path": "/services/data/v66.0/query?q=executeAnonymous",
+    "acts": false,
+    "why": "Salesforce: the words in a query's text are not a path"
+  },
+  {
+    "host": "us-central1-aiplatform.googleapis.com",
+    "path": "/v1/projects/p/locations/l/datasets/d/datasetVersions/7:restore",
+    "acts": true,
+    "why": "Vertex AI: a custom method"
+  },
+  {
+    "host": "us-central1-aiplatform.googleapis.com",
+    "path": "/v1/projects/p/locations/l/models/m%3Arestore",
+    "acts": true,
+    "why": "Vertex AI: a custom method, escaped"
+  },
+  {
+    "host": "us-central1-aiplatform.googleapis.com",
+    "path": "/v1/projects/p/locations/l/models",
+    "acts": false,
+    "why": "Vertex AI: a listing"
+  },
+  {
+    "host": "us-central1-aiplatform.googleapis.com",
+    "path": "/v1/projects/p/locations/l/models/m?view=FULL",
+    "acts": false,
+    "why": "Vertex AI: one model"
+  },
+  {
+    "host": "us-central1-aiplatform.googleapis.com",
+    "path": "/v1/projects/p/locations/l/models?filter=labels.a:b",
+    "acts": false,
+    "why": "Vertex AI: a colon in the query is not a method"
+  },
+  {
+    "host": "api.github.com",
+    "path": "/repos/acme/web?Action=DeleteRepo",
+    "acts": false,
+    "why": "elsewhere: a parameter called Action"
+  },
+  {
+    "host": "api.example.com",
+    "path": "/tooling/executeAnonymous",
+    "acts": false,
+    "why": "elsewhere: Salesforce's path"
+  },
+  {
+    "host": "httpbin.org",
+    "path": "/anything/a:restore",
+    "acts": false,
+    "why": "elsewhere: a colon in the path"
+  }
+]

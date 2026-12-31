@@ -30,9 +30,18 @@ export interface DefaultWorkspace {
  */
 export const findUsableDefaultWorkspace = async (
   userId: string,
-): Promise<DefaultWorkspace | null> => {
+): Promise<DefaultWorkspace | null> =>
+  (await defaultWorkspaceForSignIn(userId))?.workspace ?? null;
+
+/** A first sign-in needs to distinguish a vault the person made from one
+ * shared with them. Keep that answer from the lookup we already make. */
+export const defaultWorkspaceForSignIn = async (
+  userId: string,
+): Promise<{ workspace: DefaultWorkspace; own: boolean } | null> => {
   const created = await findUserDefaultWorkspace(userId);
-  if (created && (await canUseVault(userId, created))) return created;
+  if (created && (await canUseVault(userId, created))) {
+    return { workspace: created, own: true };
+  }
 
   const organizationId =
     created?.organizationId ?? (await findUserFirstOrganizationId(userId));
@@ -48,5 +57,7 @@ export const findUsableDefaultWorkspace = async (
   if (!usable) return null;
   // The list above and the check below are two readings of one rule. The
   // check is the one every other entry point uses, so it has the last word.
-  return (await canUseVault(userId, usable)) ? usable : null;
+  return (await canUseVault(userId, usable))
+    ? { workspace: usable, own: false }
+    : null;
 };

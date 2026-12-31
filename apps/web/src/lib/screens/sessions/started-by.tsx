@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { cn } from "@onecli/ui/lib/utils";
-import type { AgentSessionStartedBy } from "@/lib/api/v2-agent-sessions";
+import type { SessionStarter } from "@/lib/api/v2-agent-sessions";
 import { TEXT_LINK_CLASS } from "@/lib/components/text-link-class";
 import { machinePath } from "@/lib/navigation";
 import { starterLabel, starterMachineId } from "./session-words";
@@ -9,7 +9,7 @@ export interface StartedByProps {
   orgId: string;
   /** The session's vault: a vault's machine is on the same one. */
   vaultId: string;
-  startedBy: AgentSessionStartedBy;
+  startedBy: SessionStarter;
 }
 
 /**

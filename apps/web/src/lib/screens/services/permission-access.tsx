@@ -1,5 +1,6 @@
 "use client";
 
+import { useState } from "react";
 import {
   Tooltip,
   TooltipContent,
@@ -37,8 +38,12 @@ const PAIR_CLASS = cn(
 /**
  * What agents may do with a service, in a list row: Read and Write, each
  * with its mark, as one target that opens the service's permissions. The
- * marks are said in words in a tooltip, and at the end of the target's
- * name, which starts with the words on screen so voice control finds it.
+ * marks are said in words at the end of the target's name, which starts
+ * with the words on screen so voice control finds it. A split side's bar
+ * tells its levels apart by colour alone, and the mark of a missing
+ * permission does not say what is wrong, so a pair that has either says the
+ * same words in a tooltip. A pair with none has marks enough, and no
+ * tooltip.
  * In a narrow table (its card is the `@container`) Write goes under Read,
  * as the kind goes under the name, and leaves the name its room.
  */
@@ -48,15 +53,26 @@ export const PermissionAccess = ({
   onOpen,
 }: PermissionAccessProps) => {
   const { read, write, text } = accessWords(service.permissionSummary);
-  const label = `Read and write permissions of ${service.name}: ${text}`;
+  const explained = [read, write].some(
+    ({ access, mix }) => mix !== null || access === "missing",
+  );
+  const [open, setOpen] = useState(false);
+  // Only such a pair is ever open. Cleared here and not only hidden, or a
+  // pair left while plain would open by itself when a refresh splits it.
+  if (open && !explained) setOpen(false);
+  const label = `Read, write permissions of ${service.name}: ${text}`;
   const pair = (
     <>
-      <AccessWord word="Read" side={read} />
+      {/* The space is not drawn. It keeps the two words apart when the
+          text is read out of the page, as the name says them. */}
+      <AccessWord word="Read" side={read} />{" "}
       <AccessWord word="Write" side={write} />
     </>
   );
   return (
-    <Tooltip delayDuration={TOOLTIP_REST_MS}>
+    // Around every pair, and open only on one with more to say: a pair that
+    // becomes split in its panel stays the element the keyboard goes back to.
+    <Tooltip open={open} onOpenChange={setOpen} delayDuration={TOOLTIP_REST_MS}>
       {/* No description: the name says the tooltip's words already. */}
       <TooltipTrigger asChild aria-describedby={undefined}>
         {href === undefined ? (

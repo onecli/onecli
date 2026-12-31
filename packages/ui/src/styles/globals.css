@@ -5,6 +5,8 @@
 @import "tw-animate-css";
 
 @custom-variant dark (&:is(.dark *));
+/* A phone held sideways, or a small window: little height to read in. */
+@custom-variant short (@media (max-height: 42rem));
 
 /* Light mode, the default:
  * near-white paper, white panels, dark green ink and brand. shadcn's role

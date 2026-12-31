@@ -1,6 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
+import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -209,12 +208,10 @@ describe("Add service: an app that needs setup", () => {
 });
 
 describe("Add service: the line under Connect", () => {
-  // The window is opened by the press on Connect in the grid. `null` is a
-  // window the browser held back: the step stops, and the line shows.
-  const step = (
-    ownApp?: ReturnType<typeof ownAppLink>,
-    win: Window | null = null,
-  ) =>
+  // The window is opened by the press on Connect in the grid.
+  const onStopped = vi.fn();
+  afterEach(() => onStopped.mockClear());
+  const step = (ownApp?: ReturnType<typeof ownAppLink>, win: Window = window) =>
     withQueries(
       <ConnectAppStep
         app={SLACK}
@@ -223,8 +220,8 @@ describe("Add service: the line under Connect", () => {
           name: "Engineering",
           color: "navy",
         })}
-        onBack={() => undefined}
         onConnected={() => undefined}
+        onStopped={onStopped}
         onBusy={() => undefined}
         ownApp={ownApp}
         window={win}
@@ -256,7 +253,7 @@ describe("Add service: the line under Connect", () => {
     expect(screen.queryByText(/OAuth app\./)).toBeNull();
     expect(screen.queryByRole("link")).toBeNull();
     expect(
-      screen.getByRole("button", { name: "Try again" }),
+      screen.getByRole("button", { name: "Show the window" }),
     ).toBeInTheDocument();
   });
 
@@ -266,26 +263,23 @@ describe("Add service: the line under Connect", () => {
   });
 
   it("stays while the connect window is open, so the person can set up their own app instead", async () => {
-    const user = userEvent.setup();
-    step(ownAppLink("o1", [own("slack")], "slack"), window);
+    step(ownAppLink("o1", [own("slack")], "slack"));
     expect(
       screen.getByText(/Finish in the window that opened/),
     ).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Use your own" })).toBeVisible();
     expect(popup.open).not.toHaveBeenCalled();
 
-    // A stop (the window was closed) keeps it, beside Try again.
+    // A stop (the window was closed) has no screen here: the step tells
+    // its caller once, and opens no window itself.
     // Only what the step reads of a window: whether it is closed.
     const closed = { closed: true, focus: vi.fn() } as unknown as Window;
     cleanup();
     step(ownAppLink("o1", [own("slack")], "slack"), closed);
-    expect(
-      await screen.findByRole("button", { name: "Try again" }),
-    ).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Use your own" })).toBeVisible();
-    popup.open.mockReturnValue(window);
-    await user.click(screen.getByRole("button", { name: "Try again" }));
-    expect(screen.getByRole("link", { name: "Use your own" })).toBeVisible();
-    expect(popup.open).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(onStopped).toHaveBeenCalledWith("closed"));
+    expect(onStopped).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(popup.open).not.toHaveBeenCalled();
   });
 });

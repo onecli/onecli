@@ -17,6 +17,7 @@ import {
   servicePermissionPath,
   sharedServicePath,
   sharedServicesPath,
+  approvePath,
   shortVaultPath,
   vaultPath,
   vaultsPath,
@@ -207,6 +208,9 @@ describe("the screens' paths", () => {
       "/o/o1/v/v1/access/machines/mch-1",
     );
     expect(shortVaultPath("v1")).toBe("/v/v1");
+    expect(approvePath("v1", "sess-1", "req-1")).toBe(
+      "/approve/v1/sess-1?request=req-1",
+    );
   });
 
   it("percent-encodes ids so a crafted value cannot splice segments", () => {
@@ -222,6 +226,9 @@ describe("the screens' paths", () => {
       "/o/o1/v/v%2F1/access/machines/a%2Fb",
     );
     expect(shortVaultPath("../auth/login")).toBe("/v/..%2Fauth%2Flogin");
+    expect(approvePath("../v", "a/b", "r&request=other")).toBe(
+      "/approve/..%2Fv/a%2Fb?request=r%26request%3Dother",
+    );
   });
 
   it("the approve page draws no dashboard: it has its own look while it waits", () => {

@@ -87,11 +87,34 @@ export const withEdits = (
   const otherWrites =
     writesEdit ?? edits.service ?? draft.otherWrites ?? readsEdit ?? null;
   const service = stricterLevel(otherReads, otherWrites);
+  // What the person picked for the requests that are none of the tools
+  // listed. For one that can be either kind, the stricter of the two picks.
+  // Picking back the level that was read is no pick.
+  const changed = (
+    pick: PermissionLevel | undefined,
+    was: PermissionLevel | null,
+  ) => (pick === was ? undefined : pick);
+  const readsPick = changed(readsEdit ?? edits.service, draft.otherReads);
+  const writesPick = changed(writesEdit ?? edits.service, draft.otherWrites);
+  const picks = {
+    otherReads: readsPick,
+    otherWrites: writesPick,
+    service:
+      readsPick && writesPick
+        ? stricterLevel(readsPick, writesPick)
+        : (readsPick ?? writesPick),
+  };
   const tools: PermissionsDraft["tools"] = {};
-  for (const [tool, read] of Object.entries(draft.tools)) {
+  for (const { tool, granted, fallsTo } of permissions.tools) {
     // A tool with nothing set follows the service's level once that is set:
     // that is how the API reads it back, so show it before the save too.
-    tools[tool] = edits.tools[tool] ?? read ?? service;
+    const level = draft.tools[tool] ?? service;
+    const picked = granted === false && fallsTo ? picks[fallsTo] : undefined;
+    // A tool that is not listed (`groupsOf`) is one of those requests to the
+    // person, so a stricter level picked for its kind holds for it too. A
+    // looser one does not: nobody saw which tool it would open.
+    tools[tool] =
+      edits.tools[tool] ?? (picked ? stricterLevel(level, picked) : level);
   }
   return { service, otherReads, otherWrites, tools };
 };
@@ -153,22 +176,30 @@ export const switchedOff = (
  * gets: an app's reads are allowed and its writes need
  * approval, as does any request that is none of its tools. A key is
  * always allowed.
+ *
+ * `canAsk` false: no approval can be added, so everything is allowed, as on
+ * an app just connected. A service that is on as saved, and was only
+ * switched off here, goes back to what is saved: the approvals it keeps
+ * could not be set again.
  */
 export const switchedOn = (
   kind: Service["kind"],
   permissions: ServicePermissions,
-): PermissionEdits =>
-  kind === "app"
-    ? {
-        service: "ask",
-        tools: Object.fromEntries(
-          permissions.tools.map((t) => [
-            t.tool,
-            t.class === "read" ? "allow" : "ask",
-          ]),
-        ),
-      }
-    : { service: "allow", tools: {} };
+  canAsk: boolean,
+): PermissionEdits => {
+  if (kind !== "app") return { service: "allow", tools: {} };
+  if (!canAsk && isOn(draftOf(permissions))) return NO_EDITS;
+  const guarded = canAsk ? "ask" : "allow";
+  return {
+    service: guarded,
+    tools: Object.fromEntries(
+      permissions.tools.map((t) => [
+        t.tool,
+        t.class === "read" ? "allow" : guarded,
+      ]),
+    ),
+  };
+};
 
 export interface ToolGroup {
   id: "read" | "write";
@@ -176,17 +207,79 @@ export interface ToolGroup {
   tools: string[];
 }
 
-/** An app's tools in the API's order, in the two groups it classes them. */
+/**
+ * An app's tools in the API's order, in the two groups it classes them.
+ * Only the tools the connection can use: one that needs a permission the
+ * connection does not hold is not listed (`notGrantedOf` says so in one
+ * line). Its level stays in the draft, so a save keeps it, or a stricter one
+ * picked for what is not listed (`withEdits`).
+ */
 export const groupsOf = (permissions: ServicePermissions): ToolGroup[] => {
   const groups: ToolGroup[] = [
     { id: "read", title: "Read-only", tools: [] },
     { id: "write", title: "Write / delete", tools: [] },
   ];
   for (const tool of permissions.tools) {
+    if (tool.granted === false) continue;
     groups[tool.class === "read" ? 0 : 1]?.tools.push(tool.tool);
   }
   return groups.filter((group) => group.tools.length > 0);
 };
+
+/** What the person did not give the app when they signed in. */
+export interface NotGranted {
+  /** The app's own names for the permissions, e.g. "Manage emails". */
+  names: string[];
+  /**
+   * What the permissions would add: the names of the tools the connection
+   * cannot use now and could with them. One entry per permission where
+   * the API says which tool waits on which (every missing permission is
+   * there, one that adds no tool with none). Where it does not (most apps
+   * are matched by kind of tool, not tool by tool), one entry for all of
+   * them together. Empty when no tool is hidden.
+   */
+  adds: { name: string; tools: string[] }[];
+}
+
+/** Null when the connection was given everything it asks for, for a key,
+ *  and for an answer from an API that does not say. */
+export const notGrantedOf = (
+  permissions: ServicePermissions,
+): NotGranted | null => {
+  const missing = permissions.notGranted ?? [];
+  if (missing.length === 0) return null;
+  const nameOf = new Map(
+    permissions.tools.map((tool) => [tool.tool, tool.name ?? tool.tool]),
+  );
+  const names = missing.map((p) => p.name);
+  const each = missing.map((p) => ({
+    name: p.name,
+    tools: (p.tools ?? []).map((tool) => nameOf.get(tool) ?? tool),
+  }));
+  const hidden = permissions.tools
+    .filter((tool) => tool.granted === false)
+    .map((tool) => tool.name ?? tool.tool);
+  return {
+    names,
+    adds: each.some((p) => p.tools.length > 0)
+      ? each
+      : hidden.length > 0
+        ? [{ name: names.join(", "), tools: hidden }]
+        : [],
+  };
+};
+
+/**
+ * Whether the connection can use nothing: the app has tools, and the person
+ * gave it no permission that any of them works with. Its other requests are
+ * then not an agent's to make either, so no level is shown for them. Never
+ * for an app set up at its provider: a permission it holds can let a request
+ * through that none of the tools is for.
+ */
+export const nothingUsable = (permissions: ServicePermissions): boolean =>
+  permissions.grantSetAtApp !== true &&
+  permissions.tools.length > 0 &&
+  permissions.tools.every((tool) => tool.granted === false);
 
 /** The tools of a group whose name contains what was typed, any case. */
 export const matching = (tools: string[], query: string): string[] => {

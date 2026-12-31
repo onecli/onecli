@@ -3,8 +3,8 @@ import type { OpenAPIHono } from "@hono/zod-openapi";
 import type { ApiEnv } from "../../types";
 import { SERVICE_KINDS } from "../../services/service-service";
 import {
-  callForService,
   checkSessionCall,
+  checkSessionService,
 } from "../../services/agent-session-check";
 import { TOOL_CLASSES } from "../../services/permission-service";
 import {
@@ -234,6 +234,22 @@ export const agentSessionCheckSchema = z
       description:
         "With needs_approval: the page where a person approves or denies the call once you make it, the same address as approveUrl on GET /v2/agent-sessions/me. null for every other decision.",
     }),
+    accounts: z
+      .array(
+        z.object({
+          id: z.string(),
+          name: z.string(),
+          state: z.enum(SESSION_SERVICE_STATES),
+        }),
+      )
+      .openapi({
+        description:
+          "Asked by app: the accounts of that app this session has, each by its address or the name a person gave it. allowed is about these accounts and no other: when your person means a different one, give them anotherUrl. With more than one, name the account in each call: its id in the x-onecli-service-id header. Empty for a call and for a host.",
+      }),
+    anotherUrl: z.string().nullable().openapi({
+      description:
+        "Asked by app: the link where a person adds one more account of it, whatever the decision. Show it to your person as it is. null for a call and for a host.",
+    }),
   })
   .openapi("AgentSessionCheck");
 
@@ -395,7 +411,7 @@ export const agentSessionCallOutcomeSchema = z
     }),
     readAgain: z.boolean().openapi({
       description:
-        "true: the call was a GET or HEAD that its service answered with a status under 400, and the answer's body was kept. The same call sent again gets this same answer every time until expiresAt, and no person is asked. It is a new call instead once your session has another service for it than the one that was answered. DELETE on this call drops the answer, and the same call sent again is then a new call. false for every other state and answer.",
+        "true: the call was a GET or HEAD that its service answered with a status under 400, and the answer's body was kept. The same call sent again gets this same answer every time until expiresAt, and no person is asked. It is a new call instead once your session has another service for it than the one that was answered, or a person has reconnected that service or replaced its key. DELETE on this call drops the answer, and the same call sent again is then a new call. false for every other state and answer.",
     }),
   })
   .openapi("AgentSessionCallOutcome");
@@ -556,8 +572,11 @@ export const registerAgentSessionSelfRoutes = (app: OpenAPIHono<ApiEnv>) => {
     // and nothing else.
     const session = c.get("agentSession");
     const body = c.req.valid("json");
-    const call = "service" in body ? callForService(body.service) : body;
-    if (!call) {
+    const result =
+      "service" in body
+        ? await checkSessionService(session, body.service)
+        : await checkSessionCall(session, body);
+    if (!result) {
       return errorResponse(
         c,
         "validation_failed",
@@ -571,7 +590,6 @@ export const registerAgentSessionSelfRoutes = (app: OpenAPIHono<ApiEnv>) => {
         ],
       );
     }
-    const result = await checkSessionCall(session, call);
     if (result.kind === "invalid") {
       return errorResponse(
         c,

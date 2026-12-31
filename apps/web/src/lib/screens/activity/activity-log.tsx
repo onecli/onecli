@@ -44,6 +44,7 @@ import { ScreenError } from "@/lib/screens/screen-error";
 import { pushUrl, replaceUrl } from "@/lib/shallow-url";
 import { ActivityFilters, type ActivityFiltersValue } from "./activity-filters";
 import { ActivityTable } from "./activity-table";
+import { ActivityTableSkeleton } from "./activity-table-skeleton";
 import {
   activitySearchFrom,
   fromOf,
@@ -113,6 +114,8 @@ export const ActivityLog = ({
 
   const everyVault = vaultId === undefined;
   const vault = vaultId ?? (params.get("vault") || null);
+  // Each row names its vault, under its session.
+  const manyVaults = everyVault && vault === null;
   // Read only where the log has a Vault filter.
   const vaults = useVaultNames(everyVault);
   const filters: ActivityFiltersValue = {
@@ -253,7 +256,7 @@ export const ActivityLog = ({
           stale={log.isPlaceholderData}
           showSession={fixedSession === undefined}
           compact={compact}
-          vaults={everyVault && vault === null ? vaults.data : undefined}
+          vaults={manyVaults ? (vaults.data ?? []) : undefined}
           showVault={everyVault}
           sessionHref={sessionHref}
         />
@@ -346,8 +349,23 @@ export const ActivityLog = ({
       ) : (
         <div className="flex flex-wrap items-center gap-2">{controls}</div>
       )}
-      {waiting ? <WaitingBox vault={vault} session={session} /> : null}
-      {body()}
+      {waiting ? (
+        <WaitingBox
+          vault={vault}
+          session={session}
+          skeleton={
+            <ActivityTableSkeleton
+              showSession={fixedSession === undefined}
+              compact={compact}
+              vaultNames={manyVaults}
+            />
+          }
+        >
+          {body()}
+        </WaitingBox>
+      ) : (
+        body()
+      )}
     </div>
   );
 };

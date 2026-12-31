@@ -3,9 +3,9 @@
 import { useState } from "react";
 import { mcpAppOffMessage } from "@onecli/api/lib/mcp-app-off-message";
 import { Button } from "@onecli/ui/components/button";
-import { useReadFirst } from "@/app/(connect)/_components/use-read-first";
 import { useDecideMcpAuthorization } from "@/hooks/use-mcp-authorization";
 import { useOrgMcpApps } from "@/hooks/use-org-mcp-apps";
+import { useReadFirst } from "@/hooks/use-read-first";
 import { refusalText } from "@/lib/api/v2-client";
 import type { McpAuthorization } from "@/lib/api/v2-mcp";
 import { PageCard } from "@/lib/components/page-card";

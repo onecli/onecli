@@ -1,4 +1,5 @@
 import { completeCodeExchange } from "./oauth/code-exchange";
+import { NO_PERMISSION } from "./tool-scopes";
 import type { AppDefinition } from "./types";
 
 export const github: AppDefinition = {
@@ -64,6 +65,29 @@ export const github: AppDefinition = {
         access: "write",
       },
     ],
+    // Of the scopes asked, only `repo` writes to a repository: the others
+    // are for gists, projects, codespaces, the profile and notifications.
+    // `public_repo` is not asked for, and writes to public repositories, so
+    // a grant cut down to it keeps the writes. A push is to a gist too,
+    // which `gist` writes. Reads need nothing, since any token reads what
+    // is public. A GraphQL mutation can be for any of them, so any keeps it.
+    toolScopes: {
+      read: NO_PERMISSION,
+      write: ["repo", "public_repo"],
+      tools: {
+        git_push: ["repo", "public_repo", "gist"],
+        graphql_mutation: [
+          "repo",
+          "public_repo",
+          "user",
+          "gist",
+          "notifications",
+          "project",
+          "codespace",
+          "workflow",
+        ],
+      },
+    },
     buildAuthUrl: ({ appCredentials, redirectUri, scopes, state }) => {
       const url = new URL("https://github.com/login/oauth/authorize");
       url.searchParams.set("client_id", appCredentials.clientId!);

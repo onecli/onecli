@@ -6,7 +6,7 @@
 //!
 //! Cache keys hold ids only, never a token: a key can reach a log line or a
 //! `SCAN` listing where a value never does. Each cached type's namespace
-//! carries a version (`connect:v15:`), raised when the type's shape changes, so
+//! carries a version (`connect:v17:`), raised when the type's shape changes, so
 //! a deploy reads the old entries as a clean miss instead of failing to parse
 //! each one.
 
@@ -26,6 +26,7 @@ use std::sync::Arc;
 use tracing::{debug, info, warn};
 
 use cache::CacheStore;
+use common::service_ref::{ServiceKind, ServiceRef};
 use context::credentials::{self, Family, PepperMatch};
 use crypto::owners;
 use inject::secret_inject;
@@ -38,8 +39,8 @@ const CACHE_TTL_SECS: u64 = 60;
 /// How long to cache a connect response that skipped a key whose value
 /// could not be read ([`ConnectResponse::credential_skipped`], or an LLM key
 /// marked [`inject::llm_choice::LlmKey::unavailable`]). A secret
-/// manager out of reach for a moment (a Bitwarden listener that stopped,
-/// a slow answer that ended after a reconnect) must not keep the host
+/// manager out of reach for a moment (an outage at the provider, a slow
+/// answer that ended after a reconnect) must not keep the host
 /// without its key for a whole [`CACHE_TTL_SECS`]: a flush cannot reach an
 /// answer that was still being resolved when it ran. The source service's
 /// own cache keeps the secret manager from being asked on every request.
@@ -117,14 +118,21 @@ static STOPPED_SESSIONS: std::sync::LazyLock<dashmap::DashMap<String, StoppedSes
 /// v15: an LLM key may be held unread (`deferred`), with no credential, until
 /// a request names it. A v14 reader would send a request that names it with
 /// no credential instead of reading it.
-const CONNECT_CACHE_VERSION: &str = "v15";
+/// v16: each app connection and each rule's service ref carries which of the
+/// service's credentials it is. A v15 entry cannot say that its connection
+/// was reconnected.
+/// v17: each app connection's `access_limit` holds the connection's own
+/// limit too. A v16 entry would read that limit as absent, so none is read
+/// here.
+const CONNECT_CACHE_VERSION: &str = "v17";
 
 /// The version in the app injection cache's namespace. Raise it when
 /// `CachedAppInjection` changes shape. v3 holds the rules sealed, v4 adds
 /// each rule's service ref (so a v3 entry, without it, is never read), v5 adds
 /// each rule's `allow_plain_http`. v6 drops the `:pool=vault` marker every
 /// key carried: no v5 entry, which may hold a mint borrowed across vaults, is
-/// read.
+/// read. The sign-in in a key ([`injection_cache_key`]) needed no raise: no
+/// key without it is read.
 const INJECTION_CACHE_VERSION: &str = "v6";
 
 /// Every cached connect response of one workspace starts with this prefix.
@@ -143,10 +151,31 @@ pub fn connect_cache_prefix(organization_id: &str, workspace_id: &str) -> String
 /// version before this one (an upgrade that skips releases): one pass over
 /// the store drops them all. A key of another workspace never holds this
 /// one's ids after its version, so it stays.
+///
+/// An answer still being resolved is not in the store yet, so the flush first
+/// leaves its mark (`flush_mark_key`): whoever stores that answer finds the
+/// mark moved and takes it back (`resolve_and_store`).
 pub async fn drop_connect_cache(cache: &dyn CacheStore, organization_id: &str, workspace_id: &str) {
+    cache
+        .set_raw(
+            &flush_mark_key(organization_id, workspace_id),
+            &uuid::Uuid::new_v4().to_string(),
+            FLUSH_MARK_TTL_SECS,
+        )
+        .await;
     cache
         .del_by_parts("connect:", &format!(":{organization_id}:{workspace_id}:"))
         .await;
+}
+
+/// How long a flush's mark stays: longer than any resolve takes.
+const FLUSH_MARK_TTL_SECS: u64 = 600;
+
+/// Where the last flush of one workspace's connect cache left its mark, a
+/// new value each time. Outside the `connect:` namespace, which a flush
+/// drops.
+fn flush_mark_key(organization_id: &str, workspace_id: &str) -> String {
+    format!("connect_flush:{organization_id}:{workspace_id}")
 }
 
 /// The cache key of one agent session's connect response for one host. It
@@ -186,8 +215,11 @@ pub fn connection_injection_cache_prefix(
     )
 }
 
-/// The injection-rule cache key of `conn` on `hostname`: the host, then the
-/// session policy suffix (`:{json}`) when the connection has one.
+/// The injection-rule cache key of `conn` on `hostname`: the sign-in its
+/// credential belongs to, the host, then the session policy suffix
+/// (`:{json}`) when the connection has one. With the sign-in in it, rules
+/// that a request in flight caches after a reconnect are found by nobody who
+/// resolves the new account.
 fn injection_cache_key(
     organization_id: &str,
     workspace_id: &str,
@@ -200,8 +232,9 @@ fn injection_cache_key(
         .map(|sp| format!(":{sp}"))
         .unwrap_or_default();
     format!(
-        "{}{hostname}{policy_suffix}",
-        connection_injection_cache_prefix(organization_id, workspace_id, &conn.id)
+        "{}{}:{hostname}{policy_suffix}",
+        connection_injection_cache_prefix(organization_id, workspace_id, &conn.id),
+        conn.account_version,
     )
 }
 
@@ -429,6 +462,11 @@ pub struct OpenCall {
     pub is_llm_host: bool,
     pub winning_connection_id: Option<String>,
     pub injected_secret_ids: Vec<String>,
+    /// The limit of the winning connection when the upgrade was let through.
+    pub access_limit: Option<serde_json::Value>,
+    /// Where the upgrade went, and its headers, for that limit's check.
+    pub host: String,
+    pub headers: hyper::HeaderMap,
 }
 
 impl OpenCall {
@@ -444,6 +482,13 @@ impl OpenCall {
             is_llm_host: self.is_llm_host,
             winning_connection_id: self.winning_connection_id.as_deref(),
             injected_secret_ids: &self.injected_secret_ids,
+            approved_with: &[],
+            limited: HeldLimit {
+                limit: self.access_limit.as_ref(),
+                host: &self.host,
+                headers: Some(&self.headers),
+                body: None,
+            },
         }
     }
 }
@@ -521,8 +566,14 @@ pub(crate) async fn open_call_check(
     )
     .await;
     match now {
-        Ok(now) if still_allowed(&now, &call.as_held(), Approved::No) => Allowed::Yes,
-        Ok(_) => Allowed::No,
+        Ok(now) => {
+            let held = call.as_held();
+            if still_allowed(&now, &held, Approved::No) && within_limit_now(&now, &held).await {
+                Allowed::Yes
+            } else {
+                Allowed::No
+            }
+        }
         // The session's own watch says over or paused.
         Err(
             ConnectError::StoppedSession | ConnectError::InvalidToken | ConnectError::PausedSession,
@@ -576,8 +627,9 @@ pub enum Release {
     SessionOver,
     /// Its session is paused: its starter cannot use the vault now.
     SessionPaused,
-    /// The session no longer lists a service the request carries, or the
-    /// vault's permissions no longer let the request out.
+    /// The session no longer lists a service the request carries, that
+    /// service was reconnected or its key replaced, or the vault's
+    /// permissions no longer let the request out.
     NoLongerAllowed,
     /// The question could not be answered. Nothing goes out.
     Unavailable,
@@ -619,13 +671,36 @@ pub struct HeldRequest<'a> {
     pub is_llm_host: bool,
     pub winning_connection_id: Option<&'a str>,
     pub injected_secret_ids: &'a [String],
+    /// The services the call carries, each at the version of the credential
+    /// it waited with ([`ServiceRef::version`]). Read at a release only: a
+    /// person approved the call for that credential, and it is the one that
+    /// goes out. Empty for an open WebSocket, which nobody approved.
+    pub approved_with: &'a [ServiceRef],
+    pub limited: HeldLimit<'a>,
+}
+
+/// The access limit a call was decided with, and what else that check reads
+/// of the call. The default is a call whose connection had no limit.
+#[derive(Default)]
+pub struct HeldLimit<'a> {
+    /// The winning connection's limit at that moment.
+    pub limit: Option<&'a serde_json::Value>,
+    /// The host the call goes to.
+    pub host: &'a str,
+    /// Its headers, the credential's included.
+    pub headers: Option<&'a hyper::HeaderMap>,
+    /// Its whole body, when nothing read it before the call waited
+    /// ([`HeldRequest::body`] has it otherwise).
+    pub body: Option<&'a [u8]>,
 }
 
 /// Ask again, as for a new request and from the database, never the cache,
 /// whether an approved request may still go out: an approval answers "may
 /// this call run", not "is this session still allowed to make it". The
 /// session must be live, every service the request carries must still be
-/// one the session may use, and the rules must not refuse it now.
+/// one the session may use and have the credential it had when the call
+/// began to wait, the rules must not refuse it now, and it must be inside
+/// what its connection may reach now.
 pub async fn release_check(engine: &PolicyEngine, held: &HeldRequest<'_>) -> Release {
     let (Some(organization_id), Some(session_id)) = (
         held.proxy_ctx.organization_id.as_deref(),
@@ -665,7 +740,10 @@ pub async fn release_check(engine: &PolicyEngine, held: &HeldRequest<'_>) -> Rel
     };
     // A request that still needs an approval goes, because the approval is
     // what it was held for.
-    if still_allowed(&now, held, Approved::Yes) {
+    if same_credentials(&now, held)
+        && still_allowed(&now, held, Approved::Yes)
+        && within_limit_now(&now, held).await
+    {
         Release::Go
     } else {
         Release::NoLongerAllowed
@@ -699,6 +777,23 @@ pub fn still_carried(
         .iter()
         .all(|id| secrets_now.contains(id) && !unread.contains(&id.as_str()))
         && winning_connection_id.is_none_or(|id| now.app_connections.iter().any(|c| c.id == id))
+}
+
+/// Whether every service an approved call carries still has the credential
+/// the call waited with. A person who reconnects an app or gives a key a new
+/// value keeps the service and its id, and may have put another account
+/// behind it: the call would go out as the account of before. A token
+/// refresh moves no version. The same rule as a kept call's
+/// (`kept::Decided`).
+fn same_credentials(now: &ConnectResponse, held: &HeldRequest<'_>) -> bool {
+    let secrets_now = inject::secrets_on_path(&now.injection_rules, held.path);
+    held.approved_with.iter().all(|service| match service.kind {
+        ServiceKind::Secret => secrets_now.contains(&service),
+        ServiceKind::AppConnection => now
+            .app_connections
+            .iter()
+            .any(|row| row.id == service.id && row.account_version == service.version),
+    })
 }
 
 /// Whether a person approved the call being decided again.
@@ -744,6 +839,52 @@ fn still_allowed(now: &ConnectResponse, held: &HeldRequest<'_>, approved: Approv
         | policy_engine::PreviewDecision::AllowWithinLimit { .. } => true,
         policy_engine::PreviewDecision::NeedsApproval { .. } => approved == Approved::Yes,
     }
+}
+
+/// Whether a call decided earlier is inside what its connection may reach
+/// now. The limit can change while the call waits: a person takes a calendar
+/// out of it, or an organization's rule narrows it.
+async fn within_limit_now(now: &ConnectResponse, held: &HeldRequest<'_>) -> bool {
+    let carried = held
+        .winning_connection_id
+        .and_then(|id| now.app_connections.iter().find(|c| c.id == id));
+    match carried {
+        Some(conn) => within_limit(context::hooks::request_scope(), conn, held).await,
+        // No connection's credential, or one that is gone, which
+        // `still_carried` refuses.
+        None => true,
+    }
+}
+
+/// [`within_limit_now`] for the connection the call carries, as it is now.
+async fn within_limit(
+    scope: &dyn context::hooks::RequestScope,
+    conn: &db::AppConnectionRow,
+    held: &HeldRequest<'_>,
+) -> bool {
+    let limit = conn.access_limit.as_ref();
+    // Checked against this very limit before it waited, or nothing to check.
+    if limit.is_none() || limit == held.limited.limit {
+        return true;
+    }
+    // A limit that is kept by a narrowed token is not in the token this call
+    // already carries.
+    if scope.allows_nothing(limit) || !scope.checks_each_request(&conn.provider) {
+        return false;
+    }
+    // Allowed on the word of a check made under the limit of before.
+    if scope.relies_on_an_earlier_check(held.limited.host, held.path) {
+        return false;
+    }
+    let none = hyper::HeaderMap::new();
+    let request = context::hooks::ScopedRequest {
+        host: held.limited.host,
+        method: held.method,
+        path: held.path,
+        headers: held.limited.headers.unwrap_or(&none),
+        body: held.body.bytes().or(held.limited.body),
+    };
+    scope.check(limit, &request).await.is_none()
 }
 
 /// The organization services shared with the session's vault, from the build's
@@ -1456,7 +1597,9 @@ fn secret_injection_rule(
             scope: secret.scope.clone(),
         }),
         llm,
-        service: Some(common::service_ref::ServiceRef::secret(&secret.id)),
+        service: Some(
+            common::service_ref::ServiceRef::secret(&secret.id).at(secret.current_version),
+        ),
         allow_plain_http: secret.allow_plain_http,
     }
 }
@@ -1472,7 +1615,8 @@ fn connection_rule_shapes(
 ) -> Vec<InjectionRule> {
     // Every rule below carries the connection's ref, so the request log
     // can name the connection that injected (it is cached with them).
-    let service = Some(common::service_ref::ServiceRef::app_connection(&conn.id));
+    let service =
+        Some(common::service_ref::ServiceRef::app_connection(&conn.id).at(conn.account_version));
     let mut rules: Vec<InjectionRule> =
         apps::build_app_injection_rules(&conn.provider, hostname, token)
             .into_iter()
@@ -1584,16 +1728,19 @@ async fn selected_app_connections(
     );
     merged.retain(|c| selection.selects_connection(&c.id, &c.provider, &c.scope));
     // Org-scoped credentials always inject; the `RequestScope` hook
-    // decides whether an access limit is stamped on them.
-    // Its default stamps none.
+    // decides what limit is stamped on them.
     stamp_access_limits(&mut merged, selection, context::hooks::request_scope());
     Ok(merged)
 }
 
-/// Stamp what each connection may reach: its own selected scope narrowed to
-/// the organization's boundary.
+/// Stamp what each connection may reach: the overlap of its own limit (the
+/// `access_limit` column, whatever a permission says), its selected scope and
+/// the organization's boundary. None of them ever replaces another.
 ///
-/// Both halves matter. An allow rule that NAMES a connection carries its own scope
+/// The connection's own limit is never ignored: one this build cannot read or
+/// apply becomes the limit that refuses every request.
+///
+/// Both rule halves matter. An allow rule that NAMES a connection carries its own scope
 /// (already composed with the boundary while folding); a PROVIDER-LEVEL allow rule
 /// carries none, and its connections are only known here — this is the first
 /// point at which those ids exist, so it is the only place their boundary can
@@ -1605,11 +1752,19 @@ fn stamp_access_limits(
     scope: &dyn context::hooks::RequestScope,
 ) {
     for c in connections {
-        // The single producer of a session policy (the row SELECTs hard-code
-        // NULL). The default scope hook attaches none, so every per-request
-        // scope check short-circuits on `None` and credentials inject
-        // unscoped.
-        c.access_limit = scope.attach(selection.boundary(&c.id), selection.access_limit(&c.id));
+        // The default scope hook attaches nothing from a rule, so with no
+        // limit of its own every per-request check short-circuits on `None`.
+        let by_rules = scope.attach(selection.boundary(&c.id), selection.access_limit(&c.id));
+        c.access_limit = match c.access_limit.take() {
+            None => by_rules,
+            Some(own) if scope.can_apply(&c.provider, &own) => {
+                scope.attach(by_rules.as_ref(), Some(&own))
+            }
+            Some(_) => {
+                warn!(connection_id = %c.id, provider = %c.provider, "the connection's access limit cannot be applied; refusing every request");
+                Some(context::hooks::nothing_allowed())
+            }
+        };
     }
 }
 
@@ -2902,6 +3057,7 @@ impl PolicyEngineExt for PolicyEngine {
             value.expose(),
             &session.organization_id,
             &secret.id,
+            secret.current_version,
         )
         .await;
         (Some(refreshed.map_or(value, Secret::new)), source)
@@ -3837,6 +3993,7 @@ impl PolicyEngineExt for PolicyEngine {
                         self,
                         crate::refresh::OAuthRefresh {
                             connection_id,
+                            account_version: conn.account_version,
                             provider,
                             workspace_id,
                             config,
@@ -4050,7 +4207,7 @@ fn db_err(e: anyhow::Error) -> ConnectError {
 
 /// Resolve with caching. Checks the generic `CacheStore` first, then
 /// queries the DB if needed. The cache key is [`connect_cache_key`]
-/// (`connect:v15:{org}:{workspace}:{session_id}:{hostname}`), so cache
+/// (`connect:v17:{org}:{workspace}:{session_id}:{hostname}`), so cache
 /// invalidation can target all entries for a workspace by prefix.
 pub async fn resolve(
     session_token: &str,
@@ -4110,19 +4267,60 @@ pub async fn resolve_naming(
     }
 
     // Query the database (session already resolved, avoids re-querying)
+    resolve_and_store(
+        policy_engine,
+        cache,
+        slot,
+        &session,
+        session_token,
+        hostname,
+        named,
+    )
+    .await
+}
+
+/// Resolve `session` for `hostname` against the database and cache the
+/// answer at `slot`, unless the workspace was flushed meanwhile.
+///
+/// The answer may hold what the flush was about: the credential of an account
+/// a person has since replaced, or a service taken out. Stored after the
+/// flush, it would be served for as long as an entry lasts. So the flush's
+/// mark is read before the services are and again once the answer is stored,
+/// and an answer whose mark moved is taken back. A flush that comes after the
+/// second read drops the entry itself. A store that cannot be read is not
+/// written to either: the request would only wait on it again. The request
+/// that resolved goes on with its own answer, as every request already under
+/// way does.
+async fn resolve_and_store(
+    policy_engine: &PolicyEngine,
+    cache: &dyn CacheStore,
+    slot: sealed::CacheSlot<'_>,
+    session: &db::SessionRow,
+    token: &str,
+    hostname: &str,
+    named: &[&str],
+) -> Result<ConnectResponse, ConnectError> {
+    let mark_key = flush_mark_key(&session.organization_id, &session.workspace_id);
+    let before = cache.try_get_raw(&mark_key).await;
     let mut response = policy_engine
-        .resolve_naming(&session, hostname, named)
+        .resolve_naming(session, hostname, named)
         .await?;
+    if before.is_err() {
+        return Ok(response);
+    }
     store_keeping_read_keys(
         policy_engine,
         cache,
         slot,
-        &Bound::of(&session),
-        session_token,
+        &Bound::of(session),
+        token,
         &mut response,
     )
     .await;
-
+    if cache.try_get_raw(&mark_key).await != before {
+        debug!(host = %hostname, "flushed while resolving; the answer is not kept");
+        cache.del(slot.key).await;
+    }
     Ok(response)
 }
 
@@ -4379,24 +4577,23 @@ pub async fn resolve_from_cache_naming(
     }
 
     let row = policy_engine.find_session(session.token).await?;
-    let mut response = policy_engine.resolve_naming(&row, hostname, named).await?;
     // A token is one session's for good (its id is the session's own unique
     // column), so the row found is the session this tunnel connected as.
     // Checked all the same before its answer fills that session's key, or
     // takes keys from it.
-    if row.id == session.session_id {
-        store_keeping_read_keys(
-            policy_engine,
-            cache,
-            slot,
-            &Bound::of(&row),
-            session.token,
-            &mut response,
-        )
-        .await;
+    if row.id != session.session_id {
+        return policy_engine.resolve_naming(&row, hostname, named).await;
     }
-
-    Ok(response)
+    resolve_and_store(
+        policy_engine,
+        cache,
+        slot,
+        &row,
+        session.token,
+        hostname,
+        named,
+    )
+    .await
 }
 
 /// What a session already resolved at CONNECT time: the ids that make
@@ -4462,6 +4659,16 @@ fn narrow_connections_by_path<'a>(
     } else {
         Cow::Owned(narrowed)
     }
+}
+
+/// The sign-in of connection `connection_id` among `rows`, the connections
+/// a request was resolved with ([`db::AppConnectionRow::account_version`]).
+/// 0 when no connection serves the request.
+#[must_use]
+pub fn account_version_of(rows: &[db::AppConnectionRow], connection_id: Option<&str>) -> i32 {
+    rows.iter()
+        .find(|row| Some(row.id.as_str()) == connection_id)
+        .map_or(0, |row| row.account_version)
 }
 
 /// True when `provider` serves this request's host+path. Winner metadata
@@ -4747,14 +4954,14 @@ mod tests {
 
         store
             .set(
-                "connect:v15:acc_123:ws_1:session_1:api.anthropic.com",
+                "connect:v17:acc_123:ws_1:session_1:api.anthropic.com",
                 &response,
                 60,
             )
             .await;
 
         let cached: Option<ConnectResponse> = store
-            .get("connect:v15:acc_123:ws_1:session_1:api.anthropic.com")
+            .get("connect:v17:acc_123:ws_1:session_1:api.anthropic.com")
             .await;
         assert_eq!(cached, Some(response));
     }
@@ -4953,6 +5160,8 @@ mod tests {
                 is_llm_host: false,
                 winning_connection_id: None,
                 injected_secret_ids: &[],
+                approved_with: &[],
+                limited: HeldLimit::default(),
             };
             assert!(matches!(
                 release_check(&engine, &held).await,
@@ -5000,8 +5209,9 @@ mod tests {
     /// prefix, so the per-connection and per-vault flushes drop it.
     #[test]
     fn the_injection_key_sits_under_its_connection_prefix() {
-        let key = injection_cache_key("org_1", "ws_1", &conn("c1", "github"), "api.github.com");
-        assert_eq!(key, "app_injection:v6:org_1:ws_1:c1:api.github.com");
+        let row = conn("c1", "github");
+        let key = injection_cache_key("org_1", "ws_1", &row, "api.github.com");
+        assert_eq!(key, "app_injection:v6:org_1:ws_1:c1:0:api.github.com");
         assert!(key.starts_with(&connection_injection_cache_prefix("org_1", "ws_1", "c1")));
         assert!(key.starts_with(&injection_cache_prefix("org_1", "ws_1")));
         // The session-policy half: `deferred_injection_tests`.
@@ -5012,7 +5222,7 @@ mod tests {
     #[test]
     fn connect_cache_key_holds_ids_only() {
         let key = connect_cache_key("org_1", "ws_1", "session_1", "api.example.com");
-        assert_eq!(key, "connect:v15:org_1:ws_1:session_1:api.example.com");
+        assert_eq!(key, "connect:v17:org_1:ws_1:session_1:api.example.com");
         assert!(key.starts_with(&connect_cache_prefix("org_1", "ws_1")));
         assert!(injection_cache_prefix("org_1", "ws_1").starts_with("app_injection:v6:"));
     }
@@ -5140,6 +5350,29 @@ mod tests {
         }
     }
 
+    /// An entry that does not say which sign-in its connection is at, as a
+    /// gateway of the build before writes it, is a miss. Read as the first
+    /// sign-in, a reconnected account would match what a person approved for
+    /// the one before.
+    #[tokio::test]
+    async fn an_entry_that_cannot_say_its_sign_in_is_a_miss() {
+        let store = new_store().await;
+        let key = connect_cache_key("org_1", "ws_1", "session_1", "api.github.com");
+        let response = ConnectResponse {
+            intercept: true,
+            app_connections: vec![conn("c1", "github")],
+            ..Default::default()
+        };
+        seed_connect_cache(store.as_ref(), "org_1", &key, CRED_A, &response).await;
+        assert_eq!(outcome(store.as_ref(), &key, CRED_A, 0).await, "hit");
+
+        let written = store.get_raw(&key).await.expect("entry written");
+        let before = written.replace(r#","account_version":0"#, "");
+        assert_ne!(before, written);
+        store.set_raw(&key, &before, 60).await;
+        assert_eq!(outcome(store.as_ref(), &key, CRED_A, 0).await, "miss");
+    }
+
     /// A store that keeps nothing and remembers the lifetime of each write.
     #[derive(Default)]
     struct TtlStore {
@@ -5185,7 +5418,7 @@ mod tests {
             store_connect(
                 &PolicyEngine::test_stub().crypto,
                 &store,
-                slot_of("connect:v15:org_1:ws_1:session_1:api.example.com"),
+                slot_of("connect:v17:org_1:ws_1:session_1:api.example.com"),
                 &bound,
                 &response,
             )
@@ -5203,7 +5436,7 @@ mod tests {
     async fn a_session_is_cached_by_its_id_never_by_the_token() {
         let store = new_store().await;
         let key = connect_cache_key("org_1", "ws_1", "session_1", "api.example.com");
-        assert_eq!(key, "connect:v15:org_1:ws_1:session_1:api.example.com");
+        assert_eq!(key, "connect:v17:org_1:ws_1:session_1:api.example.com");
         // The vault's flush prefix still covers it.
         assert!(key.starts_with(&connect_cache_prefix("org_1", "ws_1")));
 
@@ -5421,7 +5654,7 @@ mod tests {
     /// current key is a different key.
     #[test]
     fn the_namespaces_moved_past_the_plain_shape() {
-        assert!(connect_cache_prefix("o", "w").starts_with("connect:v15:"));
+        assert!(connect_cache_prefix("o", "w").starts_with("connect:v17:"));
         assert!(injection_cache_prefix("o", "w").starts_with("app_injection:v6:"));
     }
 
@@ -5433,12 +5666,12 @@ mod tests {
     async fn a_flush_drops_every_namespace_of_a_rolling_deploy() {
         let store = cache::in_memory();
         let keys = [
+            "connect:v17:o:w:s:api.example.com",
             "connect:v15:o:w:s:api.example.com",
-            "connect:v14:o:w:s:api.example.com",
             "connect:v11:o:w:s:api.example.com",
-            "connect:v15:o:other:s:api.example.com",
+            "connect:v17:o:other:s:api.example.com",
             "connect:v11:o:other:s:api.example.com",
-            "connect:v15:other:w:s:api.example.com",
+            "connect:v17:other:w:s:api.example.com",
         ];
         for key in keys {
             store.set_raw(key, "{}", 60).await;
@@ -5499,14 +5732,14 @@ mod tests {
 
         store
             .set(
-                "connect:v15:org_restricted:proj_restricted:session_selective:api.resend.com",
+                "connect:v17:org_restricted:proj_restricted:session_selective:api.resend.com",
                 &response,
                 60,
             )
             .await;
 
         let cached: Option<ConnectResponse> = store
-            .get("connect:v15:org_restricted:proj_restricted:session_selective:api.resend.com")
+            .get("connect:v17:org_restricted:proj_restricted:session_selective:api.resend.com")
             .await;
         let cached = cached.expect("should be cached");
         assert_eq!(cached, response);
@@ -5545,14 +5778,18 @@ mod tests {
         let pasted = row("inline", Some("op://ignored/item/field"), Some("v1"));
         assert_eq!(secret_value_origin(&pasted), ValueOrigin::Inline);
 
-        let sourced = row("bitwarden", Some("bw://item/password"), Some("v1"));
+        let sourced = row(
+            "bitwarden",
+            Some("bw://0f8c2a1e-6b1d-4a6e-9f3c-1d2e3f4a5b6c"),
+            Some("v1"),
+        );
         assert_eq!(
             secret_value_origin(&sourced),
             ValueOrigin::Source(SourceValue {
                 secret_id: sourced.id.clone(),
                 vault_id: "v1".to_string(),
                 provider: "bitwarden".to_string(),
-                source_ref: "bw://item/password".to_string(),
+                source_ref: "bw://0f8c2a1e-6b1d-4a6e-9f3c-1d2e3f4a5b6c".to_string(),
                 generation: None,
             })
         );
@@ -6529,6 +6766,55 @@ mod tests {
         }
     }
 
+    /// A request in flight during a reconnect may cache the first account's
+    /// rules after the flush. They are never the reconnected service's.
+    #[tokio::test]
+    async fn rules_cached_for_an_account_are_not_the_reconnected_ones() {
+        let engine = PolicyEngine::test_stub();
+        let store = new_store().await;
+        let before = conn("c1", "google-calendar");
+        seed_app_injection(
+            &store,
+            &before,
+            "www.googleapis.com",
+            vec![bearer_rule("/calendar/*", "first-account")],
+            None,
+            None,
+        )
+        .await;
+        let reconnected = db::AppConnectionRow {
+            account_version: 1,
+            ..before.clone()
+        };
+        let resolve = |row: db::AppConnectionRow| {
+            let (engine, store) = (&engine, &store);
+            async move {
+                engine
+                    .resolve_app_injection_for_request(
+                        std::slice::from_ref(&row),
+                        "www.googleapis.com",
+                        Some("/calendar/v3/events"),
+                        None,
+                        "o1",
+                        "p1",
+                        &**store,
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+
+        assert!(matches!(
+            resolve(before).await,
+            AppConnectionResult::Rules { .. }
+        ));
+        // Not from the cache: this row holds no credential to build from.
+        assert!(matches!(
+            resolve(reconnected).await,
+            AppConnectionResult::NoConnections
+        ));
+    }
+
     #[tokio::test]
     async fn explicit_connection_id_keeps_metadata_off_path() {
         let engine = PolicyEngine::test_stub();
@@ -6879,7 +7165,6 @@ mod stamp_access_limits_tests {
             credentials: None,
             label: None,
             metadata: None,
-            // The SELECTs hardcode NULL here, so every row starts unscoped.
             access_limit: None,
             ..Default::default()
         }
@@ -6973,10 +7258,263 @@ mod stamp_access_limits_tests {
         assert_eq!(rows[0].access_limit, None);
     }
 
+    /// A test double that applies `repositories` and composes by exact match.
+    struct Overlap;
+    impl context::hooks::RequestScope for Overlap {
+        fn attach(
+            &self,
+            bound: Option<&serde_json::Value>,
+            selection: Option<&serde_json::Value>,
+        ) -> Option<serde_json::Value> {
+            let (Some(a), Some(b)) = (bound, selection) else {
+                return bound.or(selection).cloned();
+            };
+            let list =
+                |v: &serde_json::Value| v["repositories"].as_array().cloned().unwrap_or_default();
+            let both: Vec<_> = list(a)
+                .into_iter()
+                .filter(|e| list(b).contains(e))
+                .collect();
+            Some(serde_json::json!({ "repositories": both }))
+        }
+        fn can_apply(&self, _provider: &str, stored: &serde_json::Value) -> bool {
+            stored["repositories"].is_array()
+        }
+    }
+
+    #[test]
+    fn a_connections_own_limit_narrows_with_the_rules_and_is_never_replaced() {
+        let limited = |id: &str, scope: &str| db::AppConnectionRow {
+            scope: scope.into(),
+            access_limit: Some(serde_json::json!({ "repositories": ["org/a", "org/b"] })),
+            ..conn(id)
+        };
+        let mut rows = vec![
+            limited("alone", "workspace"),
+            limited("with-rule", "workspace"),
+            limited("with-boundary", "organization"),
+            limited("with-both", "workspace"),
+        ];
+        let some = |names: &[&str]| serde_json::json!({ "repositories": names });
+        let sel = selection(
+            &[
+                ("alone", None),
+                ("with-rule", Some(some(&["org/b", "org/c"]))),
+                ("with-both", Some(some(&["org/a", "org/b"]))),
+            ],
+            &[
+                ("with-boundary", some(&["org/a", "org/z"])),
+                ("with-both", some(&["org/b", "org/z"])),
+            ],
+        );
+        // The rule's side as the real fold hands it over: one of the two, or
+        // both already composed here by the double.
+        stamp_access_limits(&mut rows, &sel, &Overlap);
+        let stamped: Vec<_> = rows.into_iter().map(|r| r.access_limit).collect();
+        assert_eq!(
+            stamped,
+            [
+                Some(some(&["org/a", "org/b"])),
+                Some(some(&["org/b"])),
+                Some(some(&["org/a"])),
+                Some(some(&["org/b"])),
+            ]
+        );
+    }
+
+    /// A test double that lets a call through when its path is in the limit.
+    struct ByPath {
+        each_request: bool,
+        goes_on: bool,
+    }
+    #[async_trait::async_trait]
+    impl context::hooks::RequestScope for ByPath {
+        fn checks_each_request(&self, _provider: &str) -> bool {
+            self.each_request
+        }
+        fn relies_on_an_earlier_check(&self, _host: &str, _path: &str) -> bool {
+            self.goes_on
+        }
+        async fn check(
+            &self,
+            policy: Option<&serde_json::Value>,
+            request: &context::hooks::ScopedRequest<'_>,
+        ) -> Option<context::hooks::Refusal> {
+            let paths = policy?["paths"].as_array()?;
+            if paths.iter().any(|p| p == request.path) {
+                return None;
+            }
+            Some(context::hooks::Refusal {
+                response: context::hooks::forbidden("no", "no"),
+                rule_name: String::new(),
+                reason: String::new(),
+            })
+        }
+    }
+
+    /// A call that waited is judged by the limit its connection has when it
+    /// is let go, not by the one it was held with.
+    #[tokio::test]
+    async fn a_call_that_waited_is_judged_by_the_limit_of_now() {
+        let ctx = context::ProxyContext {
+            workspace_id: None,
+            organization_id: None,
+            session_id: None,
+            session_name: None,
+            session_token: String::new(),
+            unclaimed_until_ms: None,
+        };
+        let (a, b) = (
+            serde_json::json!({ "paths": ["/a"] }),
+            serde_json::json!({ "paths": ["/b"] }),
+        );
+        let nothing = context::hooks::nothing_allowed();
+        // Held with, now, whether each request is checked, whether the call
+        // goes on from an earlier one, and the answer. The call is for `/a`.
+        let cases = [
+            (None, None, true, false, true),
+            (Some(&a), Some(&a), true, false, true),
+            (None, Some(&a), true, false, true),
+            (None, Some(&b), true, false, false),
+            (Some(&a), Some(&b), true, false, false),
+            (Some(&b), Some(&a), true, false, true),
+            (Some(&a), None, true, false, true),
+            (Some(&a), Some(&nothing), true, false, false),
+            // A limit kept by the token: the same one goes, a new one is not
+            // in the token the call carries.
+            (Some(&a), Some(&a), false, false, true),
+            (Some(&b), Some(&a), false, false, false),
+            // A call that goes on from an earlier one: only under the limit
+            // that one was checked by, or none.
+            (Some(&a), Some(&a), true, true, true),
+            (Some(&a), None, true, true, true),
+            (None, Some(&a), true, true, false),
+            (Some(&b), Some(&a), true, true, false),
+        ];
+        for (before, now, each_request, goes_on, goes) in cases {
+            let row = db::AppConnectionRow {
+                access_limit: now.cloned(),
+                ..conn("c")
+            };
+            let held = HeldRequest {
+                proxy_ctx: &ctx,
+                policy_host: "api.example.com",
+                method: "GET",
+                path: "/a",
+                body: policy::ConditionBody::None,
+                has_injections: true,
+                is_llm_host: false,
+                winning_connection_id: Some("c"),
+                injected_secret_ids: &[],
+                approved_with: &[],
+                limited: HeldLimit {
+                    limit: before,
+                    ..HeldLimit::default()
+                },
+            };
+            let scope = ByPath {
+                each_request,
+                goes_on,
+            };
+            assert_eq!(
+                within_limit(&scope, &row, &held).await,
+                goes,
+                "{before:?} then {now:?}, each request: {each_request}, goes on: {goes_on}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_approved_call_goes_only_with_the_credential_it_waited_with() {
+        let ctx = context::ProxyContext {
+            workspace_id: None,
+            organization_id: None,
+            session_id: None,
+            session_name: None,
+            session_token: String::new(),
+            unclaimed_until_ms: None,
+        };
+        let key_rule = |path: &str, id: &str, version: i32| InjectionRule {
+            path_pattern: path.to_string(),
+            injections: Vec::new(),
+            secret: None,
+            llm: None,
+            service: Some(ServiceRef::secret(id).at(version)),
+            allow_plain_http: false,
+        };
+        let now = ConnectResponse {
+            app_connections: vec![db::AppConnectionRow {
+                account_version: 2,
+                ..conn("c")
+            }],
+            injection_rules: vec![key_rule("*", "k", 5), key_rule("/other/*", "off", 1)],
+            ..Default::default()
+        };
+        let app = |version| ServiceRef::app_connection("c").at(version);
+        let key = |version| ServiceRef::secret("k").at(version);
+        let cases: [(Vec<ServiceRef>, bool); 8] = [
+            (vec![], true),
+            (vec![app(2)], true),
+            (vec![app(1)], false),
+            (vec![key(5)], true),
+            (vec![key(4)], false),
+            (vec![app(2), key(5)], true),
+            // One of the two was replaced.
+            (vec![app(2), key(4)], false),
+            // A key of another path is not the one this call carries.
+            (vec![ServiceRef::secret("off").at(1)], false),
+        ];
+        for (approved_with, goes) in cases {
+            let held = HeldRequest {
+                proxy_ctx: &ctx,
+                policy_host: "api.example.com",
+                method: "POST",
+                path: "/a",
+                body: policy::ConditionBody::None,
+                has_injections: true,
+                is_llm_host: false,
+                winning_connection_id: None,
+                injected_secret_ids: &[],
+                approved_with: &approved_with,
+                limited: HeldLimit::default(),
+            };
+            assert_eq!(same_credentials(&now, &held), goes, "{approved_with:?}");
+        }
+    }
+
+    #[test]
+    fn a_limit_this_build_cannot_apply_refuses_and_is_never_ignored() {
+        use context::hooks::RequestScope;
+        let stored = [
+            serde_json::json!({ "somethingNew": ["x"] }),
+            serde_json::json!("repositories"),
+            serde_json::json!(null),
+        ];
+        for value in stored {
+            let mut rows = vec![db::AppConnectionRow {
+                access_limit: Some(value.clone()),
+                ..conn("c")
+            }];
+            stamp_access_limits(&mut rows, &selection(&[("c", None)], &[]), &Overlap);
+            assert!(
+                Overlap.allows_nothing(rows[0].access_limit.as_ref()),
+                "{value}"
+            );
+        }
+        // A build with no limits refuses one that is there, readable or not.
+        let mut rows = vec![db::AppConnectionRow {
+            access_limit: Some(serde_json::json!({ "repositories": ["org/a"] })),
+            ..conn("c")
+        }];
+        let plain = context::hooks::request_scope();
+        stamp_access_limits(&mut rows, &selection(&[("c", None)], &[]), plain);
+        assert!(reaches_nothing(&rows[0]));
+    }
+
     #[test]
     fn the_default_scope_stamps_no_access_limit_at_all() {
-        // Without a scope hook no scope is stamped: selection AND boundary
-        // alike are ignored, so the credential injects unscoped.
+        // Without a scope hook no rule's scope is stamped: selection AND
+        // boundary alike are ignored, so the credential injects unscoped.
         let mut rows = vec![conn("named"), conn("by-provider")];
         let sel = selection(
             &[(

@@ -36,11 +36,9 @@
  * literal, optionally bracketed for IPv6.
  *
  * Header values are attacker-influenceable and the origins built from them end
- * up in `Location` headers and, on the OAuth fragment-bridge path, inside a
- * `<script>` block. `JSON.stringify` does not escape `</script>`, so an
- * unvalidated host could close the script element. Constraining the character
- * set at the source removes that sink for every consumer, and drops malformed
- * origins rather than emitting a redirect that goes nowhere.
+ * up in `Location` headers. Constraining the character set at the source keeps
+ * markup and quotes out for every consumer, and drops malformed origins rather
+ * than emitting a redirect that goes nowhere.
  */
 export const HOST_PATTERN =
   /^(?:[A-Za-z0-9._~-]+|\[[0-9A-Fa-f:.]+\])(?::\d{1,5})?$/;

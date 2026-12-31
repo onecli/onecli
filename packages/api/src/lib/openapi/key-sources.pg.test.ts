@@ -37,7 +37,7 @@ const VAULTS = [V1, V2, OV];
 const GATEWAY = "http://gateway.internal.test";
 const PLANTED = "PLANTED-key-source-value-do-not-leak";
 const OP_REF = "op://Engineering/Stripe/credential";
-const BW_REF = "bw://3f2c9a1e-item/password";
+const BW_REF = "bw://3f2c9a1e-6b1d-4a6e-9f3c-1d2e3f4a5b6c";
 
 type Db = typeof import("@onecli/db").db;
 let db: Db;
@@ -386,7 +386,9 @@ describe.skipIf(!PROOF_URL)(
             { field: "source.ref", issue: "invalid_ref" },
           ],
           [
-            apiKey({ source: { provider: "bitwarden", ref: "bw://id/totp" } }),
+            apiKey({
+              source: { provider: "bitwarden", ref: `${BW_REF}/password` },
+            }),
             { field: "source.ref", issue: "invalid_ref" },
           ],
           [

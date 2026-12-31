@@ -14,8 +14,6 @@ export interface LlmKeyRowProps {
   /** The vault the key goes into, to pick it from a secret manager
    *  connected to it. Left out: the key can only be pasted. */
   vaultId?: string;
-  /** The provider's API host, for a picker that finds by website. */
-  host: string;
   /** "Anthropic API key": the row's title and the input's placeholder. */
   label: string;
   /** Where to get one, in a new tab. */
@@ -41,7 +39,6 @@ export interface LlmKeyRowProps {
  */
 export const LlmKeyRow = ({
   vaultId,
-  host,
   label,
   keyUrl,
   pending,
@@ -126,7 +123,6 @@ export const LlmKeyRow = ({
       wrapField={(field) => (
         <KeySourceField
           vaultId={vaultId}
-          host={host}
           picked={source}
           onPickedChange={setSource}
           disabled={pending}

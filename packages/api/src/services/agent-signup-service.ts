@@ -26,6 +26,7 @@ import {
 } from "../lib/user-code";
 import { canUseVault } from "../providers/access-check";
 import type { AuthContext } from "../providers/types";
+import { getProductEvents } from "../providers/hooks/product-events";
 import { deleteAccount } from "./account-deletion-service";
 import { sendClaimMail } from "./agent-signup-email";
 import {
@@ -1680,6 +1681,14 @@ export const claimSignup = async (
   if (!("row" in result)) return result;
 
   const { row, vaultId, made } = result;
+  // The person asked for a new vault, and the claim made it.
+  if (!("id" in choice.vault)) {
+    getProductEvents().vaultCreated({
+      userId: person.userId,
+      vaultId,
+      origin: "claim",
+    });
+  }
   await settleClaimedSignup(row).catch((err: unknown) => {
     log.warn(
       { err, signupId: id },

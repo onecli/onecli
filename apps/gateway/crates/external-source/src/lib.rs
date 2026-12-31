@@ -14,7 +14,9 @@
 //! in the service's list where the gateway starts.
 
 pub mod bitwarden;
-pub mod bitwarden_db;
+mod bitwarden_api;
+mod bitwarden_crypto;
+mod listings;
 pub mod onepassword;
 pub mod onepassword_api;
 mod session;
@@ -43,6 +45,12 @@ pub use source_ref::{InvalidRef, SourceRef};
 const REFUSAL_WINDOW: Duration = Duration::from_secs(30);
 /// The longest value a source may give: a header carries it.
 const MAX_VALUE_BYTES: usize = 8192;
+/// The most entries one listing answers with, the API's own cap.
+const MAX_ENTRIES: usize = 10_000;
+/// The longest name or detail an entry is answered with, in characters. A
+/// longer one is cut: the API reads none past its own cap, and one odd name
+/// must not cost the whole level.
+const MAX_SHOWN_CHARS: usize = 256;
 
 // ── Types ───────────────────────────────────────────────────────────────
 
@@ -59,7 +67,6 @@ pub struct Connected {
 pub enum Problem {
     NotConnected,
     Unavailable,
-    ListenerOffline,
     Rejected,
 }
 
@@ -110,7 +117,10 @@ pub struct SourceEntry {
 /// What to list.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EntryQuery<'a> {
+    /// The id of an entry from an earlier answer: what is inside it. `None`:
+    /// the top.
     pub parent: Option<&'a str>,
+    /// Only the entries whose name contains this, whatever the case.
     pub search: Option<&'a str>,
 }
 
@@ -124,6 +134,7 @@ pub enum CheckResult {
     NotHeaderSafe,
     InvalidRef,
     NotConnected,
+    Rejected,
     Unavailable,
     RateLimited,
 }
@@ -140,15 +151,13 @@ pub enum SourceError {
     NotConnected,
     /// The reference or the parent names nothing readable.
     NotFound,
-    /// The provider cannot do this, or a required search is missing.
-    NotSupported,
     /// The reference does not follow the provider's grammar.
     InvalidRef,
     /// The value is not one a header may carry.
     NotHeaderSafe,
-    /// The provider refused the credential or the pairing code.
+    /// The provider refused the credential.
     Rejected,
-    /// The provider, its relay or the internal hop is unreachable.
+    /// The provider or the internal hop is unreachable.
     Unavailable,
     /// The provider limits the rate.
     RateLimited,
@@ -163,7 +172,6 @@ impl SourceError {
             Self::InvalidParams => "The connection details are not in the provider's shape.",
             Self::NotConnected => "This secret manager is not connected.",
             Self::NotFound => "Nothing readable has that name.",
-            Self::NotSupported => "This secret manager cannot do that.",
             Self::InvalidRef => "The reference is not valid for this secret manager.",
             Self::NotHeaderSafe => "The value cannot be sent in a header.",
             Self::Rejected => "The secret manager refused the connection.",
@@ -195,10 +203,10 @@ impl From<Result<Secret, SourceError>> for CheckResult {
             Err(SourceError::InvalidRef) => Self::InvalidRef,
             Err(SourceError::NotConnected) => Self::NotConnected,
             Err(SourceError::RateLimited) => Self::RateLimited,
-            Err(SourceError::NotFound | SourceError::NotSupported) => Self::NotFound,
+            Err(SourceError::NotFound) => Self::NotFound,
+            Err(SourceError::Rejected) => Self::Rejected,
             Err(
                 SourceError::Unavailable
-                | SourceError::Rejected
                 | SourceError::UnknownProvider
                 | SourceError::InvalidParams,
             ) => Self::Unavailable,
@@ -213,6 +221,35 @@ pub(crate) fn header_safe(value: Secret) -> Option<Secret> {
     let safe = (1..=MAX_VALUE_BYTES).contains(&bytes.len())
         && bytes.iter().all(|b| (0x21..=0x7e).contains(b));
     safe.then_some(value)
+}
+
+/// `text` as an entry is answered with it: whole, or cut to
+/// [`MAX_SHOWN_CHARS`] with an ellipsis.
+fn shown(text: &str) -> String {
+    match text.char_indices().nth(MAX_SHOWN_CHARS - 1) {
+        Some((cut, _)) if text[cut..].chars().nth(1).is_some() => format!("{}…", &text[..cut]),
+        _ => text.to_string(),
+    }
+}
+
+/// What a listing answers of the whole `level`: the entries whose name
+/// contains `search`, [`MAX_ENTRIES`] at most. The search comes before the
+/// cut, so it finds an entry of a level of any size.
+fn listed(level: &[SourceEntry], search: Option<&str>) -> Vec<SourceEntry> {
+    let word = search.map(str::to_lowercase);
+    level
+        .iter()
+        .filter(|entry| {
+            word.as_ref()
+                .is_none_or(|word| entry.name.to_lowercase().contains(word))
+        })
+        .take(MAX_ENTRIES)
+        .map(|entry| SourceEntry {
+            name: shown(&entry.name),
+            detail: entry.detail.as_deref().map(shown),
+            ..entry.clone()
+        })
+        .collect()
 }
 
 // ── Trait ───────────────────────────────────────────────────────────────
@@ -246,14 +283,13 @@ pub trait SourceProvider: Send + Sync {
     /// asks the provider.
     fn forget_value(&self, vault_id: &str, source_ref: &SourceRef);
 
-    /// The entries under `query`, names only.
+    /// Every entry under `parent` (an entry's id, or `None` for the top), in
+    /// the order a person is shown them. Names only.
     async fn entries(
         &self,
-        _vault_id: &str,
-        _query: EntryQuery<'_>,
-    ) -> Result<Vec<SourceEntry>, SourceError> {
-        Err(SourceError::NotSupported)
-    }
+        vault_id: &str,
+        parent: Option<&str>,
+    ) -> Result<Arc<[SourceEntry]>, SourceError>;
 }
 
 // ── Service ─────────────────────────────────────────────────────────────
@@ -357,13 +393,18 @@ impl ExternalSourceService {
         header_safe(value).ok_or(SourceError::NotHeaderSafe)
     }
 
+    /// The entries `query` names in the vault's `provider` source, by name.
     pub async fn entries(
         &self,
         vault_id: &str,
         provider: &str,
         query: EntryQuery<'_>,
     ) -> Result<Vec<SourceEntry>, SourceError> {
-        self.provider(provider)?.entries(vault_id, query).await
+        let level = self
+            .provider(provider)?
+            .entries(vault_id, query.parent)
+            .await?;
+        Ok(listed(&level, query.search))
     }
 
     /// Whether `raw` resolves, through the same path and cache as a
@@ -496,7 +537,7 @@ mod tests {
             (SourceError::InvalidRef, CheckResult::InvalidRef),
             (SourceError::NotConnected, CheckResult::NotConnected),
             (SourceError::Unavailable, CheckResult::Unavailable),
-            (SourceError::Rejected, CheckResult::Unavailable),
+            (SourceError::Rejected, CheckResult::Rejected),
             (SourceError::RateLimited, CheckResult::RateLimited),
         ] {
             assert_eq!(CheckResult::from(Err(error)), result, "{error:?}");
@@ -517,9 +558,52 @@ mod tests {
             serde_json::json!({"id":"v/i","kind":"field","name":"credential","detail":null,"ref":"op://v/i/f"})
         );
         assert_eq!(
-            serde_json::to_value(SourceStatus::with_problem(Problem::ListenerOffline)).unwrap(),
-            serde_json::json!({"connected":false,"problem":"listener_offline"})
+            serde_json::to_value(SourceStatus::with_problem(Problem::Rejected)).unwrap(),
+            serde_json::json!({"connected":false,"problem":"rejected"})
         );
+    }
+
+    fn folder(name: &str) -> SourceEntry {
+        SourceEntry {
+            id: name.into(),
+            kind: EntryKind::Folder,
+            name: name.into(),
+            detail: None,
+            source_ref: None,
+        }
+    }
+
+    #[test]
+    fn a_search_finds_an_entry_past_the_cap() {
+        let level: Vec<_> = (0..=MAX_ENTRIES)
+            .map(|n| folder(&format!("Key {n:05}")))
+            .collect();
+        assert_eq!(listed(&level, None).len(), MAX_ENTRIES);
+        assert_eq!(listed(&level, Some("KEY 10000")), level[MAX_ENTRIES..]);
+        assert_eq!(listed(&level, Some("nothing")), []);
+    }
+
+    #[test]
+    fn a_long_name_or_detail_is_cut_and_still_found_whole() {
+        assert_eq!(shown("Production"), "Production");
+        assert_eq!(shown(""), "");
+        let exact = "é".repeat(MAX_SHOWN_CHARS);
+        assert_eq!(shown(&exact), exact);
+        let cut = shown(&"é".repeat(MAX_SHOWN_CHARS + 1));
+        assert_eq!(cut.chars().count(), MAX_SHOWN_CHARS);
+        assert!(cut.ends_with('…'));
+        // Two UTF-16 units each: still inside what the API reads (512).
+        assert!(shown(&"😀".repeat(400)).encode_utf16().count() <= 512);
+
+        let long = SourceEntry {
+            detail: Some("d".repeat(600)),
+            ..folder(&format!("{}end", "n".repeat(600)))
+        };
+        let found = listed(&[long], Some("END"));
+        assert_eq!(found.len(), 1);
+        for text in [Some(&found[0].name), found[0].detail.as_ref()] {
+            assert_eq!(text.map(|t| t.chars().count()), Some(MAX_SHOWN_CHARS));
+        }
     }
 
     /// A provider that resolves every reference and counts what it forgot.
@@ -548,6 +632,13 @@ mod tests {
         fn forget_value(&self, _: &str, _: &SourceRef) {
             self.forgot
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        async fn entries(
+            &self,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<Arc<[SourceEntry]>, SourceError> {
+            Ok(Arc::default())
         }
     }
 
@@ -579,7 +670,15 @@ mod tests {
         assert_eq!(forgot(), 4);
 
         // Nothing to drop for a provider or reference that does not parse.
-        assert!(!service.refused("v1", "bitwarden", "bw://a/password").await);
+        assert!(
+            !service
+                .refused(
+                    "v1",
+                    "bitwarden",
+                    "bw://0f8c2a1e-6b1d-4a6e-9f3c-1d2e3f4a5b6c"
+                )
+                .await
+        );
         assert!(!service.refused("v1", "onepassword", "op://bad").await);
     }
 

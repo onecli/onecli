@@ -26,7 +26,7 @@ export const affinity: AppDefinition = {
       if (!res.ok) return null;
       const data = (await res.json()) as {
         user?: { firstName?: string; lastName?: string; emailAddress?: string };
-        tenant?: { name?: string };
+        tenant?: { id?: number; name?: string };
       };
       return {
         name: data.tenant?.name,
@@ -34,6 +34,8 @@ export const affinity: AppDefinition = {
           ? `${data.user.firstName} ${data.user.lastName}`
           : undefined,
         email: data.user?.emailAddress,
+        organizationId: data.tenant?.id,
+        organizationName: data.tenant?.name,
       };
     },
   },

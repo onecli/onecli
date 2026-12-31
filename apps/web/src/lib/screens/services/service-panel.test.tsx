@@ -4,7 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { queryKeysFor } from "@/lib/api/keys";
-import type { V2Page } from "@/lib/api/v2-client";
+import type { V2ApiError as V2ApiErrorType, V2Page } from "@/lib/api/v2-client";
 import type { App } from "@/lib/api/v2-apps";
 import type {
   Service,
@@ -116,6 +116,7 @@ const KEY: Service = {
   id: "svc1",
   vaultId: "v1",
   source: null,
+  keyPermissions: null,
   kind: "api_key",
   name: "Stripe test key",
   app: null,
@@ -167,12 +168,12 @@ const APP_PERMISSIONS = permissionsAt("ask", {
 });
 
 const API_SENTENCE = "A policy rule names this key. Remove it first.";
-const refusal = (status: number) =>
+const refusal = (status: number, details: V2ApiErrorType["details"] = []) =>
   new V2ApiError({
     status,
     code: null,
     message: API_SENTENCE,
-    details: [],
+    details,
     requestId: "req-7",
   });
 
@@ -267,6 +268,7 @@ afterEach(() => {
   sessionsApi.list.mockReset();
   nav.reset();
   vi.mocked(toast.success).mockClear();
+  vi.mocked(toast.error).mockClear();
   popup.open.mockReset();
 });
 
@@ -337,7 +339,7 @@ describe("a service: reading", () => {
     expect(nav.router.push).not.toHaveBeenCalled();
   });
 
-  it("shows an app that signs in with Configure beside its app, its id, no secret row, and Reconnect in its menu", async () => {
+  it("shows an app that signs in with Reconnect beside its app, its id, no secret row, and Reconnect in its menu", async () => {
     anApp();
     show("svc2");
     expect(
@@ -345,13 +347,15 @@ describe("a service: reading", () => {
     ).toBeInTheDocument();
     expect(screen.getByText("Connected app")).toBeInTheDocument();
     // A sign-in holds no secret a person gave: no row for one, and
-    // Configure is beside the app.
+    // Reconnect is beside the app.
     expect(screen.queryByText("Secret", { selector: "dt" })).toBeNull();
     const app = screen.getByText("App", { selector: "dt" })
       .nextElementSibling as HTMLElement;
     expect(
-      await within(app).findByRole("button", { name: "Configure" }),
+      await within(app).findByRole("button", { name: "Reconnect Stripe" }),
     ).toBeInTheDocument();
+    expect(app).toHaveTextContent(/Reconnect$/);
+    expect(screen.queryByRole("button", { name: /^Configure/ })).toBeNull();
     // Its id, to copy. The hosts are its app's, the same for everyone.
     const id = screen.getByText("ID", { selector: "dt" })
       .nextElementSibling as HTMLElement;
@@ -586,10 +590,16 @@ describe("a service: what agents may do with a key", () => {
     show();
     const ctl = await control(KEY_CONTROL);
     await userEvent.click(ctl.getByRole("radio", { name: "Needs approval" }));
-    servicesApi.putPermissions.mockRejectedValue(refusal(403));
+    servicesApi.putPermissions.mockRejectedValue(
+      refusal(403, [
+        { field: "plan", issue: "plan_required", message: "a-plan" },
+      ]),
+    );
     await userEvent.click(screen.getByRole("button", { name: "Save" }));
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent(/"Needs approval" is not available/);
+    expect(alert).toHaveTextContent(
+      '"Needs approval" is not part of this organization\'s plan.',
+    );
     expect(alert).not.toHaveTextContent("policy rule");
     expect(alert).not.toHaveTextContent("req-7");
     expect(await chosen(KEY_CONTROL)).toEqual(["Needs approval"]);
@@ -1171,19 +1181,21 @@ describe("a service: reconnect an app", () => {
     );
   });
 
-  it("Configure opens the app's connect window in its press, and waits on it as Reconnect does", async () => {
+  it("Reconnect beside the app opens its connect window in its press, and waits on it as the menu's does", async () => {
     anApp();
     show("svc2");
     await screen.findByRole("heading", { level: 2, name: "Stripe" });
     popup.open.mockReturnValue(aWindow());
-    const configure = await screen.findByRole("button", { name: "Configure" });
+    const configure = await screen.findByRole("button", {
+      name: "Reconnect Stripe",
+    });
     await userEvent.click(configure);
     expect(popup.open.mock.calls).toEqual([
       ["stripe", { connectionId: "svc2", vaultId: "v1" }],
     ]);
     const dialog = within(await screen.findByRole("alertdialog"));
     expect(
-      dialog.getByRole("heading", { name: "Configure “Stripe”" }),
+      dialog.getByRole("heading", { name: "Reconnect “Stripe”" }),
     ).toBeInTheDocument();
     // Stripe Payments signs in.
     expect(
@@ -1302,7 +1314,9 @@ describe("a service: reconnect an app", () => {
     );
     show("svc2", { reconnect: true }, listed(APP));
     await screen.findByText("Stripe Payments");
-    expect(screen.queryByRole("button", { name: "Configure" })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: /^(Configure|Reconnect) / }),
+    ).toBeNull();
     expect(screen.queryByRole("alertdialog")).toBeNull();
     await userEvent.click(screen.getByRole("button", { name: "More" }));
     expect(
@@ -1315,8 +1329,12 @@ describe("a service: reconnect an app", () => {
     expect(
       dialog.getByText(/Enter the Stripe Payments credentials again\./),
     ).toBeVisible();
+    // A key is configured, not signed in to again: the dialog says so.
+    expect(
+      dialog.getByRole("heading", { name: "Configure “Stripe”" }),
+    ).toBeInTheDocument();
     popup.open.mockReturnValue(aWindow());
-    await userEvent.click(dialog.getByRole("button", { name: "Reconnect" }));
+    await userEvent.click(dialog.getByRole("button", { name: "Configure" }));
     expect(popup.open.mock.calls).toEqual([
       ["stripe", { connectionId: "svc2", vaultId: "v1", method: "api_key" }],
     ]);
@@ -1337,7 +1355,9 @@ describe("a service: reconnect an app", () => {
     expect(
       screen.getByText("App", { selector: "dt" }).nextElementSibling,
     ).toHaveTextContent(/^$/);
-    expect(screen.queryByRole("button", { name: "Configure" })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: /^(Configure|Reconnect) / }),
+    ).toBeNull();
     expect(screen.queryByText("Secret", { selector: "dt" })).toBeNull();
     land({
       data: [
@@ -1345,7 +1365,9 @@ describe("a service: reconnect an app", () => {
       ],
       nextCursor: null,
     });
-    const configure = await screen.findByRole("button", { name: "Configure" });
+    const configure = await screen.findByRole("button", {
+      name: "Configure Stripe",
+    });
     expect(configure.closest("dd")?.previousElementSibling).toHaveTextContent(
       /^Secret$/,
     );
@@ -1381,7 +1403,7 @@ describe("a service: reconnect an app", () => {
     ).toHaveTextContent(/^Stripe Payments$/);
     popup.open.mockReturnValue(aWindow());
     await userEvent.click(
-      within(secret).getByRole("button", { name: "Configure" }),
+      within(secret).getByRole("button", { name: "Configure Stripe" }),
     );
     const dialog = within(await screen.findByRole("alertdialog"));
     expect(
@@ -1401,6 +1423,18 @@ describe("a service: reconnect an app", () => {
     expect(toast.success).toHaveBeenCalledWith(
       "Stripe Payments credentials saved",
     );
+    // Its menu says Configure too, and never Reconnect.
+    await userEvent.click(screen.getByRole("button", { name: "More" }));
+    const menu = within(await screen.findByRole("menu"));
+    expect(
+      menu.getAllByRole("menuitem").map((item) => item.textContent),
+    ).toEqual(["Rename", "Configure", "Delete"]);
+    await userEvent.click(menu.getByRole("menuitem", { name: "Configure" }));
+    expect(
+      within(await screen.findByRole("alertdialog")).getByRole("heading", {
+        name: "Configure “Stripe”",
+      }),
+    ).toBeInTheDocument();
   });
 
   it("an app that also signs in, connected with a pasted key, is asked for the key again", async () => {
@@ -1422,7 +1456,7 @@ describe("a service: reconnect an app", () => {
     ).toHaveTextContent(/^Stripe Payments$/);
     popup.open.mockReturnValue(aWindow());
     await userEvent.click(
-      within(secret).getByRole("button", { name: "Configure" }),
+      within(secret).getByRole("button", { name: "Configure Stripe" }),
     );
     // The window opens on the key form, not the sign-in.
     expect(popup.open.mock.calls).toEqual([
@@ -1435,21 +1469,40 @@ describe("a service: reconnect an app", () => {
     expect(dialog.queryByText(/Sign in/)).toBeNull();
   });
 
-  it("says when the browser blocked the window, and Try again opens it once more", async () => {
+  it("says in a toast when the browser blocked the window, and leaves no dialog", async () => {
     anApp();
     show("svc2");
     await screen.findByRole("heading", { level: 2, name: "Stripe" });
     popup.open.mockReturnValue(null);
     await fromMenu("Reconnect");
-    const dialog = within(await screen.findByRole("alertdialog"));
-    expect(await dialog.findByRole("alert")).toHaveTextContent(
-      /blocked the connect window/,
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(
+        "The browser blocked the connect window. Allow pop-ups for this site, then try again.",
+      ),
     );
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    // Pressing Reconnect again is the retry.
     popup.open.mockReturnValue(aWindow());
-    await userEvent.click(dialog.getByRole("button", { name: "Try again" }));
+    await fromMenu("Reconnect");
+    const dialog = within(await screen.findByRole("alertdialog"));
     expect(popup.open).toHaveBeenCalledTimes(2);
-    expect(dialog.queryByRole("alert")).toBeNull();
     expect(dialog.getByRole("button", { name: "Waiting…" })).toBeDisabled();
+    expect(toast.error).toHaveBeenCalledTimes(1);
+  });
+
+  it("a window closed before the sign-in closes the dialog, with no screen and no word", async () => {
+    anApp();
+    show("svc2");
+    await screen.findByRole("heading", { level: 2, name: "Stripe" });
+    const win = aWindow();
+    popup.open.mockReturnValue(win);
+    await fromMenu("Reconnect");
+    expect(await screen.findByRole("alertdialog")).toBeInTheDocument();
+    (win as { closed: boolean }).closed = true;
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(screen.queryByText(/was closed before/)).toBeNull();
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(toast.success).not.toHaveBeenCalled();
   });
 
   // `?reconnect=1`, the link the gateway prints for a connection that
@@ -2087,7 +2140,9 @@ describe("a service: replace the value", () => {
     aKey();
     show();
     await screen.findByRole("button", { name: "Replace" });
-    expect(screen.queryByRole("button", { name: "Configure" })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: /^(Configure|Reconnect)/ }),
+    ).toBeNull();
     expect(screen.getByText("Works on", { selector: "dt" })).toBeVisible();
     expect(screen.queryByText("ID", { selector: "dt" })).toBeNull();
   });

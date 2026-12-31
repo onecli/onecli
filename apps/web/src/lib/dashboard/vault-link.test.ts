@@ -60,6 +60,20 @@ describe("the short link's table", () => {
     });
   });
 
+  it("?add=<app or host>&session=<id>: the same connect page, told which session asked", async () => {
+    const with_ = reads();
+    expect(await open("add=google-calendar&session=ag1", with_)).toEqual({
+      kind: "go",
+      href: "/o/o2/v/v1/connect?add=google-calendar&session=ag1",
+    });
+    expect(await open("add=api.example.com&session=ag1", with_)).toEqual({
+      kind: "go",
+      href: "/o/o2/v/v1/connect?add=api.example.com&session=ag1",
+    });
+    // The page the connect ends on asks about the session, not the link.
+    expect(with_.session).not.toHaveBeenCalled();
+  });
+
   it("?add=github&org_access=<org>: GitHub's organization access steps", async () => {
     expect(await open("add=github&org_access=acme-inc")).toEqual({
       kind: "go",
@@ -145,24 +159,46 @@ describe("what the short link never tells", () => {
     expect(readVaultLink(q("add=gmail&org_access=acme"))).toEqual({
       kind: "add_app",
       app: "gmail",
+      another: false,
       orgAccess: null,
+      session: null,
     });
     expect(readVaultLink(q("add=github&org_access=a/b"))).toEqual({
       kind: "add_app",
       app: "github",
+      another: false,
       orgAccess: null,
+      session: null,
     });
   });
+
+  it.each(["../../o/o2", "a b", "", "//evil.example", "s".repeat(65)])(
+    "a session beside an add that is not an id of ours is dropped (%j), and the connect stays",
+    (session) => {
+      expect(
+        readVaultLink(new URLSearchParams({ add: "gmail", session })),
+      ).toEqual({
+        kind: "add_app",
+        app: "gmail",
+        another: false,
+        orgAccess: null,
+        session: null,
+      });
+    },
+  );
 
   it("takes the first query of the table when a link carries two", () => {
     expect(readVaultLink(q("service=sv1&session=ag1"))).toEqual({
       kind: "session",
       id: "ag1",
     });
+    // Beside an add, a session is not a second ask: it is who asked.
     expect(readVaultLink(q("session=ag1&add=gmail"))).toEqual({
       kind: "add_app",
       app: "gmail",
+      another: false,
       orgAccess: null,
+      session: "ag1",
     });
   });
 });
@@ -200,11 +236,17 @@ describe("finding the vault's organization", () => {
     const with_ = reads({ vault: vi.fn(async () => ({ status: 404 })) });
     expect(await open("add=gmail", with_)).toEqual({
       kind: "pick",
-      ask: { kind: "add_app", app: "gmail", orgAccess: null },
+      ask: {
+        kind: "add_app",
+        app: "gmail",
+        another: false,
+        orgAccess: null,
+        session: null,
+      },
     });
     expect(await open("add=api.example.com", with_)).toEqual({
       kind: "pick",
-      ask: { kind: "add_host", host: "api.example.com" },
+      ask: { kind: "add_host", host: "api.example.com", session: null },
     });
   });
 
@@ -353,6 +395,9 @@ describe("vaultLinkQuery", () => {
     ["add=gmail&x=1", "add=gmail"],
     ["org_access=acme&add=github", "add=github&org_access=acme"],
     ["add=api.example.com:8443", "add=api.example.com%3A8443"],
+    ["session=ag1&add=gmail&x=1", "add=gmail&session=ag1"],
+    ["add=api.example.com&session=ag1", "add=api.example.com&session=ag1"],
+    ["add=gmail&session=a/b", "add=gmail"],
     ["session=ag1", "session=ag1"],
     ["service=sv1", "service=sv1"],
     ["reconnect=sv1", "reconnect=sv1"],
@@ -361,5 +406,22 @@ describe("vaultLinkQuery", () => {
     ["code=secret", ""],
   ])("%s is written back as %s", (from, to) => {
     expect(vaultLinkQuery(readVaultLink(q(from)))).toBe(to);
+  });
+});
+
+describe("a link for one more account", () => {
+  it("says so only for another=1, and keeps it with the session", () => {
+    const read = (query: string) => readVaultLink(new URLSearchParams(query));
+    const ask = read("add=gmail&another=1&session=ses-1");
+    expect(ask).toEqual({
+      kind: "add_app",
+      app: "gmail",
+      another: true,
+      orgAccess: null,
+      session: "ses-1",
+    });
+    expect(vaultLinkQuery(ask)).toBe("add=gmail&another=1&session=ses-1");
+    expect(read("add=gmail&another=yes")).toMatchObject({ another: false });
+    expect(vaultLinkQuery(read("add=gmail"))).toBe("add=gmail");
   });
 });

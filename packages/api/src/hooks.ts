@@ -24,6 +24,7 @@ import type { RewrapHooks } from "./providers/hooks/rewrap-hooks";
 import type { AccessLimits } from "./providers/hooks/access-limits";
 import type { UsageExtraCounts } from "./providers/hooks/usage-extra-counts";
 import type { AuditRetentionHooks } from "./providers/hooks/audit-retention";
+import type { ProductEvents } from "./providers/hooks/product-events";
 import type { BuildV2Routes } from "./lib/openapi/build-routes";
 import type { BuildCapabilities } from "./lib/build-capabilities";
 import type { AuditNames } from "./services/audit-service";
@@ -139,4 +140,9 @@ export interface ApiHooks {
    * shared ones. No hook: only the shared names.
    */
   auditNames?: AuditNames;
+  /**
+   * Told when a vault is made, and when a service is connected or could not
+   * be. No hook: nothing is recorded.
+   */
+  productEvents?: ProductEvents;
 }

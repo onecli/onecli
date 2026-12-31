@@ -4,10 +4,13 @@ import Image from "next/image";
 import { KeyRound } from "lucide-react";
 import type { ReactNode } from "react";
 import { Progress } from "@onecli/ui/components/progress";
+import { Skeleton } from "@onecli/ui/components/skeleton";
 import { cn } from "@onecli/ui/lib/utils";
+import { BrandMark } from "@/lib/components/brand-mark";
 
 interface ConnectLayoutProps {
-  appName: string;
+  /** Left out while the app is not known yet: its mark is held. */
+  appName?: string;
   /** The app's mark. None: a key's (a host no app owns). */
   appIcon?: string;
   appDarkIcon?: string;
@@ -35,11 +38,13 @@ export const ConnectLayout = ({
         {/* Two logos with animated connector */}
         <div className="flex items-center gap-5">
           <div className="flex size-14 items-center justify-center rounded-2xl border bg-card shadow-sm">
-            <Image src="/logo-icon.svg" alt="OneCLI" width={26} height={26} />
+            <BrandMark className="text-brand-ink h-[18px] w-6" />
           </div>
           <LogoConnector variant={variant} />
           <div className="flex size-14 items-center justify-center rounded-2xl border bg-card shadow-sm">
-            {!appIcon ? (
+            {appName === undefined ? (
+              <Skeleton className="size-[26px]" />
+            ) : !appIcon ? (
               <KeyRound
                 className="size-6 text-muted-foreground"
                 aria-hidden="true"
@@ -90,13 +95,7 @@ export const ConnectLayout = ({
 
       {/* Footer */}
       <div className="flex items-center justify-center gap-2 border-t px-8 py-4">
-        <Image
-          src="/logo-icon.svg"
-          alt="OneCLI"
-          width={12}
-          height={12}
-          className="opacity-30"
-        />
+        <BrandMark className="text-brand-ink h-2 w-[11px] opacity-60" />
         <span className="text-[11px] text-muted-foreground">
           Secured by OneCLI
         </span>

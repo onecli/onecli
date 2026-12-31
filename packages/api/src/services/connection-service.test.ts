@@ -142,7 +142,7 @@ describe("reconnect label: renames survive, identities follow the account", () =
       { workspaceId: "p-1" },
       "conn-1",
       { t: 1 },
-      { metadata: { email: "bob@corp.test" } },
+      { metadata: { email: "bob@corp.test" }, appConfigId: undefined },
     );
     expect(store.updateData).toHaveProperty("label", "bob@corp.test");
   });
@@ -154,15 +154,39 @@ describe("reconnect label: renames survive, identities follow the account", () =
       { workspaceId: "p-1" },
       "conn-1",
       { t: 1 },
-      { metadata: { email: "alice@corp.test" } },
+      { metadata: { email: "alice@corp.test" }, appConfigId: undefined },
     );
     expect(store.updateData).toHaveProperty("label", "Work mail");
   });
 
-  it("a bare token persist (no metadata) keeps the label", async () => {
+  it("a reconnect that names no account keeps the label", async () => {
     store.existingLabel = "alice@corp.test";
-    await reconnectConnection({ workspaceId: "p-1" }, "conn-1", { t: 1 });
+    await reconnectConnection(
+      { workspaceId: "p-1" },
+      "conn-1",
+      { t: 1 },
+      { appConfigId: undefined },
+    );
     expect(store.updateData).toHaveProperty("label", "alice@corp.test");
+  });
+
+  it("a name told apart by its tenant host survives signing in again", async () => {
+    store.existingProvider = "zendesk";
+    store.existingLabel = "alice@corp.test (acme.zendesk.com)";
+    store.existingMetadata = {
+      username: "alice@corp.test",
+      bound_host: "acme.zendesk.com",
+    };
+    await reconnectConnection(
+      { workspaceId: "p-1" },
+      "conn-1",
+      { instance_host: "acme.zendesk.com" },
+      { metadata: { username: "alice@corp.test" }, appConfigId: undefined },
+    );
+    expect(store.updateData).toHaveProperty(
+      "label",
+      "alice@corp.test (acme.zendesk.com)",
+    );
   });
 });
 
@@ -234,7 +258,7 @@ describe("bound_host is recorded from the gated credential field", () => {
       { workspaceId: "p-1" },
       "conn-1",
       { instance_host: "other.my.salesforce.com" },
-      { metadata: { username: "u" } },
+      { metadata: { username: "u" }, appConfigId: undefined },
     );
     expect(store.updateData?.metadata).toEqual({
       username: "u",
@@ -242,22 +266,30 @@ describe("bound_host is recorded from the gated credential field", () => {
     });
   });
 
-  it("reconnect: a bare token persist leaves metadata untouched", async () => {
+  it("reconnect: sending no metadata leaves what is there", async () => {
     store.existingProvider = "salesforce";
-    await reconnectConnection({ workspaceId: "p-1" }, "conn-1", {
-      instance_host: "acme.my.salesforce.com",
-    });
+    await reconnectConnection(
+      { workspaceId: "p-1" },
+      "conn-1",
+      { instance_host: "acme.my.salesforce.com" },
+      { appConfigId: undefined },
+    );
     expect(store.updateData?.metadata).toBeUndefined();
   });
 });
 
-describe("reconnect clears the needs-reconnect flag", () => {
-  it("new credentials supersede the ones the provider refused", async () => {
-    await reconnectConnection({ workspaceId: "p-1" }, "conn-1", {
-      access_token: "fresh",
-      refresh_token: "rt",
+describe("a reconnect is a new sign-in", () => {
+  it("clears the needs-reconnect flag and moves the account version", async () => {
+    await reconnectConnection(
+      { workspaceId: "p-1" },
+      "conn-1",
+      { access_token: "fresh", refresh_token: "rt" },
+      { appConfigId: undefined },
+    );
+    expect(store.updateData).toMatchObject({
+      reauthRequiredAt: null,
+      accountVersion: { increment: 1 },
     });
-    expect(store.updateData).toHaveProperty("reauthRequiredAt", null);
   });
 });
 
@@ -280,7 +312,7 @@ describe("createConnection persists provenance", () => {
   });
 });
 
-describe("reconnectConnection provenance is opt-in per key presence", () => {
+describe("reconnectConnection records what minted the new credential", () => {
   it("writes the appConfigId when a re-mint passes it", async () => {
     await reconnectConnection(
       { workspaceId: "p-1" },
@@ -302,25 +334,7 @@ describe("reconnectConnection provenance is opt-in per key presence", () => {
         appConfigId: undefined,
       },
     );
-    expect(store.updateData && "appConfigId" in store.updateData).toBe(true);
     expect(store.updateData?.appConfigId).toBeNull();
-  });
-
-  it("preserves the existing link when options omit the key (token-persist)", async () => {
-    await reconnectConnection({ workspaceId: "p-1" }, "conn-1", { token: "t" });
-    expect(store.updateData && "appConfigId" in store.updateData).toBe(false);
-  });
-
-  it("preserves the link when options carry other fields but not appConfigId", async () => {
-    await reconnectConnection(
-      { workspaceId: "p-1" },
-      "conn-1",
-      { token: "t" },
-      {
-        scopes: ["a"],
-      },
-    );
-    expect(store.updateData && "appConfigId" in store.updateData).toBe(false);
   });
 });
 

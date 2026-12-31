@@ -92,10 +92,20 @@ vi.mock("./requests-box", () => ({
     <p>requests chart of {vaultId}</p>
   ),
 }));
-// The waiting requests have their own tests: here, only which vault's.
+// The waiting requests have their own tests: here, only which vault's, over
+// the page under them.
 vi.mock("@/lib/screens/activity/waiting-box", () => ({
-  WaitingBox: ({ vault }: { vault: string | null }) => (
-    <p>waiting box of {vault}</p>
+  WaitingBox: ({
+    vault,
+    children,
+  }: {
+    vault: string | null;
+    children: React.ReactNode;
+  }) => (
+    <>
+      <p>waiting box of {vault}</p>
+      {children}
+    </>
   ),
 }));
 // The dialog has its own tests: here, only which vault it starts on.
@@ -336,6 +346,11 @@ describe("a vault's Overview: reading", () => {
       vaultId: "v1",
       sessionId: "s1",
       sessionName: "qa-7f3a",
+      sessionStartedBy: {
+        person: "Ada Lovelace",
+        identity: null,
+        mcpApp: null,
+      },
       method: "GET",
       host: "api.github.com",
       path: `/repos/${n}`,

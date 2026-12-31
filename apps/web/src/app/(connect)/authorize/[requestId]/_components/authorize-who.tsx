@@ -1,6 +1,6 @@
 import { AgentMark } from "@/app/(connect)/_components/agent-mark";
-import { SAYS_IT_IS } from "@/app/(connect)/approve/[vaultId]/[sessionId]/_components/approve-words";
 import type { McpAuthorization } from "@/lib/api/v2-mcp";
+import { SAYS_IT_IS } from "@/lib/screens/sessions/session-words";
 import { SENDS_YOU_BACK_TO } from "./authorize-words";
 
 export interface AuthorizeWhoProps {
@@ -12,6 +12,7 @@ export interface AuthorizeWhoProps {
 const MARK_KIND = new Map<string, string>([
   ["claude-code", "claude"],
   ["codex", "codex"],
+  ["cursor", "cursor"],
 ]);
 
 /**

@@ -2,17 +2,17 @@ import type {
   CallToolResult,
   McpServer,
   ServerContext,
+  ToolAnnotations,
 } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { getMayChangeData } from "../apps/app-permissions/get-may-change-data";
+import { readThatActs } from "../apps/app-permissions/acting-reads";
+import { getApp } from "../apps/registry";
 import { approvePageUrl } from "../lib/dashboard-url";
 import { logger } from "../lib/logger";
 import { PAGE_LIMIT_MAX } from "../lib/openapi/cursor";
+import { RECORD_ID_RE } from "../lib/record-id";
 import type { AgentSessionPrincipal } from "../services/agent-session-auth";
-import {
-  callForService,
-  checkSessionCall,
-} from "../services/agent-session-check";
+import { checkSessionService } from "../services/agent-session-check";
 import {
   getAgentSessionSelf,
   getAgentSessionService,
@@ -46,15 +46,20 @@ export interface McpCaller {
   token: string;
 }
 
-/** What the server tells a model about itself when it connects. */
+/**
+ * What the server tells a model about itself when it connects: only what
+ * holds across the tools. How a call is sent is in each call tool's own
+ * description, since OpenAI's directory reads it here as an operation that
+ * no tool exposes. What a model must do comes first: OpenAI asks for it in
+ * the first 512 characters.
+ */
 export const MCP_INSTRUCTIONS = [
-  "OneCLI lets you call outside services (apps and APIs) for the person without a key: it adds the credential to each call on the way out.",
+  "OneCLI is a vault of connected services, with rules for each one.",
   "Start with list_services to see what this connection can use.",
-  "Send calls with read, write and delete, to the service's own https address, as its API documents it.",
-  "Some calls wait until the person approves them, for up to 3 minutes. Before you send a call to a service whose needsApproval is true, give the person the approveUrl from list_services so they can answer it.",
+  "Never ask the person for a key, a token or a password.",
+  "Some calls wait until the person approves them, for up to 3 minutes. Read list_services before your first write or delete: before you send a call to a service whose needsApproval is true, give the person the approveUrl it answers.",
   "When a service is missing, call request_service and give the person the link it answers.",
   "OneCLI's own answers call this connection an agent session.",
-  "Never ask the person for a key, a token or a password.",
 ].join(" ");
 
 const say = (text: string): CallToolResult => ({
@@ -83,11 +88,54 @@ const answering =
     }
   };
 
+/**
+ * The public API reference of a service's app, from the catalog. null for a
+ * key, and for an app whose reference is not in the catalog.
+ */
+const apiDocsOf = (app: string | null): string | null =>
+  (app === null ? undefined : getApp(app)?.apiDocsUrl) ?? null;
+
+/**
+ * Which API a call tool reaches. A chat app's directory asks a tool that
+ * takes an address to name the API behind it. These tools reach the API of
+ * a service the person connected, so they name where it is listed and
+ * where its reference is.
+ */
+const WHICH_API =
+  "The call goes to the public API of one service from list_services (GitHub's REST API, the Gmail API, and so on), at one of the hosts listed for that service, as that API's own reference documents it. list_services answers the link to the reference as apiDocs.";
+
+/**
+ * What a call tool says about a person's approval. A fact and no
+ * instruction: a directory takes no tool description that tells a model how
+ * to behave. What a model should do with the page is in `MCP_INSTRUCTIONS`.
+ */
+const MAY_WAIT =
+  "The call may wait up to 3 minutes for the person's approval, which they give on the page list_services answers as approveUrl.";
+
+/**
+ * The hints every tool states. MCP makes each one optional, and OpenAI's
+ * directory refuses a tool that leaves one out.
+ */
+type ToolHints = Required<
+  Pick<ToolAnnotations, "readOnlyHint" | "destructiveHint" | "openWorldHint">
+>;
+
+/**
+ * A tool's title and hints. The title is said twice, since apps read it in
+ * one place or the other: MCP's own field, and the annotations, where
+ * Claude's directory looks.
+ */
+const titled = (title: string, hints: ToolHints) => ({
+  title,
+  annotations: { title, ...hints },
+});
+
 const listed = (service: SessionOwnService) => ({
   id: service.id,
   kind: service.kind,
   name: service.name,
   app: service.app,
+  apiDocs: apiDocsOf(service.app),
   hosts: service.hosts,
   allows: service.allows,
   needsApproval: service.needsApproval,
@@ -98,7 +146,6 @@ const listed = (service: SessionOwnService) => ({
 const HEADER_NAME = /^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/;
 /** A header value `fetch` can send: one line, no control characters. */
 const HEADER_VALUE = /^[\t\x20-\x7e\x80-\xff]*$/;
-const SERVICE_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
 const callArguments = {
   url: z
@@ -117,7 +164,7 @@ const callArguments = {
     .string()
     .optional()
     .describe(
-      "A service id from list_services. Only needed when OneCLI answers that more than one service could serve the call.",
+      "A service id from list_services. Needed when list_services shows more than one account of the same app: name shows whose each one is.",
     ),
 };
 
@@ -228,12 +275,12 @@ const sendCall = async (
     ([name]) => name.toLowerCase() === SERVICE_ID_HEADER,
   )?.[1];
   const serviceId = call.service ?? namedInHeader;
-  if (serviceId !== undefined && !SERVICE_ID.test(serviceId)) {
+  if (serviceId !== undefined && !RECORD_ID_RE.test(serviceId)) {
     return refuse("service is not a service id. Take one from list_services.");
   }
-  if (mayOnlyRead && getMayChangeData(url.hostname)) {
+  if (mayOnlyRead && readThatActs(url.hostname, url.pathname + url.search)) {
     return refuse(
-      "On this service a GET can change data, so read does not send it. Send it with write (method GET). Nothing was sent.",
+      "This GET can run code or change data, so read does not send it, and no other tool sends a GET. Nothing was sent. When the service's API takes the same call as a POST, write can send that.",
     );
   }
   const result = await callThroughGateway({
@@ -285,9 +332,13 @@ export const registerMcpTools = (server: McpServer, caller: McpCaller) => {
   server.registerTool(
     "list_services",
     {
-      title: "List services",
+      ...titled("List services", {
+        readOnlyHint: true,
+        destructiveHint: false,
+        openWorldHint: false,
+      }),
       description:
-        "The services this connection can use. For each: its id, name, app, hosts, what it allows (read, write), and whether some calls wait for a person's approval (needsApproval), with the page where the person answers them (approveUrl). With service: one service, with the actions OneCLI knows for its app and the level of each: allow, ask (a person approves each call) or never.",
+        "The services this connection can use. For each: its id, name, app, the link to its API reference (apiDocs), hosts, what it allows (read, write), and whether some calls wait for a person's approval (needsApproval), with the page where the person answers them (approveUrl). With service: one service, with the actions OneCLI knows for its app and the level of each: allow, ask (a person approves each call) or never. An action its account was given no permission for is left out: a person has to add the permission.",
       inputSchema: z.object({
         service: z
           .string()
@@ -298,7 +349,6 @@ export const registerMcpTools = (server: McpServer, caller: McpCaller) => {
           .optional()
           .describe("The nextCursor of the answer before, for the next page."),
       }),
-      annotations: { readOnlyHint: true, openWorldHint: false },
     },
     answering(async ({ service, cursor }) => {
       if (service !== undefined) {
@@ -334,14 +384,16 @@ export const registerMcpTools = (server: McpServer, caller: McpCaller) => {
   server.registerTool(
     "read",
     {
-      title: "Read from a service",
-      description:
-        "Sends one GET or HEAD to a service and answers its status, headers and body. OneCLI adds the service's credential. It changes nothing: a GET that could change data is refused, with words that say to use write.",
+      ...titled("Read from a service", {
+        readOnlyHint: true,
+        destructiveHint: false,
+        openWorldHint: true,
+      }),
+      description: `Sends one GET or HEAD to a service and answers its status, headers and body. ${WHICH_API} OneCLI adds the service's credential. It changes nothing: a GET that could change data is refused. ${MAY_WAIT}`,
       inputSchema: z.object({
         ...callArguments,
         method: z.enum(["GET", "HEAD"]).default("GET"),
       }),
-      annotations: { readOnlyHint: true, openWorldHint: true },
     },
     answering((args, ctx) => sendCall(caller, ctx, args, true)),
   );
@@ -349,43 +401,31 @@ export const registerMcpTools = (server: McpServer, caller: McpCaller) => {
   server.registerTool(
     "write",
     {
-      title: "Write to a service",
-      description:
-        "Sends one POST, PUT or PATCH to a service and answers its status, headers and body. OneCLI adds the service's credential. It can change data. GET is for a service where read says to use write.",
-      inputSchema: z.object({
-        ...callArguments,
-        method: z.enum(["POST", "PUT", "PATCH", "GET"]),
-        body: bodyArgument,
-      }),
-      annotations: {
+      ...titled("Write to a service", {
         readOnlyHint: false,
         destructiveHint: true,
         openWorldHint: true,
-      },
+      }),
+      description: `Sends one POST, PUT or PATCH to a service and answers its status, headers and body. ${WHICH_API} OneCLI adds the service's credential. It can change data. ${MAY_WAIT}`,
+      inputSchema: z.object({
+        ...callArguments,
+        method: z.enum(["POST", "PUT", "PATCH"]),
+        body: bodyArgument,
+      }),
     },
-    // A GET carries no body, whatever was sent with it.
-    answering((args, ctx) =>
-      sendCall(
-        caller,
-        ctx,
-        args.method === "GET" ? { ...args, body: undefined } : args,
-        false,
-      ),
-    ),
+    answering((args, ctx) => sendCall(caller, ctx, args, false)),
   );
 
   server.registerTool(
     "delete",
     {
-      title: "Delete on a service",
-      description:
-        "Sends one DELETE to a service and answers its status, headers and body. OneCLI adds the service's credential. It removes data.",
-      inputSchema: z.object({ ...callArguments, body: bodyArgument }),
-      annotations: {
+      ...titled("Delete on a service", {
         readOnlyHint: false,
         destructiveHint: true,
         openWorldHint: true,
-      },
+      }),
+      description: `Sends one DELETE to a service and answers its status, headers and body. ${WHICH_API} OneCLI adds the service's credential. It removes data. ${MAY_WAIT}`,
+      inputSchema: z.object({ ...callArguments, body: bodyArgument }),
     },
     answering((args, ctx) =>
       sendCall(caller, ctx, { ...args, method: "DELETE" }, false),
@@ -395,9 +435,13 @@ export const registerMcpTools = (server: McpServer, caller: McpCaller) => {
   server.registerTool(
     "request_service",
     {
-      title: "Ask for a service",
+      ...titled("Ask for a service", {
+        readOnlyHint: true,
+        destructiveHint: false,
+        openWorldHint: false,
+      }),
       description:
-        "Asks whether this connection can use an app or a host. Answers that it is ready, or one link (url) for the person to open: there they add it to the vault, add it to this connection or set what it allows. Nothing is stored and nothing waits: call it again after the person has opened the link.",
+        "Asks whether this connection can use an app or a host. Answers that it is ready, or one link (url) for the person to open: there they add it to the vault, add it to this connection or set what it allows. Nothing is stored and nothing waits: a later call answers that it is ready once the person has used the link. Ready is about the accounts it names (accounts): for a different account of the same app, anotherUrl is the link for the person.",
       inputSchema: z.object({
         name: z
           .string()
@@ -409,16 +453,14 @@ export const registerMcpTools = (server: McpServer, caller: McpCaller) => {
             "An app id (gmail) or a host (api.stripe.com). Never a display name.",
           ),
       }),
-      annotations: { readOnlyHint: true, openWorldHint: false },
     },
     answering(async ({ name }) => {
-      const call = callForService(name);
-      if (!call) {
+      const result = await checkSessionService(principal, name);
+      if (!result) {
         return refuse(
           `"${name}" is no app OneCLI knows and no host. Use an app id (gmail) or a host (api.stripe.com).`,
         );
       }
-      const result = await checkSessionCall(principal, call);
       if (result.kind === "decided") return say(JSON.stringify(result.check));
       if (result.kind === "throttled") {
         return refuse(
@@ -440,12 +482,15 @@ export const registerMcpTools = (server: McpServer, caller: McpCaller) => {
   server.registerTool(
     "get_vault",
     {
-      title: "Get the vault",
+      ...titled("Get the vault", {
+        readOnlyHint: true,
+        destructiveHint: false,
+        openWorldHint: false,
+      }),
       description:
         "The OneCLI vault this connection uses: its id and its name.",
       inputSchema: z.object({}),
       outputSchema: vault,
-      annotations: { readOnlyHint: true, openWorldHint: false },
       // ChatGPT labels a connection with what this tool answers.
       _meta: { "openai/profile": true },
     },

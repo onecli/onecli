@@ -588,3 +588,120 @@ async fn kept_send_pg_a_call_whose_claim_has_no_time_left_is_not_sent_and_waits_
     // Approving again is taken again.
     assert_eq!(world.approve("a1").await, Decided::Taken);
 }
+
+// ── Who is told of a decision ──────────────────────────────────────────
+
+/// Keeps each decision it is told, as (user, vault, app, host, approved,
+/// seconds waited).
+struct Told;
+
+type Heard = (String, String, Option<String>, String, bool, u64);
+
+static HEARD: Mutex<Vec<Heard>> = Mutex::new(Vec::new());
+
+impl telemetry::observer::Observer for Told {
+    fn decision(&self, d: telemetry::observer::Decision<'_>) {
+        HEARD.lock().expect("heard").push((
+            d.user_id.to_string(),
+            d.workspace_id.to_string(),
+            d.app.map(str::to_string),
+            d.host.to_string(),
+            d.approved,
+            d.waited.as_secs(),
+        ));
+    }
+}
+
+/// The observer is told of each decision that was taken, once, and of none
+/// that was not: a second answer, an unknown id, another vault's id, and
+/// the two choices a card does not offer.
+#[tokio::test]
+async fn kept_send_pg_only_a_decision_that_was_taken_is_told() {
+    use approval::ApprovalDecision::{Approve, ApproveCommand, Deny};
+
+    let (addr, _received) = upstream().await;
+    let Some(world) = World::over("keptsend6", addr).await else {
+        return;
+    };
+    // Installed once per process: exactly one test in this binary does.
+    telemetry::observer::install(Box::new(Told));
+    let store = &*world.state.approval_store;
+    let host = format!("api.kept.test:{}", addr.port());
+    // The same call twice would be one card.
+    let mut another = call(&host);
+    another.path = "/v1/other".to_string();
+    world.keep("a1", &call(&host)).await;
+    world.keep("a2", &another).await;
+
+    // Three held calls: each waits on its connection.
+    let mut held = Vec::new();
+    for (id, command) in [("h1", false), ("h2", true), ("h3", false)] {
+        let mut card = store
+            .get_pending(&world.org, &world.vault, "a1")
+            .await
+            .expect("the kept card");
+        card.id = id.to_string();
+        card.kept = None;
+        card.app = Some("github".to_string());
+        card.created_at = unix_now() - 30;
+        card.command = command.then(|| approval::command::Command {
+            text: "make release".to_string(),
+            exact: "digest".to_string(),
+            run: "run-1".to_string(),
+            service: "service-1".to_string(),
+            reads: false,
+        });
+        held.push(store.prepare_wait(&world.org, &world.vault, id).await);
+        store.store(&card).await.expect("stored");
+    }
+
+    let decide = |vault: String, id: &'static str, decision| {
+        let state = &world.state;
+        async move {
+            let (status, _) =
+                crate::deliver_decision(state, &vault, "user-1".to_string(), id, decision).await;
+            status
+        }
+    };
+    let vault = || world.vault.clone();
+    let heard = || std::mem::take(&mut *HEARD.lock().expect("heard"));
+    let told = |app: Option<&str>, approved| {
+        let app = app.map(str::to_string);
+        (
+            "user-1".to_string(),
+            world.vault.clone(),
+            app,
+            host.clone(),
+            approved,
+        )
+    };
+    let without_wait =
+        |(user, vault, app, host, approved, _): Heard| (user, vault, app, host, approved);
+
+    for (id, decision, app, approved) in [
+        ("a1", Approve, None, true),
+        ("a2", Deny, None, false),
+        ("h1", Approve, Some("github"), true),
+        ("h2", ApproveCommand, Some("github"), true),
+    ] {
+        assert_eq!(decide(vault(), id, decision).await, StatusCode::OK, "{id}");
+        let mut now = heard();
+        assert_eq!(now.len(), 1, "{id} is told once");
+        let one = now.remove(0);
+        if app.is_some() {
+            assert!((30..40).contains(&one.5), "{id} waited {}", one.5);
+        }
+        assert_eq!(without_wait(one), told(app, approved), "{id}");
+    }
+
+    for (vault, id, decision) in [
+        (vault(), "a2", Deny),
+        (vault(), "unknown", Approve),
+        ("another-vault".to_string(), "h3", Approve),
+        // It belongs to no command.
+        (vault(), "h3", ApproveCommand),
+    ] {
+        assert_ne!(decide(vault, id, decision).await, StatusCode::OK, "{id}");
+        assert_eq!(heard(), Vec::new(), "{id} was not taken");
+    }
+}

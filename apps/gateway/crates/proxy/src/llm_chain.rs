@@ -1052,7 +1052,7 @@ mod tests {
     }
 
     /// A key at its value's next version, as a session reads it after a
-    /// person replaced the value, or the sign-in refreshed it.
+    /// person replaced the value.
     fn chained_rule_at(id: &str, version: i32) -> InjectionRule {
         let mut rule = chained_rule(id);
         if let Some(key) = rule.llm.as_mut() {

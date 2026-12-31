@@ -253,7 +253,7 @@ describe.skipIf(!PROOF_URL)(
           provider: "bitwarden",
           name: "source 1",
           status: "paired",
-          capabilities: { browse: false, search: true },
+          capabilities: { browse: true, search: false },
           usedBy: 0,
           // Deprecated: always false.
           sessionsCanList: false,

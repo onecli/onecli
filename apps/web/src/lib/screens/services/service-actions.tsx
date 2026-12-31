@@ -33,7 +33,7 @@ export interface ServiceActionsProps {
 /**
  * What a person does to a service, wherever it is drawn: the "more" menu
  * and the dialog each of its lines opens. Rename and Delete for every
- * service, Reconnect for an app in its own panel: a row's menu leads there
+ * service, Reconnect (or Configure) for an app in its own panel: a row's menu leads there
  * with Edit. The service's own panel and its row in a vault's list draw
  * this same one, so both do the same.
  */
@@ -58,10 +58,14 @@ export const ServiceActions = ({
   };
   const backToMenu = (event: Event) => giveFocusBack(event, menuButton.current);
   const isApp = service.kind === "app";
+  // An app given its keys in a form is configured, not signed in to again.
+  // While that is not known the line reads Reconnect, and cannot be pressed.
+  const verb = signsIn === false ? "Configure" : "Reconnect";
   const reconnect = useReconnect({
     service,
     appName,
     signsIn,
+    verb,
     asked: isApp && reconnectAsked,
   });
 
@@ -76,7 +80,7 @@ export const ServiceActions = ({
         onRename={fromMenu(() => setRenameOpen(true))}
         // Only an app is signed in to again, and from its own panel.
         {...(isApp && rowHref === undefined
-          ? { onReconnect: reconnect.start }
+          ? { onReconnect: reconnect.start, reconnectLabel: verb }
           : {})}
         onDelete={fromMenu(() => setDeleteOpen(true))}
       />

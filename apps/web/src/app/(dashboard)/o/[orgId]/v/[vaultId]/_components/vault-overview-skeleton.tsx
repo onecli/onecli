@@ -1,10 +1,8 @@
 import { Skeleton } from "@onecli/ui/components/skeleton";
 import { VaultShareSkeleton } from "@private/vault-share";
-import { ActivityTableSkeleton } from "@/lib/screens/activity/activity-table-skeleton";
 import { ScreenSkeleton } from "@/lib/screens/skeletons/screen-skeleton";
 import { VaultRowMenuSkeleton } from "@/lib/screens/vaults/vault-row-menu-skeleton";
-import { OVERVIEW_ACTIVITY_ROWS } from "./overview-requests";
-import { RequestsBoxSkeleton } from "./requests-box-skeleton";
+import { OverviewRequestsSkeleton } from "./overview-requests-skeleton";
 import { TileSkeleton } from "./tile-skeleton";
 import { TotalsStrip } from "./totals-strip";
 import {
@@ -48,14 +46,7 @@ export const VaultOverviewSkeleton = () => (
           <TileSkeleton key={label} label={label} />
         ))}
       </TotalsStrip>
-      <RequestsBoxSkeleton />
-      <div className="flex flex-col gap-3">
-        <div className="flex items-baseline justify-between gap-4">
-          <h2 className="text-base font-medium">Newest activity</h2>
-          <Skeleton className="h-4 w-16" />
-        </div>
-        <ActivityTableSkeleton rows={OVERVIEW_ACTIVITY_ROWS} />
-      </div>
+      <OverviewRequestsSkeleton />
     </div>
   </ScreenSkeleton>
 );

@@ -421,7 +421,10 @@ mod tests {
         let (status, kind, body) = text(readable("GET", CLONE, remote, resp).await).await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(kind, "text/plain; charset=utf-8");
-        assert!(body.starts_with("OneCLI: More than one service"), "{body}");
+        assert!(
+            body.starts_with("OneCLI: Nothing was sent: more than one service"),
+            "{body}"
+        );
         assert!(
             body.contains("OneCLI:   svc-app  GitHub App: acme\n"),
             "{body}"

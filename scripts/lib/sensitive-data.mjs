@@ -82,6 +82,12 @@ export const ALLOWED = new Map([
     "steve.francia@gmail.com",
     "the public author of vendored third-party files",
   ],
+  // Google Calendar ids: a calendar's address, not a person's.
+  ["team@group.calendar.google.com", "a made-up shared calendar's id"],
+  [
+    "holiday@group.v.calendar.google.com",
+    "the end of the id of Google's own public holiday calendars",
+  ],
   // Service addresses, not people.
   ["git@github.com", "GitHub's SSH remote user"],
   ["git@gist.github.com", "GitHub Gist's SSH remote user"],

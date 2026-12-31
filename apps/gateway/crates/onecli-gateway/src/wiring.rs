@@ -71,6 +71,7 @@ pub struct Hooks {
     shared_services: Option<Box<dyn SharedServices>>,
     startup_check: Option<StartupCheck>,
     analytics: Option<telemetry::Analytics>,
+    telemetry_observer: Option<Box<dyn telemetry::observer::Observer>>,
     default_workspace_fallback: Option<bool>,
     pinned_dashboard_origin: bool,
     keeps_model_calls: bool,
@@ -234,6 +235,17 @@ impl Hooks {
         self.analytics.take()
     }
 
+    /// An observer of the request telemetry and of the approvals people
+    /// decide (`telemetry::observer::Observer`). Without one, none is told.
+    #[must_use]
+    pub fn with_telemetry_observer(
+        mut self,
+        observer: impl telemetry::observer::Observer + 'static,
+    ) -> Self {
+        self.telemetry_observer = Some(Box::new(observer));
+        self
+    }
+
     /// Also log un-injected, allowed calls to model providers in the
     /// request log (token usage and spend). Without it, only injected or
     /// non-allowed requests are logged.
@@ -374,6 +386,9 @@ impl Hooks {
         }
         if let Some(hook) = self.shared_services.take() {
             context::hooks::install_shared_services(hook);
+        }
+        if let Some(observer) = self.telemetry_observer.take() {
+            telemetry::observer::install(observer);
         }
     }
 
@@ -740,6 +755,11 @@ mod tests {
             err.to_string().contains("SECRET_ENCRYPTION_KEY is not set"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn no_telemetry_observer_by_default() {
+        assert!(Hooks::default().telemetry_observer.is_none());
     }
 
     #[test]

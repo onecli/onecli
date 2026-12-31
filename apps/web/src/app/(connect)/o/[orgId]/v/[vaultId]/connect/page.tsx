@@ -1,8 +1,8 @@
 import { Suspense } from "react";
 import type { Metadata } from "next";
-import { ConnectCardSkeleton } from "./_components/connect-card-skeleton";
 import { vaultConnectMetadata, type PageQuery } from "@/lib/link-previews";
 import { VaultConnect } from "./_components/vault-connect";
+import { VaultConnectWait } from "./_components/vault-connect-wait";
 
 interface Props {
   params: Promise<{ orgId: string; vaultId: string }>;
@@ -24,7 +24,7 @@ export const generateMetadata = async ({
 export default async function VaultConnectPage({ params }: Props) {
   const { orgId, vaultId } = await params;
   return (
-    <Suspense fallback={<ConnectCardSkeleton />}>
+    <Suspense fallback={<VaultConnectWait />}>
       <VaultConnect orgId={orgId} vaultId={vaultId} />
     </Suspense>
   );

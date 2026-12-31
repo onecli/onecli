@@ -286,21 +286,17 @@ pub async fn run(mut hooks: Hooks) -> Result<()> {
 
     // The vaults' sources, one provider each. Adding a provider is one line
     // here and its module in `external_source`.
-    let proxy_url = std::env::var("BITWARDEN_PROXY_URL")
-        .unwrap_or_else(|_| "wss://ap.lesspassword.dev".to_string());
+    let bitwarden = BitwardenConfig::from_env()?;
     let providers: Vec<Arc<dyn SourceProvider>> = vec![
         Arc::new(OnePasswordSourceProvider::new(
             pool.clone(),
             Arc::clone(&crypto),
         )),
-        Arc::new(
-            BitwardenSourceProvider::new(
-                BitwardenConfig { proxy_url },
-                pool.clone(),
-                Arc::clone(&crypto),
-            )
-            .with_store(Arc::clone(&cache)),
-        ),
+        Arc::new(BitwardenSourceProvider::new(
+            bitwarden,
+            pool.clone(),
+            Arc::clone(&crypto),
+        )),
     ];
     // A value a destination refused is dropped on every process, through
     // the flush signal.
@@ -445,7 +441,11 @@ pub async fn run(mut hooks: Hooks) -> Result<()> {
         warn!("drain deadline reached, remaining connections will be cut");
     }
     telemetry::core::shutdown(budget.allow(TELEMETRY_FLUSH_TIMEOUT)).await;
+    // After the ledger, which must not lose its time to the observer.
     context::hooks::usage_meter()
+        .shutdown(budget.allow(TELEMETRY_FLUSH_TIMEOUT))
+        .await;
+    telemetry::observer::observer()
         .shutdown(budget.allow(TELEMETRY_FLUSH_TIMEOUT))
         .await;
     // Bounded: a detached approval-cleanup task can briefly hold a connection,

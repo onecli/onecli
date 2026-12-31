@@ -1,3 +1,4 @@
+import { ConnectInputError } from "./connect-input-error";
 import type { AppDefinition } from "./types";
 import {
   DATABASE_TARGET_METADATA_KEY,
@@ -52,25 +53,27 @@ const resolveMetadata = async (
 ): Promise<Record<string, unknown>> => {
   const host = (fields.host ?? "").trim();
   if (!isDialableHost(host)) {
-    throw new Error(
+    throw new ConnectInputError(
       "Host must be a hostname or IP address only, without a scheme, port, or path (e.g. db.example.com)",
     );
   }
   const port = Number((fields.port ?? "").trim() || DEFAULT_PORT);
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new Error("Port must be a number from 1 to 65535");
+    throw new ConnectInputError("Port must be a number from 1 to 65535");
   }
   const database = (fields.database ?? "").trim();
   if (!database || database.includes("\0")) {
-    throw new Error("Database is required");
+    throw new ConnectInputError("Database is required");
   }
   const sslmode = (fields.sslmode ?? "").trim();
   if (!isSslMode(sslmode)) {
-    throw new Error('TLS must be "verify-full", "require" or "disable"');
+    throw new ConnectInputError(
+      'TLS must be "verify-full", "require" or "disable"',
+    );
   }
   const ca = (fields.sslrootcert ?? "").trim();
   if (sslmode === "verify-full" && ca && !PEM_CERTIFICATE.test(ca)) {
-    throw new Error(
+    throw new ConnectInputError(
       "CA certificate must be PEM, starting with -----BEGIN CERTIFICATE-----",
     );
   }

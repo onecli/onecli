@@ -375,14 +375,17 @@ fn llm_rank(secret: &db::SecretRow) -> (bool, Option<i32>, bool, bool, &str) {
 }
 
 /// If the OpenAI OAuth access_token is expired, refresh it and persist the
-/// updated credentials. Returns `Some(updated_json)` on successful refresh,
-/// or `None` to fall through with the original (possibly expired) value.
+/// updated credentials, unless the secret's value is no longer the one at
+/// `version` ([`db::update_secret_value`]). Returns `Some(updated_json)` on
+/// successful refresh, or `None` to fall through with the original (possibly
+/// expired) value.
 pub async fn refresh_openai_oauth_if_expired(
     crypto: &CryptoService,
     pool: &sqlx::PgPool,
     decrypted_json: &str,
     org_id: &str,
     secret_id: &str,
+    version: i32,
 ) -> Option<String> {
     let mut auth: serde_json::Value = serde_json::from_str(decrypted_json).ok()?;
     let access_token = auth.get("tokens")?.get("access_token")?.as_str()?;
@@ -411,8 +414,13 @@ pub async fn refresh_openai_oauth_if_expired(
 
             let owner = crypto::owners::SECRET_VALUE.owner(org_id, secret_id);
             if let Ok(encrypted) = crypto.encrypt(&updated_json, &owner).await {
-                if let Err(e) = db::update_secret_value(pool, secret_id, &encrypted).await {
-                    warn!(error = ?e, "failed to persist refreshed openai oauth token");
+                match db::update_secret_value(pool, secret_id, version, &encrypted).await {
+                    Ok(true) => {}
+                    Ok(false) => debug!(
+                        secret_id,
+                        "secret changed during an openai oauth refresh; keeping the newer value"
+                    ),
+                    Err(e) => warn!(error = ?e, "failed to persist refreshed openai oauth token"),
                 }
             }
 

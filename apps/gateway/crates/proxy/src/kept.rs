@@ -21,6 +21,7 @@ use approval::hold::Rejection;
 use approval::kept::{Claimed, Keep, Kept, KeptState, Outcome, Settled};
 use approval::{unix_now, ApprovalStore, PendingApproval};
 use common::exec_run::ExecRun;
+use common::service_ref::ServiceRef;
 use context::ProxyContext;
 use crypto::CryptoService;
 use http_body_util::{BodyExt as _, Either, Full};
@@ -151,63 +152,94 @@ impl Header {
     }
 }
 
-/// One name for the credential a request goes out with: the app connection
-/// the rules chose for it and the keys it carries (in one order), the two
-/// things a rule matches a service on.
+/// What a call was decided with: the app connection the rules chose for it
+/// and the keys it carries, each at the version of its credential
+/// ([`ServiceRef::version`]). A kept call goes out only if it would carry the
+/// same ones when it is sent, so a person never approves a call for one
+/// account and has it run with another: not with another service, and not
+/// with the same one after it was reconnected or its key replaced.
 ///
-/// Two services of one session never share a name, so what a person
-/// approved for a call with one (a git read, a command) never covers a call
-/// with the other: a session that holds two GitHub services asks again when
-/// the same repository is read with the other one.
-#[must_use]
-pub fn service_of(winning_connection_id: Option<&str>, injected_secret_ids: &[String]) -> String {
-    let mut keys: Vec<&str> = injected_secret_ids.iter().map(String::as_str).collect();
-    keys.sort_unstable();
-    keys.dedup();
-    format!(
-        "connection={}/keys={}",
-        winning_connection_id.unwrap_or(""),
-        keys.join(","),
-    )
-}
-
-/// What a call was decided with: the services it carries. A kept call goes
-/// out only if it would carry the same ones when it is sent, so a person
-/// never approves a call for one account and has it run with another.
+/// A call stored before versions were recorded equals none made since, so it
+/// is approved again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Decided {
     has_injections: bool,
-    winning_connection_id: Option<String>,
+    /// The names in the stored form are from when each was an id alone. An
+    /// instance of the build before this one still reads them.
+    #[serde(rename = "winning_connection_id")]
+    connection: Option<String>,
     /// Sorted, so two readings of the same services are equal.
-    injected_secret_ids: Vec<String>,
+    #[serde(rename = "injected_secret_ids")]
+    keys: Vec<String>,
+    /// The connection's limit, for a call its check lets through only on the
+    /// word of an earlier one ([`Self::under`]). `None` for every other call:
+    /// those are checked anew when they are sent. Read only from the sealed
+    /// call and the sealed answer, and no part of [`Self::credential`]: a
+    /// limit is no credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    limit: Option<serde_json::Value>,
 }
 
 impl Decided {
     #[must_use]
     pub fn with(
         has_injections: bool,
-        winning_connection_id: Option<&str>,
-        injected_secret_ids: &[String],
+        connection: Option<&ServiceRef>,
+        keys: &[&ServiceRef],
     ) -> Self {
-        let mut injected_secret_ids = injected_secret_ids.to_vec();
-        injected_secret_ids.sort_unstable();
+        let named = |service: &ServiceRef| format!("{}@{}", service.id, service.version);
+        let mut keys: Vec<String> = keys.iter().map(|key| named(key)).collect();
+        keys.sort_unstable();
         Self {
             has_injections,
-            winning_connection_id: winning_connection_id.map(str::to_string),
-            injected_secret_ids,
+            connection: connection.map(named),
+            keys,
+            limit: None,
         }
     }
 
-    /// The name of the credential the call goes out with ([`service_of`]).
-    /// `None` when it carries none of its session's.
+    /// The same, decided under `limit`. Given only for a call that goes on
+    /// from an earlier one and does not say what it reaches
+    /// (`RequestScope::relies_on_an_earlier_check`): under another limit its
+    /// check proves nothing.
+    #[must_use]
+    pub fn under(mut self, limit: Option<serde_json::Value>) -> Self {
+        self.limit = limit;
+        self
+    }
+
+    /// Whether a call approved as this may go out as `now`: with the same
+    /// services, and under the same limit or none. A limit taken away since
+    /// leaves nothing to prove.
+    #[must_use]
+    pub fn may_go_out_as(&self, now: &Self) -> bool {
+        let same_services = self.has_injections == now.has_injections
+            && self.connection == now.connection
+            && self.keys == now.keys;
+        same_services && (now.limit.is_none() || self.limit == now.limit)
+    }
+
+    /// One name for the credential the call goes out with.
+    ///
+    /// Two services of one session never share a name, and neither do two
+    /// accounts of one service. So what a person approved for a call with one
+    /// (a git read, a command) never covers a call with the other: a session
+    /// that holds two GitHub services asks again when the same repository is
+    /// read with the other one.
+    #[must_use]
+    pub fn credential(&self) -> String {
+        format!(
+            "connection={}/keys={}",
+            self.connection.as_deref().unwrap_or(""),
+            self.keys.join(","),
+        )
+    }
+
+    /// [`Self::credential`], or `None` when the call carries none of its
+    /// session's.
     #[must_use]
     pub fn service(&self) -> Option<String> {
-        (self.winning_connection_id.is_some() || !self.injected_secret_ids.is_empty()).then(|| {
-            service_of(
-                self.winning_connection_id.as_deref(),
-                &self.injected_secret_ids,
-            )
-        })
+        (self.connection.is_some() || !self.keys.is_empty()).then(|| self.credential())
     }
 }
 
@@ -499,7 +531,8 @@ impl Answer {
             body_kept: false,
             address: None,
             own: self.own,
-            decided: self.decided.clone(),
+            // Without the limit, which can be long: a head has to stay short.
+            decided: self.decided.clone().map(|decided| decided.under(None)),
         }
     }
 
@@ -1859,40 +1892,123 @@ mod tests {
         CryptoService::from_base64_key("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=").expect("key")
     }
 
+    fn connection(id: &str) -> ServiceRef {
+        ServiceRef::app_connection(id)
+    }
+
+    fn key(id: &str) -> ServiceRef {
+        ServiceRef::secret(id)
+    }
+
     #[test]
-    fn a_service_is_its_connection_and_its_keys_in_one_order() {
-        assert_eq!(
-            service_of(Some("gh-personal"), &[]),
-            "connection=gh-personal/keys="
-        );
-        assert_eq!(
-            service_of(None, &["k2".into(), "k1".into(), "k2".into()]),
-            service_of(None, &["k1".into(), "k2".into()])
-        );
-        assert_ne!(service_of(None, &["k1".into()]), service_of(None, &[]));
-        assert_ne!(
-            service_of(Some("c1"), &["k1".into()]),
-            service_of(Some("c1"), &[])
-        );
-        assert_ne!(
-            service_of(None, &["c1".into()]),
-            service_of(Some("c1"), &[])
-        );
+    fn a_credential_is_its_connection_and_its_keys_in_one_order() {
+        let of = |connection: Option<&ServiceRef>, keys: &[&ServiceRef]| {
+            Decided::with(true, connection, keys).credential()
+        };
+        let (c1, k1, k2) = (connection("c1"), key("k1"), key("k2"));
+        assert_eq!(of(Some(&c1.clone().at(2)), &[]), "connection=c1@2/keys=");
+        assert_eq!(of(None, &[&k2, &k1]), of(None, &[&k1, &k2]));
+        assert_ne!(of(None, &[&k1]), of(None, &[]));
+        assert_ne!(of(Some(&c1), &[&k1]), of(Some(&c1), &[]));
+        assert_ne!(of(None, &[&key("c1")]), of(Some(&c1), &[]));
+    }
+
+    /// The id stays when a person reconnects an app or gives a key a new
+    /// value, and what it stands for may not.
+    #[test]
+    fn one_service_with_another_credential_is_decided_apart() {
+        for (what, before, after) in [
+            (
+                "an app reconnected",
+                Decided::with(true, Some(&connection("c1")), &[]),
+                Decided::with(true, Some(&connection("c1").at(1)), &[]),
+            ),
+            (
+                "a key replaced",
+                Decided::with(true, None, &[&key("k1").at(1)]),
+                Decided::with(true, None, &[&key("k1").at(2)]),
+            ),
+        ] {
+            assert_ne!(before, after, "{what}");
+            assert_ne!(before.service(), after.service(), "{what}");
+        }
+    }
+
+    /// A call an instance of the build before kept reads back, as decided
+    /// with no credential of now: it is approved again, never sent unasked
+    /// and never unreadable.
+    #[test]
+    fn a_call_kept_before_versions_is_decided_apart() {
+        let old: Decided = serde_json::from_value(serde_json::json!({
+            "has_injections": true,
+            "winning_connection_id": "c1",
+            "injected_secret_ids": [],
+        }))
+        .expect("the stored form of the build before");
+        assert_ne!(old, Decided::with(true, Some(&connection("c1")), &[]));
+    }
+
+    /// A limit binds the approval of a call that relies on an earlier check,
+    /// and never says which credential the call carries.
+    #[test]
+    fn a_call_decided_under_a_limit_goes_out_under_it_or_under_none() {
+        let limit = |folder: &str| Some(serde_json::json!({ "folders": [folder] }));
+        let free = Decided::with(true, Some(&connection("c1")), &[]);
+        let a = free.clone().under(limit("/a"));
+        let b = free.clone().under(limit("/b"));
+        let reconnected = Decided::with(true, Some(&connection("c1").at(1)), &[]);
+        for (what, approved, now, goes) in [
+            ("no limit", &free, &free, true),
+            ("the same limit", &a, &a.clone(), true),
+            ("another limit", &a, &b, false),
+            ("a limit set since", &free, &a, false),
+            ("a limit taken away since", &a, &free, true),
+            ("another credential", &a, &reconnected, false),
+            (
+                "another credential, the same limit",
+                &a,
+                &reconnected.clone().under(limit("/a")),
+                false,
+            ),
+        ] {
+            assert_eq!(approved.may_go_out_as(now), goes, "{what}");
+        }
+        assert_ne!(a, b);
+        assert_eq!(a.credential(), free.credential());
+        assert_eq!(a.service(), free.service());
+    }
+
+    /// With no limit the stored form is the one of the build before. A call
+    /// that build kept opens, and is asked about again only under a limit.
+    #[test]
+    fn a_call_kept_before_limits_were_recorded_opens() {
+        let free = Decided::with(true, Some(&connection("c1")), &[]);
+        let stored = serde_json::json!({
+            "has_injections": true,
+            "winning_connection_id": free.connection,
+            "injected_secret_ids": [],
+        });
+        assert_eq!(serde_json::to_value(&free).unwrap(), stored);
+        let old: Decided = serde_json::from_value(stored).expect("the stored form");
+        assert!(old.may_go_out_as(&free));
+        let limited = free.under(Some(serde_json::json!({ "folders": ["/a"] })));
+        assert!(!old.may_go_out_as(&limited));
+        // What this build stores with a limit reads back the same.
+        let again: Decided =
+            serde_json::from_value(serde_json::to_value(&limited).unwrap()).unwrap();
+        assert_eq!(again, limited);
     }
 
     /// A call that carries no credential of its session has no service:
     /// nothing a person could approve a command for.
     #[test]
     fn only_a_call_with_a_credential_has_a_service() {
-        let keys = ["k1".to_string()];
-        assert_eq!(
-            Decided::with(true, Some("c1"), &[]).service(),
-            Some(service_of(Some("c1"), &[]))
-        );
-        assert_eq!(
-            Decided::with(true, None, &keys).service(),
-            Some(service_of(None, &keys))
-        );
+        for carries in [
+            Decided::with(true, Some(&connection("c1")), &[]),
+            Decided::with(true, None, &[&key("k1")]),
+        ] {
+            assert_eq!(carries.service(), Some(carries.credential()));
+        }
         assert_eq!(Decided::with(true, None, &[]).service(), None);
         assert_eq!(Decided::with(false, None, &[]).service(), None);
     }
@@ -1932,7 +2048,7 @@ mod tests {
 
     /// What the calls of these tests carry.
     fn carried() -> Decided {
-        Decided::with(true, Some("conn-1"), &[])
+        Decided::with(true, Some(&connection("conn-1")), &[])
     }
 
     fn card(id: &str, call: &Call) -> PendingApproval {
@@ -2602,10 +2718,12 @@ mod tests {
             decided: None,
             ..good.clone()
         };
-        let account_b = Decided::with(true, Some("conn-2"), &[]);
-        let a_key = Decided::with(true, None, &["key-1".to_string()]);
+        let account_b = Decided::with(true, Some(&connection("conn-2")), &[]);
+        let reconnected = Decided::with(true, Some(&connection("conn-1").at(1)), &[]);
+        let a_key = Decided::with(true, None, &[&key("key-1")]);
         for (what, answer, now) in [
             ("another connection", &good, &account_b),
+            ("the same connection, reconnected", &good, &reconnected),
             ("a key", &good, &a_key),
             ("another connection, after an error", &missing, &account_b),
             ("services nobody recorded", &unrecorded, &carried()),
@@ -2657,7 +2775,7 @@ mod tests {
             .unwrap();
         let refusal: Response<hooks::ForwardResponseBody> = response::rate_limited(1, "minute", 37);
         let refused = Answer::capture(&get, refusal).await.unwrap();
-        let account_b = Decided::with(true, Some("conn-2"), &[]);
+        let reconnected = Decided::with(true, Some(&connection("conn-1").at(1)), &[]);
         for (what, stored, answer, status) in [
             ("a write", &post, &ran, 201),
             ("a refusal", &get, &refused, 429),
@@ -2666,7 +2784,7 @@ mod tests {
             let crypto = crypto();
             kept_and_answered(&*store, &crypto, "a1", stored, answer).await;
             let resp: Response<TestBody> =
-                same_call_answer(&*store, &crypto, "org", "ws", "a1", &account_b)
+                same_call_answer(&*store, &crypto, "org", "ws", "a1", &reconnected)
                     .await
                     .expect(what);
             assert_eq!(resp.status(), status, "{what}");

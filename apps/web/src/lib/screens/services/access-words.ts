@@ -1,13 +1,20 @@
 import type { PermissionLevel, Service } from "@/lib/api/v2-services";
 import { LEVELS } from "./permissions-draft";
-import { countsWords, toolsSet, type LevelCounts } from "./service-words";
+import {
+  countsWords,
+  nothingGranted,
+  sideNotGranted,
+  toolsSet,
+  type LevelCounts,
+} from "./service-words";
 
 /** One side of a service, its reads or its writes. */
 export interface Side {
-  /** The level the side's mark shows. */
-  access: PermissionLevel;
-  /** What the side is split into, when it is not all at one level. */
-  mix: LevelCounts | null;
+  /** The level the side's mark shows. `missing`: the connection was given no
+   *  permission for it at the app, so no level lets it through. */
+  access: PermissionLevel | "missing";
+  /** The levels the side holds, most open first, when it is not all at one. */
+  mix: readonly PermissionLevel[] | null;
 }
 
 export interface AccessWords {
@@ -23,18 +30,19 @@ export interface AccessWords {
  * when they get further than all of the side's own, so a mark never says
  * less gets through than does: an app whose write tools are all blocked
  * still takes a write none of them covers. A side with no tools is its
- * other requests alone. The mark is the hand when anything waits, the check
- * when something is allowed and nothing waits, and blocked when nothing
- * gets through.
+ * other requests alone. The mark is the most open level on the side: the
+ * check when anything is allowed, the hand when nothing is but something
+ * may be approved, and blocked when nothing gets through.
  */
 const sideOf = (tools: LevelCounts, others: PermissionLevel): Side => {
-  const allow = tools.allow || (others === "allow" ? 1 : 0);
-  const ask = tools.ask || (others === "ask" && allow === 0 ? 1 : 0);
-  const { never } = tools;
-  const levels = [allow, ask, never].filter((count) => count > 0).length;
+  // `LEVELS` is most open first, so a side's first level is its most open.
+  const own = LEVELS.filter((level) => tools[level] > 0);
+  const [top = others] = own;
+  const opens = LEVELS.indexOf(others) < LEVELS.indexOf(top);
+  const levels = opens ? [others, ...own] : own;
   return {
-    access: ask > 0 ? "ask" : allow > 0 ? "allow" : "never",
-    mix: levels > 1 ? { allow, ask, never } : null,
+    access: opens ? others : top,
+    mix: levels.length > 1 ? levels : null,
   };
 };
 
@@ -43,6 +51,8 @@ const LEVEL_LINES: Record<PermissionLevel, string> = {
   ask: "need approval",
   never: "are blocked",
 };
+
+const MISSING: Side = { access: "missing", mix: null };
 
 /** Every call to the service at one level. */
 const WHOLE_LINES: Record<PermissionLevel, string> = {
@@ -71,7 +81,8 @@ const toolsLine = (name: string, tools: LevelCounts): string | null => {
  * no tools, so both sides are its one level. A level that is not set gives
  * agents nothing, as Never does. An `exhaustive` app (a database) has no
  * other requests: every statement is one of its tools, so those levels
- * decide none.
+ * decide none. A side the connection was given no permission for says that
+ * and nothing of its levels, which let nothing through.
  */
 export const accessWords = (
   summary: Service["permissionSummary"],
@@ -79,33 +90,43 @@ export const accessWords = (
   const { exhaustive, read, write } = summary;
   const reads = exhaustive ? "never" : (summary.otherReads ?? "never");
   const writes = exhaustive ? "never" : (summary.otherWrites ?? "never");
+  const noReads = sideNotGranted(summary, "read");
+  const noWrites = sideNotGranted(summary, "write");
   const tools = toolsSet(summary);
-  const whole = LEVELS.find(
-    (level) =>
-      summary[level] === tools &&
-      (exhaustive || (level === reads && level === writes)),
-  );
+  const whole =
+    noReads || noWrites
+      ? undefined
+      : LEVELS.find(
+          (level) =>
+            summary[level] === tools &&
+            (exhaustive || (level === reads && level === writes)),
+        );
   const unset = summary.otherReads === null && summary.otherWrites === null;
-  const lines =
-    unset && tools === 0
+  const lines = nothingGranted(summary)
+    ? ["Permissions are missing, so agents cannot use this service."]
+    : unset && tools === 0
       ? ["No level is set yet, so agents cannot use this service."]
       : whole
         ? [WHOLE_LINES[whole]]
         : [
-            toolsLine("Read tools", read),
-            toolsLine("Write tools", write),
+            noReads
+              ? "Read tools are missing a permission."
+              : toolsLine("Read tools", read),
+            noWrites
+              ? "Write tools are missing a permission."
+              : toolsLine("Write tools", write),
             ...(exhaustive
               ? []
-              : reads === writes
+              : reads === writes && !noReads && !noWrites
                 ? [`Other requests ${LEVEL_LINES[reads]}.`]
                 : [
-                    `Other reads ${LEVEL_LINES[reads]}.`,
-                    `Other writes ${LEVEL_LINES[writes]}.`,
+                    noReads ? null : `Other reads ${LEVEL_LINES[reads]}.`,
+                    noWrites ? null : `Other writes ${LEVEL_LINES[writes]}.`,
                   ]),
           ];
   return {
-    read: sideOf(read, reads),
-    write: sideOf(write, writes),
+    read: noReads ? MISSING : sideOf(read, reads),
+    write: noWrites ? MISSING : sideOf(write, writes),
     text: lines.filter((line) => line !== null).join(" "),
   };
 };

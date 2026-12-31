@@ -482,23 +482,40 @@ describe("a chat app over MCP", () => {
   });
 
   scenario(
-    "read does not send a GET to an app where a GET can change data",
+    "read sends a GET that reads to an app where some GETs act, and not one that acts",
     async (cx) => {
+      // The connection was given no service, so the gateway answers what it
+      // is sent and nothing leaves this machine.
       const mcp = await connect(cx, {
         ...WORLD,
+        lists: "none",
         appConnections: [{ provider: "aws" }],
       });
 
-      const answer = await mcp.tool("read", {
+      const acts = await mcp.tool("read", {
         url: "https://ec2.us-east-1.amazonaws.com/?Action=DescribeInstances",
       });
-      expect(answer.isError).toBe(true);
-      expect(answer.text).toContain("write");
+      expect(acts.isError).toBe(true);
+      expect(acts.text).toContain("read does not send it");
       expect(mcp.sentToGateway()).toHaveLength(0);
 
-      // A host of another service of the session is still read.
-      const plain = await mcp.tool("read", { url: mcp.upstream.url("/ok") });
-      expect(plain.isError).toBe(false);
+      // No other tool sends a GET.
+      const written = await mcp.tool("write", {
+        method: "GET",
+        url: "https://ec2.us-east-1.amazonaws.com/?Action=DescribeInstances",
+      });
+      expect(written.isError).toBe(true);
+      expect(mcp.sentToGateway()).toHaveLength(0);
+
+      // A listing on the same app has no other form, so it is sent on.
+      const listing = "/2015-03-31/functions";
+      const reads = await mcp.tool("read", {
+        url: `https://lambda.us-east-1.amazonaws.com${listing}`,
+      });
+      expect(reads.text).toContain("not_in_session");
+      expect(mcp.sentToGateway().map((call) => call.url)).toEqual([
+        `${mcp.gw.origin}/r/lambda.us-east-1.amazonaws.com${listing}`,
+      ]);
     },
   );
 

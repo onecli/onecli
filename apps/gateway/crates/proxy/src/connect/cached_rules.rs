@@ -217,12 +217,12 @@ mod tests {
             }],
             secret: None,
             llm: None,
-            service: Some(ServiceRef::app_connection("conn_1")),
+            service: Some(ServiceRef::app_connection("conn_1").at(2)),
             allow_plain_http: false,
         }];
         let json = to_json(&rules).expect("write");
         assert!(
-            json.contains(r#""service":{"id":"conn_1","kind":"app_connection"}"#),
+            json.contains(r#""service":{"id":"conn_1","kind":"app_connection","version":2}"#),
             "{json}"
         );
         assert_eq!(from_json(&json).expect("parse"), rules);
