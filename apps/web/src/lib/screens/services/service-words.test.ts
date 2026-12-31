@@ -8,6 +8,9 @@ import {
   deleteServiceWarning,
   destroyServiceWarning,
   lastUsedWords,
+  listedButNotGiven,
+  otherAllNever,
+  otherRowsOf,
   purgeWords,
   sortedServices,
   stateWords,
@@ -16,6 +19,7 @@ import {
   withProvider,
   worksOn,
 } from "./service-words";
+import { aSummary } from "./service-fixtures";
 import { SERVICE_WRITES, serviceWriteProblem } from "./service-writes";
 import { isNotYours, requestIdOf, retryUnlessRefused } from "../refusals";
 
@@ -25,7 +29,7 @@ const summary = (
   allow = 0,
   ask = 0,
   never = 0,
-): Summary => ({ service, allow, ask, never });
+): Summary => aSummary({ service, allow, ask, never });
 
 const API_SENTENCE = "A policy rule names this key. Remove it from the rule.";
 const refusal = (status: number) =>
@@ -101,16 +105,30 @@ describe("the permission summary of a list row", () => {
     expect(summaryWords(summary(null, 0, 0, 9)).text).toBe("No tool allowed");
   });
 
+  it("off needs other reads and other writes both at Never", () => {
+    const off = { service: "never", never: 9 } as const;
+    expect(summaryWords(aSummary(off))).toEqual({ tone: "off", text: "Never" });
+    // The service's own level is the stricter of the two, so it reads
+    // Never while other reads still get through: not off.
+    const readsOpen = aSummary({ ...off, otherReads: "allow" });
+    expect(summaryWords(readsOpen)).toEqual({
+      tone: "never",
+      text: "No tool allowed",
+    });
+    expect(otherAllNever(readsOpen)).toBe(false);
+    expect(listedButNotGiven(readsOpen)).toBeNull();
+  });
+
   it("a mix lists each count that is not zero, in words", () => {
     expect(summaryWords(summary("ask", 12, 3, 2))).toEqual({
       tone: "mixed",
-      text: "12 allowed, 3 need approval, 2 never",
+      text: "12 allowed, 3 need approval, 2 blocked",
     });
     expect(summaryWords(summary("ask", 4, 0, 1)).text).toBe(
-      "4 allowed, 1 never",
+      "4 allowed, 1 blocked",
     );
     expect(summaryWords(summary("ask", 0, 2, 1)).text).toBe(
-      "2 need approval, 1 never",
+      "2 need approval, 1 blocked",
     );
   });
 });
@@ -442,4 +460,19 @@ describe("sortedServices", () => {
     expect(sortedServices([a, b])).toEqual([a, b]);
     expect(page).toEqual([b, a]);
   });
+});
+
+describe("the rows for requests outside an app's tools", () => {
+  it.each([
+    { split: true, listsTools: true, names: ["Other reads", "Other writes"] },
+    { split: false, listsTools: true, names: ["Other requests"] },
+    { split: false, listsTools: false, names: ["Every request"] },
+  ])(
+    "are two where the app takes two levels, else one: $names",
+    ({ split, listsTools, names }) => {
+      expect(otherRowsOf({ split, listsTools }).map((row) => row.name)).toEqual(
+        names,
+      );
+    },
+  );
 });

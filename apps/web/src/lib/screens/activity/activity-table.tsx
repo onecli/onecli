@@ -9,6 +9,8 @@ import {
 } from "@onecli/ui/components/table";
 import { cn } from "@onecli/ui/lib/utils";
 import { appById, useApps } from "@/hooks/use-apps";
+import { useJustPointedAt } from "@/hooks/use-just-pointed-at";
+import { keepRows, useStillRows } from "@/hooks/use-still-rows";
 import type { Named } from "@/lib/api/v2-usage";
 import type { ActivityRow } from "@/lib/api/v2-activity";
 import { giveFocusBack } from "@/lib/focus-back";
@@ -27,6 +29,7 @@ import { endpointSizes } from "./endpoint-sizes";
 import { MethodBadge } from "./method-badge";
 import { MethodWord } from "./method-word";
 import { OutcomeBadge } from "./outcome-badge";
+import { AnsweredBy } from "./answered-by";
 import { ActivityServiceMark } from "./activity-service-mark";
 import { StatusCode } from "./status-code";
 import { TimeCell } from "./time-cell";
@@ -35,6 +38,9 @@ export interface ActivityTableProps {
   orgId: string;
   /** The page's rows. `undefined` while the first answer is on its way. */
   rows: ActivityRow[] | undefined;
+  /** Which list the rows are of: its filters and its page. The rows of one
+   *  list hold still under the pointer, and another is drawn at once. */
+  list: string;
   /** The rows are the last answer's, and a new one is loading. */
   stale?: boolean;
   /** False on an agent's own tab, where every row is that agent's. */
@@ -56,6 +62,8 @@ export interface ActivityTableProps {
   loadingRows?: number;
 }
 
+const NO_ROWS: ActivityRow[] = [];
+
 /** The button in each row that opens its details. */
 const DETAILS_BUTTON = "button[aria-haspopup=dialog]";
 
@@ -71,11 +79,11 @@ const opensDetails = (event: React.MouseEvent): boolean =>
  * hover), Session, Method (an outlined mono badge), Endpoint (host, then path
  * in mono, after the provider's mark, named on hover), Status (the HTTP
  * number), Result (a badge where the gateway blocked, held or rate limited
- * the request, a held one saying how it ended, "Allowed" in quiet words
- * where it let it through) and
- * Latency. A row opens its details: the endpoint is the
- * button, for the keyboard, and a click anywhere else on the row does the
- * same. The route answers no header value and no body, and this draws none.
+ * the request, a held one saying how it ended and who answered it,
+ * "Allowed" in quiet words where it let it through) and Latency. A row opens
+ * its details: the endpoint is the button, for the keyboard, and a click
+ * anywhere else on the row does the same. The route answers no header value
+ * and no body, and this draws none.
  *
  * A narrow log (`compact`, a session's panel) has no Method and no Latency
  * column: the method stands before the path, in the same mono line, and
@@ -84,6 +92,7 @@ const opensDetails = (event: React.MouseEvent): boolean =>
 export const ActivityTable = ({
   orgId,
   rows,
+  list,
   stale = false,
   showSession = true,
   compact = false,
@@ -109,6 +118,15 @@ export const ActivityTable = ({
     setDetails({ row, open: true });
   };
   const returnFocus = (event: Event) => giveFocusBack(event, opener.current);
+  // The rows wait while the pointer is on its way to one, and while the
+  // details are open: closing them then finds their row where it was,
+  // instead of scrolling the page to where new requests pushed it.
+  const { pointedAt, point, pointerProps } = useJustPointedAt();
+  const shown = useStillRows(rows ?? NO_ROWS, {
+    list: stale || rows === undefined ? null : list,
+    still: pointedAt || details?.open === true,
+    keep: keepRows,
+  });
 
   if (rows === undefined)
     return (
@@ -129,8 +147,8 @@ export const ActivityTable = ({
     >
       <Table>
         <ActivityTableHeader showSession={showSession} compact={compact} />
-        <TableBody>
-          {rows.map((row) => {
+        <TableBody {...pointerProps}>
+          {shown.map((row) => {
             const host = bareHost(row.host);
             return (
               <TableRow
@@ -219,7 +237,15 @@ export const ActivityTable = ({
                 </TableCell>
                 <TableCell className="whitespace-nowrap">
                   {steppedIn(row.result) ? (
-                    <OutcomeBadge result={row.result} approval={row.approval} />
+                    <>
+                      <OutcomeBadge
+                        result={row.result}
+                        approval={row.approval}
+                      />
+                      {row.answeredBy ? (
+                        <AnsweredBy answeredBy={row.answeredBy} />
+                      ) : null}
+                    </>
                   ) : row.result === "allowed" ? (
                     // Let through: said quietly, so the column never reads
                     // as empty and the gateway's own steps stand out.
@@ -244,9 +270,10 @@ export const ActivityTable = ({
         orgId={orgId}
         row={details?.row ?? null}
         open={details?.open ?? false}
-        onOpenChange={(open) =>
-          setDetails((shown) => (shown ? { ...shown, open } : null))
-        }
+        onOpenChange={(open) => {
+          if (!open) point();
+          setDetails((last) => (last ? { ...last, open } : null));
+        }}
         onCloseAutoFocus={returnFocus}
         showVault={showVault}
         showSession={showSession}

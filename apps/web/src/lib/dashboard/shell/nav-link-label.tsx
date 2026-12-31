@@ -16,10 +16,13 @@ export const NavLinkLabel = ({
   icon: Icon,
   title,
   iconRef,
+  mark,
 }: {
   icon: LucideIcon;
   title: string;
   iconRef?: RefObject<SVGSVGElement | null>;
+  /** Drawn at the row's end, after the title. */
+  mark?: React.ReactNode;
 }) => {
   const { pending } = useLinkStatus();
   return (
@@ -33,6 +36,7 @@ export const NavLinkLabel = ({
         aria-hidden
       />
       <span className="truncate">{title}</span>
+      {mark}
     </>
   );
 };

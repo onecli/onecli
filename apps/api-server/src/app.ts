@@ -10,7 +10,7 @@ import {
 import { forwardToApi } from "@onecli/api/lib/request-log";
 import { requestBodyLimit } from "@onecli/api/lib/request-body";
 import { API_V1_PREFIX } from "@onecli/api/lib/api-surface";
-import { errorBody } from "@onecli/api/lib/openapi/errors";
+import { DOCS_INDEX, errorBody } from "@onecli/api/lib/openapi/errors";
 import { notFoundHandler } from "@onecli/api/middleware/error-handler";
 import { LEGACY_PROJECT_HEADER } from "@onecli/api/lib/legacy-project-compat";
 import {
@@ -30,9 +30,6 @@ import { peerAddressMiddleware } from "@onecli/api/lib/auth-peer-address";
 // The dashboard origin in the spelling a browser sends, as the trusted set
 // and the gateway's pin hold it.
 const appUrl = browserAppOrigin();
-
-/** The docs index an agent reads first. */
-const DOCS_INDEX = "https://onecli.sh/docs/llms.txt";
 
 const isV1Path = (path: string): boolean =>
   path === API_V1_PREFIX || path.startsWith(`${API_V1_PREFIX}/`);
@@ -125,16 +122,13 @@ export const createServerApp = (): Hono => {
     isV1Path(c.req.path)
       ? notFoundHandler(c)
       : c.json(
-          {
-            error: {
-              ...errorBody(
-                c,
-                "not_found",
-                `No route for ${c.req.method} ${c.req.path}. Start at ${DOCS_INDEX}.`,
-              ).error,
-              docUrl: DOCS_INDEX,
-            },
-          },
+          errorBody(
+            c,
+            "not_found",
+            `No route for ${c.req.method} ${c.req.path}. Start at ${DOCS_INDEX}.`,
+            [],
+            DOCS_INDEX,
+          ),
           404,
         ),
   );

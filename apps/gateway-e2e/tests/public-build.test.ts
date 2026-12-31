@@ -208,7 +208,7 @@ describe("public self-host build (default edition)", () => {
       // forward path advertises no account: the org-scoped connection never
       // entered the pool.
       expect(res.status).toBe(403);
-      expect(res.json()).toMatchObject({ error: "blocked_by_policy" });
+      expect(res.gatewayAnswer()).toMatchObject({ error: "blocked_by_policy" });
       const advertised = JSON.parse(
         res.header("x-onecli-services") ?? "[]",
       ) as Array<{ id: string }>;
@@ -273,7 +273,7 @@ describe("public self-host build (default edition)", () => {
       // The over-removal guard: individual-user targeting is FREE, so the
       // direct-grant arm must keep enforcing on the public build.
       expect(res.status).toBe(403);
-      expect(res.json()).toMatchObject({
+      expect(res.gatewayAnswer()).toMatchObject({
         error: "blocked_by_policy",
         rule_name: "direct-user-block",
       });
@@ -305,7 +305,7 @@ describe("public self-host build (default edition)", () => {
       // over policy). Here availability resolves as open without a
       // query, and the free policy engine still decides: the block rule.
       expect(res.status).toBe(403);
-      expect(res.json()).toMatchObject({
+      expect(res.gatewayAnswer()).toMatchObject({
         error: "blocked_by_policy",
         rule_name: "block-gmail",
       });

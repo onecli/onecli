@@ -55,7 +55,9 @@ export type SessionEndReason =
   | "account_deleted"
   | "identity_deleted"
   | "device_signed_out"
-  | "auth_key_revoked";
+  | "auth_key_revoked"
+  | "mcp_app_turned_off"
+  | "mcp_code_reused";
 
 interface EndedSession {
   id: string;
@@ -311,4 +313,27 @@ export const endSessionsOfAuthKeyInTx = async (
       now,
       "auth_key_revoked",
     ),
+  );
+
+/**
+ * Ends these sessions of one organization, each started by a chat app over
+ * MCP: an admin turned the app off, or its sign-in code was used a second
+ * time, which only a copy of the code can do.
+ */
+export const endMcpSessionsInTx = async (
+  tx: Prisma.TransactionClient,
+  organizationId: string,
+  sessionIds: readonly string[],
+  now: Date,
+  reason: Extract<SessionEndReason, "mcp_app_turned_off" | "mcp_code_reused">,
+): Promise<EndedSessions> =>
+  tallyOf(
+    sessionIds.length === 0
+      ? []
+      : await endWhere(
+          tx,
+          { organizationId, startedVia: "mcp", id: { in: [...sessionIds] } },
+          now,
+          reason,
+        ),
   );

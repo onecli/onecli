@@ -78,6 +78,22 @@ describe("the connect layout", () => {
     expect(container.textContent).not.toContain("page");
   });
 
+  it("parks the page that answers a chat app's request by its path alone", () => {
+    nav.pathname = "/authorize/3f2a9c1e-7b4d-4e8a-9c0f-1a2b3c4d5e6f";
+    window.history.replaceState(null, "", `${nav.pathname}?x=1`);
+    render(<ConnectLayout>page</ConnectLayout>);
+    expect(replace).toHaveBeenCalledWith("/auth/login");
+    expect(localStorage.getItem("postAuthCallbackUrl")).toBe(nav.pathname);
+  });
+
+  it("while the sign-in is checked, draws that page's own skeleton too", () => {
+    nav.pathname = "/authorize/3f2a9c1e-7b4d-4e8a-9c0f-1a2b3c4d5e6f";
+    auth.isLoading = true;
+    const { container } = render(<ConnectLayout>page</ConnectLayout>);
+    expect(container.querySelector("main[aria-busy='true']")).not.toBeNull();
+    expect(container.querySelector(".animate-spin")).toBeNull();
+  });
+
   it("draws a spinner for a page with no skeleton of its own", () => {
     auth.isLoading = true;
     const { container } = render(<ConnectLayout>page</ConnectLayout>);

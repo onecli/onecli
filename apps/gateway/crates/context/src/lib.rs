@@ -33,13 +33,40 @@ pub struct ProxyContext {
     pub organization_id: Option<String>,
     pub session_id: Option<String>,
     pub session_name: Option<String>,
-    /// The proxy credential this session authenticated with. Always present:
-    /// both proxy handlers refuse untokened requests before building a context.
+    /// The proxy credential this session authenticated with. Present for
+    /// every request an agent makes: both proxy handlers refuse untokened
+    /// requests before building a context. Empty only in a context the
+    /// gateway builds for a session it knows by id ([`Self::without_token`]),
+    /// where nothing may resolve by it: an empty token is no session's.
     pub session_token: String,
     /// When the session's organization ends unless a person claims it, in
     /// milliseconds since the epoch (`db::SessionRow::unclaimed_until_ms`).
     /// `None` for every organization a person has.
     pub unclaimed_until_ms: Option<i64>,
+}
+
+impl ProxyContext {
+    /// The context of a session the gateway itself acts for, known by its
+    /// ids and not by a token: a kept call it sends once a person approved
+    /// it, or one whose log row it closes. Such a call is resolved from the
+    /// session's row, never from the token.
+    #[must_use]
+    pub fn without_token(
+        organization_id: &str,
+        workspace_id: &str,
+        session_id: &str,
+        session_name: &str,
+        unclaimed_until_ms: Option<i64>,
+    ) -> Self {
+        Self {
+            workspace_id: Some(workspace_id.to_string()),
+            organization_id: Some(organization_id.to_string()),
+            session_id: Some(session_id.to_string()),
+            session_name: Some(session_name.to_string()),
+            session_token: String::new(),
+            unclaimed_until_ms,
+        }
+    }
 }
 
 /// Never prints the token, so a context one `?` away from a log line keeps
@@ -269,13 +296,15 @@ pub fn vault_link(base: &str, vault_id: Option<&str>, query: &str) -> String {
 // ── Tests ───────────────────────────────────────────────────────────────
 
 impl PolicyEngine {
-    /// Test-only engine whose pool is lazy and never dereferenced -
-    /// resolution tests that stay on cache-hit paths need no Postgres.
+    /// Test-only engine whose pool is lazy and never connects -
+    /// resolution tests that stay on cache-hit paths need no Postgres, and
+    /// one that does reach for it finds the database down at once.
     /// Not `#[cfg(test)]`: a dependency's test cfg is invisible to a
     /// dependent's test build. Hidden instead - test support, not API.
     #[doc(hidden)]
     pub fn test_stub() -> Self {
         let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(50))
             .connect_lazy("postgres://unused:unused@127.0.0.1:9/unused")
             .expect("lazy pool");
         Self::test_with_pool(pool, refresh_gate::REFRESH_LOCK_WAIT)

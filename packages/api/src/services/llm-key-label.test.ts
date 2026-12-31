@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanLabel, llmKeyLabel } from "./llm-key-label";
+import { llmKeyLabel } from "./llm-key-label";
 
 /**
  * A new LLM key's default name asks Anthropic, with the key, at Anthropic
@@ -99,14 +99,24 @@ describe("llmKeyLabel", () => {
     expect(await llmKeyLabel("openai", "sk-proj-planted")).toBeNull();
     expect(calls).toEqual([]);
   });
-});
 
-describe("cleanLabel", () => {
-  it("reads spaces, control and format characters as one space, cuts to fit", () => {
-    expect(cleanLabel("  Acme\u0000\u202e  Labs\n")).toBe("Acme Labs");
-    expect(cleanLabel("Acme\nLabs")).toBe("Acme Labs");
-    expect(cleanLabel("\u200b\u0007")).toBeNull();
-    expect(cleanLabel("a".repeat(300))).toHaveLength(100);
+  it("cleans a provider's word and cuts it to 100 characters", async () => {
+    answering({
+      [ORGANIZATION]: json({
+        id: "o",
+        type: "x",
+        name: "  Acme\u0000\u202e  Labs\n",
+      }),
+    });
+    expect(await llmKeyLabel("anthropic", "sk-ant-api03-planted")).toBe(
+      "Acme Labs",
+    );
+    answering({
+      [ORGANIZATION]: json({ id: "o", type: "x", name: "a".repeat(300) }),
+    });
+    expect(await llmKeyLabel("anthropic", "sk-ant-api03-planted")).toHaveLength(
+      100,
+    );
   });
 
   it("names a ChatGPT sign-in with an id token that is not a string by its kind", async () => {

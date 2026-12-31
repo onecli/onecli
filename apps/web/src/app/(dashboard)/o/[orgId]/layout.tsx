@@ -1,3 +1,4 @@
+import { LiveChanges } from "./_components/live-changes";
 import { OrgBanners } from "@private/org-banners";
 import { SetDefaultOrgCookie } from "@/lib/dashboard/set-default-org-cookie";
 import { FeatureGateProvider } from "@/lib/feature-gate";
@@ -22,6 +23,7 @@ export default async function ScreensLayout({ children, params }: Props) {
       <SetDefaultOrgCookie orgId={orgId} />
       <OrgGate orgId={orgId}>
         <FeatureGateProvider>
+          <LiveChanges />
           <OrgBanners />
           {children}
         </FeatureGateProvider>

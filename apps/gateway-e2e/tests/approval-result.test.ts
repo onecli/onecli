@@ -3,7 +3,7 @@ import { describe, expect } from "vitest";
 import { decideApproval, waitForApproval } from "../src/control.js";
 import { chooseTools } from "../src/fixtures.js";
 import { startForwardProxy } from "../src/forward-proxy.js";
-import { startHeldRequest } from "../src/proxy.js";
+import { keepRequest } from "../src/proxy.js";
 import { scenario } from "../src/scenario.js";
 import type { Cx } from "../src/scenario.js";
 
@@ -20,8 +20,6 @@ import type { Cx } from "../src/scenario.js";
  * exactly as sent.
  */
 
-const HOLD_MS = 300;
-
 const WORLD = {
   withApiKey: true,
   rules: [
@@ -34,7 +32,7 @@ const WORLD = {
   ],
 };
 
-/** Approve one held POST and return what the agent got back. A credential
+/** Approve one kept POST and return what the agent collected. A credential
  * is injected when asked, so a 4xx reaches the card instead of the gateway's
  * own "no credential" guidance. */
 const approveOne = async (
@@ -62,19 +60,15 @@ const approveOne = async (
     }),
   });
   const gw = await cx.startGateway();
-  const held = await startHeldRequest(
-    gw.origin,
-    {
-      method: "POST",
-      url: upstream.url("/v1/accounts"),
-      token: cx.ids.sessionToken,
-      body: "{}",
-    },
-    HOLD_MS,
-  );
+  const kept = await keepRequest(gw.origin, {
+    method: "POST",
+    url: upstream.url("/v1/accounts"),
+    token: cx.ids.sessionToken,
+    body: "{}",
+  });
   const approval = await waitForApproval(gw, cx.ids.apiKey);
   await decideApproval(gw, cx.ids.apiKey, approval.id, "approve");
-  const res = await held.response;
+  const res = await kept.collect();
   return { approval, res };
 };
 
@@ -173,7 +167,7 @@ describe("an approved request's real result", () => {
         await cx.seed({
           withApiKey: true,
           appConnections: [{ provider: "github-app", label: "acme" }],
-          // An unlisted write: the rule for other writes holds it.
+          // An unlisted write: the row for other writes holds it.
           ...chooseTools("github-app", {
             allow: ["get_repo"],
             otherReads: "allow",
@@ -187,20 +181,16 @@ describe("an approved request's real result", () => {
             NO_PROXY: "127.0.0.1",
           },
         });
-        const held = await startHeldRequest(
-          gw.origin,
-          {
-            method: "POST",
-            url: "http://api.github.com/user/repos",
-            token: cx.ids.sessionToken,
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ name: "e2e" }),
-          },
-          HOLD_MS,
-        );
+        const kept = await keepRequest(gw.origin, {
+          method: "POST",
+          url: "http://api.github.com/user/repos",
+          token: cx.ids.sessionToken,
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ name: "e2e" }),
+        });
         const approval = await waitForApproval(gw, cx.ids.apiKey);
         await decideApproval(gw, cx.ids.apiKey, approval.id, "approve");
-        const res = await held.response;
+        const res = await kept.collect();
         expect(res.status).toBe(403);
         expect(res.body).toBe(masked);
         expect(await resultOf(cx, approval.id)).toMatchObject({

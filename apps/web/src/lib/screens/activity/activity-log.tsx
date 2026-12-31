@@ -35,7 +35,11 @@ import {
   trailAfterNext,
   type PageTrail,
 } from "@/lib/screens/page-trail";
-import { isDeadCursor, requestIdOf } from "@/lib/screens/refusals";
+import {
+  failedToShow,
+  isDeadCursor,
+  requestIdOf,
+} from "@/lib/screens/refusals";
 import { ScreenError } from "@/lib/screens/screen-error";
 import { pushUrl, replaceUrl } from "@/lib/shallow-url";
 import { ActivityFilters, type ActivityFiltersValue } from "./activity-filters";
@@ -198,7 +202,7 @@ export const ActivityLog = ({
   const deadLink = isDeadCursor(cursor, log.error);
 
   const body = () => {
-    if (log.isError && !deadLink)
+    if (failedToShow(log) && !deadLink)
       return (
         <ScreenError
           title="Could not load the requests"
@@ -245,6 +249,7 @@ export const ActivityLog = ({
         <ActivityTable
           orgId={orgId}
           rows={rows}
+          list={JSON.stringify([listKey, cursor])}
           stale={log.isPlaceholderData}
           showSession={fixedSession === undefined}
           compact={compact}

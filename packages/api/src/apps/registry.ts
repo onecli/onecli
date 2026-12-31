@@ -79,6 +79,7 @@ import { dripify } from "./dripify";
 import { webflow } from "./webflow";
 import { tavily } from "./tavily";
 import { zendesk } from "./zendesk";
+import { contextDev } from "./context-dev";
 
 const staticApps: AppDefinition[] = [
   salesforce,
@@ -158,6 +159,7 @@ const staticApps: AppDefinition[] = [
   webflow,
   tavily,
   zendesk,
+  contextDev,
 ];
 
 export const getApps = (): AppDefinition[] => [...staticApps];

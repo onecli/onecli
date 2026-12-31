@@ -984,6 +984,45 @@ pub async fn update_secret_value(
     Ok(())
 }
 
+/// Record that an agent session took back a call of its own that waited
+/// for a person: one audit row, with actor kind `system`, system actor
+/// `agent-session` and no person, as the row of a session that ends
+/// itself. Ids only: never the call.
+///
+/// Written for a session that is in that vault of that organization and
+/// for no other, and an error when no row was written: whoever cancels the
+/// call does it only after this (`proxy::kept::cancel`).
+pub async fn record_kept_call_cancelled(
+    pool: &PgPool,
+    organization_id: &str,
+    workspace_id: &str,
+    session_id: &str,
+    approval_id: &str,
+) -> Result<()> {
+    let written = sqlx::query(
+        r#"INSERT INTO audit_logs
+             (id, vault_id, organization_id, user_id, user_email, action, resource, status,
+              source, metadata, actor_kind, system_actor, created_at)
+           SELECT gen_random_uuid()::text, s.vault_id, s.organization_id, NULL, NULL,
+                  'update', 'agent-session', 'success', 'api',
+                  jsonb_build_object('sessionId', s.id, 'vaultId', s.vault_id,
+                                     'by', 'session', 'cancelledApprovalId', $4::text),
+                  'system', 'agent-session', now()
+           FROM agent_sessions s
+           WHERE s.id = $3 AND s.vault_id = $2 AND s.organization_id = $1"#,
+    )
+    .bind(organization_id)
+    .bind(workspace_id)
+    .bind(session_id)
+    .bind(approval_id)
+    .execute(pool)
+    .await
+    .context("recording the cancel of a kept call")?
+    .rows_affected();
+    anyhow::ensure!(written == 1, "no such agent session in this vault");
+    Ok(())
+}
+
 // ── New-model policy queries (policy_rules) ────────────────────────────────
 //
 // Shared by every edition: the engine loads the ACTIVE published

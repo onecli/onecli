@@ -10,8 +10,8 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use approval::hold::{self, HoldLog, HoldOutcome, Rejection};
-use approval::{ApprovalStore, PendingApproval, APPROVAL_TIMEOUT_SECS};
+use approval::hold::{self, HoldOutcome, Rejection};
+use approval::{ApprovalStore, OnDropped, PendingApproval, APPROVAL_TIMEOUT_SECS};
 use cache::CacheStore;
 use policy::{MatchedRule, PolicyDecision};
 use proxy::connect::ConnectResponse;
@@ -332,6 +332,10 @@ impl Gate<'_> {
             always_allow_tool: matched_rule
                 .as_ref()
                 .and_then(|m| m.always_allow_tool.clone()),
+            // A statement waits on its open connection: there is no call
+            // here the gateway could send again by itself.
+            kept: None,
+            command: None,
             created_at: now,
             expires_at: now + APPROVAL_TIMEOUT_SECS,
         };
@@ -340,13 +344,29 @@ impl Gate<'_> {
         let log_id = uuid::Uuid::new_v4().to_string();
         // Why the session stopped, when that is what ends the hold.
         let stopped = std::sync::OnceLock::new();
+        // The client went away while its statement waited: its pending row
+        // closes as cancelled, queued behind the row's own insert.
+        let cancelled: OnDropped = Box::new({
+            let meta = self.meta(unit, class, 202, 0);
+            let (approval_id, triggered_at) = (approval_id.clone(), triggered_at.clone());
+            let log_id = log_id.clone();
+            move || {
+                if let Some(mut meta) = meta {
+                    meta.latency_ms = elapsed_ms(start);
+                    meta.decision = Some(RequestDecision::ApprovalCancelled {
+                        approval_id,
+                        triggered_at,
+                        resolved_at: proxy::hooks::iso_now(),
+                    });
+                    meta.existing_log_id = Some(log_id);
+                    telemetry::on_request(meta.into_event());
+                }
+            }
+        });
         let held = hold::hold(
             self.approvals,
             &approval,
-            Some(HoldLog {
-                log_id: log_id.clone(),
-                pool: self.pool.clone(),
-            }),
+            Some(cancelled),
             async {
                 let why = proxy::connect::session_stopped(
                     self.pool,
@@ -388,7 +408,7 @@ impl Gate<'_> {
         };
 
         match held {
-            HoldOutcome::Approved { approved_by } => {
+            HoldOutcome::Approved { approved_by, .. } => {
                 // The approval says this statement may run. Whether the
                 // session may still run it is asked again, now, with the
                 // question the HTTP door asks: the session live, the

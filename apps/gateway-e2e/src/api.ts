@@ -19,7 +19,7 @@ export const DOOR_SECRET = "e2e-door".repeat(5);
 /** Spawn env for a gateway whose door for the api is open. */
 export const DOOR_ENV = { GATEWAY_INTERNAL_SECRET: DOOR_SECRET } as const;
 
-const isRecord = (v: unknown): v is Record<string, unknown> =>
+export const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 
 /**

@@ -1,4 +1,7 @@
-import { extractLabel } from "../lib/connection-display";
+import {
+  CONNECTED_WITH_METADATA_KEY,
+  extractLabel,
+} from "../lib/connection-display";
 import { logger } from "../lib/logger";
 import { ensureOrgAwsExternalId } from "../services/aws-external-id-service";
 import { ClientCredentialsExchangeError } from "./oauth/client-credentials";
@@ -258,6 +261,16 @@ export const resolveConnectCredentials = async (
     if (!extractLabel(metadata)) {
       metadata = { ...metadata, name: appDef.name };
     }
+  }
+
+  // Which form made it: an app can offer one beside its sign-in, so the app
+  // alone does not say. Only beside other metadata: a connect that sends
+  // none leaves a connection's metadata as it is (`reconnectConnection`).
+  if (metadata) {
+    metadata = {
+      ...metadata,
+      [CONNECTED_WITH_METADATA_KEY]: activeMethod.type,
+    };
   }
 
   return { ok: true, credentials, scopes, metadata, activeMethod, fields };

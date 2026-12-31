@@ -27,6 +27,7 @@ import {
 } from "./audit-service";
 import { ServiceError } from "./errors";
 import { shownPerson } from "../lib/person-name";
+import { mcpAppLabelOf, type McpAppLabel } from "../mcp/apps";
 import { vaultColorOf, type VaultColor } from "../lib/vault-colors";
 import { vaultLogoUrlOrNull } from "./vault-logo-service";
 import { endSessionInTx } from "./agent-session-end";
@@ -106,6 +107,7 @@ export const SESSION_VIAS = [
   "key",
   "request",
   "identity",
+  "mcp",
 ] as const;
 export type SessionVia = (typeof SESSION_VIAS)[number];
 
@@ -181,6 +183,8 @@ export interface SessionStartedBy {
   yourKey: { id: string; live: boolean } | null;
   /** Set when an identity started it. null otherwise. */
   identity: SessionStartingIdentity | null;
+  /** Set when a person connected a chat app over MCP. null otherwise. */
+  mcpApp: McpAppLabel | null;
 }
 
 export interface AgentSessionView {
@@ -240,6 +244,7 @@ const sessionSelect = {
   startedByUserId: true,
   startedByKeyId: true,
   startedByIdentityId: true,
+  startedByMcpClient: true,
   createdAt: true,
   expiresAt: true,
   endedAt: true,
@@ -439,6 +444,9 @@ const toSummaryViews = async (
               }
             : null,
         identity: toStartingIdentity(identity),
+        mcpApp: row.startedByMcpClient
+          ? mcpAppLabelOf(row.startedByMcpClient)
+          : null,
       },
       services: list,
       serviceCount: list.length,
@@ -733,21 +741,25 @@ export interface NewSessionInput {
  * written:
  * - a person, in the dashboard or by approving a request;
  * - a person through the API key the call was made with;
+ * - a person who connected a chat app over MCP, with the client id the
+ *   app proved;
  * - an identity through the auth key that called. Its person, if it has
  *   one, is read from the identity's row and never copied to the session.
  */
 export type NewSessionStarter =
   | { via: "dashboard" | "request"; userId: string }
   | { via: "key"; userId: string; keyId: string }
+  | { via: "mcp"; userId: string; mcpClient: string }
   | { via: "identity"; identityId: string; authKeyId: string };
 
-/** The starter's five columns of a session's row. */
+/** The starter's six columns of a session's row. */
 const starterColumns = (starter: NewSessionStarter) => {
   const none = {
     startedByUserId: null,
     startedByKeyId: null,
     startedByIdentityId: null,
     startedByAuthKeyId: null,
+    startedByMcpClient: null,
   };
   switch (starter.via) {
     case "identity":
@@ -763,6 +775,13 @@ const starterColumns = (starter: NewSessionStarter) => {
         startedVia: starter.via,
         startedByUserId: starter.userId,
         startedByKeyId: starter.keyId,
+      };
+    case "mcp":
+      return {
+        ...none,
+        startedVia: starter.via,
+        startedByUserId: starter.userId,
+        startedByMcpClient: starter.mcpClient,
       };
     default:
       return {

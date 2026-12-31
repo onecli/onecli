@@ -10,6 +10,8 @@ import {
 
 import { useOwnPool } from "../../testing/pg-own-pool.js";
 import { backendPid, proofDatabaseUrl } from "../../testing/pg-proof.js";
+import { BRIDGE, NEW_CA } from "../../testing/gateway-ca-fixture.js";
+import { errorBodySchema } from "./errors.js";
 
 /**
  * `/v2/agent-sessions` and `/v2/agent-sessions/me` on a real PostgreSQL,
@@ -60,16 +62,115 @@ const gateway: {
   checks: unknown[];
   flushes: unknown[];
   answer: () => Response;
-  /** Who the door for held calls was asked about, and in whose name. */
-  heldAsks: { vault: string | null; user: string | null }[];
-  /** What that door answers. */
+  /** Which session each door for a session's calls was asked about. */
+  heldAsks: SessionAsk[];
+  /** What the door for a session's waiting calls answers. */
   held: () => Response;
+  /** The calls the gateway keeps, each for one session of one vault. */
+  kept: KeptCall[];
+  outcomeAsks: (SessionAsk & { id: string; wait: string | null })[];
+  /** What the door for one call's outcome answers. */
+  outcome: (asked: SessionAsk & { id: string }) => Response;
+  cancelAsks: (SessionAsk & { id: string })[];
+  /** What the door that cancels a call answers. */
+  cancel: (asked: SessionAsk & { id: string }) => Response;
 } = {
   checks: [],
   flushes: [],
   answer: () => new Response("{}"),
   heldAsks: [],
   held: () => Response.json({ requests: [] }),
+  kept: [],
+  outcomeAsks: [],
+  outcome: (asked) => keptOutcome(asked),
+  cancelAsks: [],
+  cancel: (asked) => keptCancel(asked),
+};
+
+interface SessionAsk {
+  vault: string | null;
+  session: string | null;
+}
+
+interface KeptCall {
+  id: string;
+  vault: string;
+  session: string;
+  state: string;
+  answer: Record<string, unknown> | null;
+  /** Whether the same call sent again gets this answer. Absent: the
+   *  gateway's answer has no such field at all. */
+  readAgain?: boolean;
+  /** Its kept answer was dropped. */
+  dropped: boolean;
+}
+
+/** As the gateway does: a call is found only by the session it is kept
+ *  for, on that session's vault. Any other asker gets 404. */
+const keptFor = (asked: SessionAsk & { id: string }) =>
+  gateway.kept.find(
+    (call) =>
+      call.id === asked.id &&
+      call.vault === asked.vault &&
+      call.session === asked.session,
+  );
+
+/** One call's outcome as the gateway's door answers it, with more than the
+ *  api may pass on. */
+const keptOutcome = (asked: SessionAsk & { id: string }) => {
+  const call = keptFor(asked);
+  if (!call) return new Response("{}", { status: 404 });
+  return Response.json({
+    id: call.id,
+    state: call.state,
+    method: "POST",
+    host: `${KEY_A}.example.com`,
+    path: `/v1/refunds/${call.id}`,
+    createdAt: "2026-01-01T00:01:00Z",
+    expiresAt: "2026-01-01T00:16:00Z",
+    answer: call.answer,
+    readAgain: call.readAgain,
+    workspaceId: call.vault,
+    session: { id: call.session, name: "its-name" },
+    ruleId: "rule-of-the-vault",
+    requestHeaders: { authorization: STORED },
+    requestBody: STORED,
+    summary: { action: "Refund a payment" },
+  });
+};
+
+const keptCancel = (asked: SessionAsk & { id: string }) => {
+  const call = keptFor(asked);
+  if (!call) return new Response("{}", { status: 404 });
+  if (call.state === "cancelled" || call.dropped)
+    return Response.json({ cancelled: "already" });
+  if (call.state === "answered" && call.readAgain) {
+    call.readAgain = false;
+    call.dropped = true;
+    return Response.json({ cancelled: "dropped" });
+  }
+  if (call.state !== "waiting") return new Response("{}", { status: 409 });
+  call.state = "cancelled";
+  return Response.json({ cancelled: "now" });
+};
+
+const keep = (
+  id: string,
+  session: string,
+  given: Partial<
+    Pick<KeptCall, "vault" | "state" | "answer" | "readAgain">
+  > = {},
+) => {
+  gateway.kept.push({
+    id,
+    vault: VAULT,
+    session,
+    state: "waiting",
+    answer: null,
+    readAgain: false,
+    dropped: false,
+    ...given,
+  });
 };
 
 /** A call the gateway holds, as its door answers it, with more than the
@@ -99,6 +200,34 @@ const heldRow = (
 
 const ownHeld = (token: string) =>
   app.request("/v2/agent-sessions/me/approvals", { headers: bearer(token) });
+const ownCall = (token: string, id: string, query = "") =>
+  app.request(`/v2/agent-sessions/me/approvals/${id}${query}`, {
+    headers: bearer(token),
+  });
+const cancelOwnCall = (token: string, id: string) =>
+  app.request(`/v2/agent-sessions/me/approvals/${id}`, {
+    method: "DELETE",
+    headers: bearer(token),
+  });
+
+/**
+ * What a session's own reads answered, read as each route declares it: an
+ * answer that is not of that shape fails here. The routes load with the
+ * app, after the environment is set.
+ */
+const heldOf = async (res: Response) => {
+  const { agentSessionHeldCallListSchema } =
+    await import("./agent-sessions-me.js");
+  return agentSessionHeldCallListSchema.parse(await res.json());
+};
+const outcomeOf = async (res: Response) => {
+  const { agentSessionCallOutcomeSchema } =
+    await import("./agent-sessions-me.js");
+  return agentSessionCallOutcomeSchema.parse(await res.json());
+};
+/** The error of an answer that is an error and nothing beside it. */
+const errorIn = (body: unknown) => errorBodySchema.strict().parse(body).error;
+const errorOf = async (res: Response) => errorIn(await res.json());
 
 const personHeaders = (who = PERSON, org = ORG) => ({
   authorization: who,
@@ -141,8 +270,9 @@ const start = async (
 
 const started = async (
   given: Record<string, unknown> = {},
+  headers?: Record<string, string>,
 ): Promise<Started> => {
-  const res = await start(given);
+  const res = await start(given, headers);
   expect(res.status).toBe(201);
   const answer = (await res.json()) as Session & { token: string };
   return { token: answer.token, session: answer };
@@ -167,6 +297,7 @@ describe.skipIf(!PROOF_URL)("agent session routes (real PostgreSQL)", () => {
     // answered here: nothing leaves it.
     process.env.GATEWAY_INTERNAL_SECRET = INTERNAL_SECRET;
     process.env.GATEWAY_INTERNAL_URL = GATEWAY;
+    process.env.GATEWAY_CA_CERT = BRIDGE + NEW_CA;
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -177,13 +308,31 @@ describe.skipIf(!PROOF_URL)("agent session routes (real PostgreSQL)", () => {
           gateway.checks.push(body);
           return gateway.answer();
         }
-        if (url.startsWith(`${GATEWAY}/internal/approvals/pending?`)) {
-          const asked = new URL(url).searchParams;
-          gateway.heldAsks.push({
-            vault: asked.get("workspaceId"),
-            user: asked.get("userId"),
-          });
-          return gateway.held();
+        if (url.startsWith(`${GATEWAY}/internal/approvals/`)) {
+          const { pathname, searchParams } = new URL(url);
+          const asked = {
+            vault: searchParams.get("workspaceId"),
+            session: searchParams.get("sessionId"),
+          };
+          const [, , , id = "", door] = pathname.split("/");
+          if (id === "session" && door === undefined) {
+            gateway.heldAsks.push(asked);
+            return gateway.held();
+          }
+          if (door === "outcome" && init?.method === "GET") {
+            gateway.outcomeAsks.push({
+              ...asked,
+              id,
+              wait: searchParams.get("wait"),
+            });
+            return gateway.outcome({ ...asked, id });
+          }
+          if (door === undefined && init?.method === "DELETE") {
+            gateway.cancelAsks.push({ ...asked, id });
+            return gateway.cancel({ ...asked, id });
+          }
+          // No other door is this file's: a call to one is a failure.
+          return new Response("{}", { status: 500 });
         }
         gateway.flushes.push({ url, body });
         return new Response("{}", { status: 200 });
@@ -261,6 +410,11 @@ describe.skipIf(!PROOF_URL)("agent session routes (real PostgreSQL)", () => {
     gateway.answer = () => new Response("{}");
     gateway.heldAsks = [];
     gateway.held = () => Response.json({ requests: [] });
+    gateway.kept = [];
+    gateway.outcomeAsks = [];
+    gateway.outcome = keptOutcome;
+    gateway.cancelAsks = [];
+    gateway.cancel = keptCancel;
     const { vaultAccessProfileCreate } =
       await import("../../services/access-profile-service.js");
     for (const [org, user, vault] of [
@@ -914,8 +1068,11 @@ describe.skipIf(!PROOF_URL)("agent session routes (real PostgreSQL)", () => {
       // decision, so it is added here by hand.
       expect(own.sort()).toEqual([
         "DELETE /v2/agent-sessions/me",
+        "DELETE /v2/agent-sessions/me/approvals/{id}",
         "GET /v2/agent-sessions/me",
         "GET /v2/agent-sessions/me/approvals",
+        "GET /v2/agent-sessions/me/approvals/{id}",
+        "GET /v2/agent-sessions/me/gateway-ca",
         "GET /v2/agent-sessions/me/services",
         "POST /v2/agent-sessions/me/check",
       ]);
@@ -940,6 +1097,9 @@ describe.skipIf(!PROOF_URL)("agent session routes (real PostgreSQL)", () => {
           ["GET", "/v2/agent-sessions/me"],
           ["GET", "/v2/agent-sessions/me/services"],
           ["GET", "/v2/agent-sessions/me/approvals"],
+          ["GET", "/v2/agent-sessions/me/approvals/kept-1"],
+          ["DELETE", "/v2/agent-sessions/me/approvals/kept-1"],
+          ["GET", "/v2/agent-sessions/me/gateway-ca"],
           ["POST", "/v2/agent-sessions/me/check"],
           ["DELETE", "/v2/agent-sessions/me"],
         ] as const) {
@@ -960,6 +1120,8 @@ describe.skipIf(!PROOF_URL)("agent session routes (real PostgreSQL)", () => {
       }
       expect(gateway.checks).toEqual([]);
       expect(gateway.heldAsks).toEqual([]);
+      expect(gateway.outcomeAsks).toEqual([]);
+      expect(gateway.cancelAsks).toEqual([]);
     });
 
     it("lists its own held calls field by field, and no other session's", async () => {
@@ -975,7 +1137,22 @@ describe.skipIf(!PROOF_URL)("agent session routes (real PostgreSQL)", () => {
               name: "theirs",
             }),
             heldRow("held-nobody", 3, null),
-            heldRow("held-new", 4, me),
+            {
+              ...heldRow("held-new", 4, me),
+              kept: true,
+              state: "sending",
+              sendFailure: "unreachable",
+            },
+            // A call the gateway could not keep: only its command is
+            // approved, and the command itself is never answered here.
+            {
+              ...heldRow("held-only", 6, me),
+              kept: true,
+              command: "git push origin main-41",
+              commandOnly: true,
+            },
+            // No command, so nothing of it can be command only.
+            { ...heldRow("held-odd", 0, me), commandOnly: true },
             // A row the gateway names under another vault is not this one's.
             { ...heldRow("held-elsewhere", 5, me), workspaceId: OTHER_VAULT },
           ],
@@ -984,9 +1161,22 @@ describe.skipIf(!PROOF_URL)("agent session routes (real PostgreSQL)", () => {
       expect(res.status).toBe(200);
       const text = await res.text();
       // Newest first, as the person's list. Of each row only what the
-      // session sent itself, and when it was held and runs out.
+      // session sent itself, when it was made and runs out, and how it
+      // stands. A row that says nothing of that is a held call that waits.
       expect(JSON.parse(text)).toEqual({
         data: [
+          {
+            id: "held-only",
+            method: "POST",
+            host: `${KEY_A}.example.com`,
+            path: "/v1/refunds/held-only",
+            createdAt: "2026-01-01T00:06:00Z",
+            expiresAt: "2026-01-01T00:09:00Z",
+            kept: true,
+            commandOnly: true,
+            hasCommand: true,
+            state: "waiting",
+          },
           {
             id: "held-new",
             method: "POST",
@@ -994,6 +1184,10 @@ describe.skipIf(!PROOF_URL)("agent session routes (real PostgreSQL)", () => {
             path: "/v1/refunds/held-new",
             createdAt: "2026-01-01T00:04:00Z",
             expiresAt: "2026-01-01T00:07:00Z",
+            kept: true,
+            commandOnly: false,
+            hasCommand: false,
+            state: "sending",
           },
           {
             id: "held-old",
@@ -1002,6 +1196,22 @@ describe.skipIf(!PROOF_URL)("agent session routes (real PostgreSQL)", () => {
             path: "/v1/refunds/held-old",
             createdAt: "2026-01-01T00:01:00Z",
             expiresAt: "2026-01-01T00:04:00Z",
+            kept: false,
+            commandOnly: false,
+            hasCommand: false,
+            state: "waiting",
+          },
+          {
+            id: "held-odd",
+            method: "POST",
+            host: `${KEY_A}.example.com`,
+            path: "/v1/refunds/held-odd",
+            createdAt: "2026-01-01T00:00:00Z",
+            expiresAt: "2026-01-01T00:03:00Z",
+            kept: false,
+            commandOnly: false,
+            hasCommand: false,
+            state: "waiting",
           },
         ],
         nextCursor: null,
@@ -1015,11 +1225,15 @@ describe.skipIf(!PROOF_URL)("agent session routes (real PostgreSQL)", () => {
         "rule-of-the-vault",
         "theirs",
         theirs.session.id,
+        "unreachable",
+        "main-41",
       ]) {
         expect(text, kept).not.toContain(kept);
       }
-      // Asked once, on the token's vault, in the name of its starter.
-      expect(gateway.heldAsks).toEqual([{ vault: VAULT, user: USER }]);
+      // Asked once, on the token's vault, in the session's own name.
+      expect(gateway.heldAsks).toEqual([
+        { vault: VAULT, session: mine.session.id },
+      ]);
       // The other session reads its own, and only its own.
       const other = (await (await ownHeld(theirs.token)).json()) as {
         data: { id: string }[];
@@ -1038,7 +1252,7 @@ describe.skipIf(!PROOF_URL)("agent session routes (real PostgreSQL)", () => {
         nextCursor: null,
         approveUrl: await approvePage(session.id),
       });
-      expect(gateway.heldAsks).toEqual([{ vault: VAULT, user: USER }]);
+      expect(gateway.heldAsks).toEqual([{ vault: VAULT, session: session.id }]);
     });
 
     it("does not list a held call of its own that no answer can release", async () => {
@@ -1059,52 +1273,308 @@ describe.skipIf(!PROOF_URL)("agent session routes (real PostgreSQL)", () => {
       expect(((await res.json()) as { data: unknown[] }).data).toEqual([]);
     });
 
-    it("a session that stopped after its token was checked reads as gone, and the gateway is not asked", async () => {
-      const { session } = await started();
-      const { listAgentSessionHeldCalls } =
-        await import("../../services/agent-session-held-calls.js");
-      // The row leaves between the token's check and the read. The app
-      // checks the token on every call, so the read is called here with
-      // what a check that had just passed would have handed it.
-      await db.agentSession.delete({ where: { id: session.id } });
-      await expect(
-        listAgentSessionHeldCalls({
-          sessionId: session.id,
-          tokenId: "stopped",
-          organizationId: ORG,
-          vaultId: VAULT,
-          expiresAt: null,
-        }),
-      ).rejects.toMatchObject({
-        code: "NOT_FOUND",
-        message: "This agent session is gone.",
-      });
-      expect(gateway.heldAsks).toEqual([]);
-    });
-
-    it("answers 503, never an empty list, when the gateway fails or refuses the person", async () => {
+    it("a session the gateway finds stopped since its token was checked reads as gone on every call about its calls", async () => {
       const { token } = await started();
-      for (const [name, held] of [
-        ["an error", () => new Response("{}", { status: 500 })],
-        // The gateway's own check of the named person on the vault.
-        ["a refusal", () => new Response("{}", { status: 403 })],
-        ["no answer", () => Response.error()],
-        ["not its shape", () => Response.json({ held: [] })],
+      // The gateway's own check of the named session on the vault.
+      const refused = () => new Response("{}", { status: 403 });
+      gateway.held = refused;
+      gateway.outcome = refused;
+      gateway.cancel = refused;
+      for (const [name, res] of [
+        ["list", await ownHeld(token)],
+        ["outcome", await ownCall(token, "kept-1")],
+        ["cancel", await cancelOwnCall(token, "kept-1")],
       ] as const) {
-        gateway.held = held;
-        const res = await ownHeld(token);
-        expect(res.status, name).toBe(503);
-        const body = (await res.json()) as {
-          data?: unknown;
-          error: { code: string; message: string };
-        };
-        expect(body.data, name).toBeUndefined();
-        expect([body.error.code, body.error.message], name).toEqual([
-          "unavailable",
-          "The gateway did not answer. Try again.",
+        expect(res.status, name).toBe(404);
+        const error = await errorOf(res);
+        expect([error.code, error.message], name).toEqual([
+          "not_found",
+          "This agent session is gone.",
         ]);
       }
-      expect(gateway.heldAsks).toHaveLength(4);
+    });
+
+    it("answers 503, never an empty list or an outcome, when the gateway fails", async () => {
+      const { token } = await started();
+      const failures = [
+        ["an error", () => new Response("{}", { status: 500 })],
+        // What a cancel the gateway could not record answers: not cancelled.
+        ["unavailable", () => new Response("{}", { status: 503 })],
+        // The door refusing the api itself, never an answer about a call.
+        ["a refused secret", () => new Response("{}", { status: 401 })],
+        ["no answer", () => Response.error()],
+        ["not its shape", () => Response.json({ held: [] })],
+      ] as const;
+      for (const [name, failure] of failures) {
+        gateway.held = failure;
+        gateway.outcome = failure;
+        gateway.cancel = failure;
+        for (const [route, res] of [
+          ["list", await ownHeld(token)],
+          ["outcome", await ownCall(token, "kept-1")],
+          ["cancel", await cancelOwnCall(token, "kept-1")],
+        ] as const) {
+          expect(res.status, `${route}: ${name}`).toBe(503);
+          // The error and nothing beside it: no rows and no state.
+          const error = await errorOf(res);
+          expect([error.code, error.message], name).toEqual([
+            "unavailable",
+            "The gateway did not answer. Try again.",
+          ]);
+        }
+      }
+      expect(gateway.heldAsks).toHaveLength(failures.length);
+    });
+
+    it("reads one of its calls with its outcome, field by field, and holds the read open as asked", async () => {
+      const { token, session } = await started();
+      const answer = {
+        status: 201,
+        headers: { "content-type": "application/json" },
+        body: '{"refund":"re_1"}',
+        bodyEncoding: "utf8",
+        bodyKept: true,
+      };
+      keep("kept-1", session.id, {
+        state: "answered",
+        answer: { ...answer, upstream: "more" },
+      });
+      const res = await ownCall(token, "kept-1", "?wait=30");
+      expect(res.status).toBe(200);
+      const text = await res.text();
+      expect(JSON.parse(text)).toEqual({
+        id: "kept-1",
+        state: "answered",
+        method: "POST",
+        host: `${KEY_A}.example.com`,
+        path: "/v1/refunds/kept-1",
+        createdAt: "2026-01-01T00:01:00Z",
+        expiresAt: "2026-01-01T00:16:00Z",
+        approveUrl: await approvePage(session.id),
+        answer,
+        readAgain: false,
+      });
+      for (const kept of [
+        STORED,
+        "Refund a payment",
+        "rule-of-the-vault",
+        "its-name",
+        "upstream",
+      ]) {
+        expect(text, kept).not.toContain(kept);
+      }
+      // The vault and the session are the token's, and the wait is passed on.
+      expect(gateway.outcomeAsks).toEqual([
+        { id: "kept-1", vault: VAULT, session: session.id, wait: "30" },
+      ]);
+      // With no wait named, the read does not hold.
+      await ownCall(token, "kept-1");
+      expect(gateway.outcomeAsks[1]?.wait).toBe("0");
+      // A read writes no audit row.
+      expect(
+        await db.auditLog.count({
+          where: { organizationId: ORG, action: "update" },
+        }),
+      ).toBe(0);
+    });
+
+    it("carries an answer only for a call that was answered", async () => {
+      const { token, session } = await started();
+      const answer = {
+        status: 200,
+        headers: {},
+        body: "",
+        bodyEncoding: "utf8",
+        bodyKept: false,
+      };
+      for (const state of [
+        "waiting",
+        "sending",
+        "denied",
+        "expired",
+        "cancelled",
+        "command_approved",
+        "unknown",
+      ]) {
+        // Whatever the gateway sends with it.
+        gateway.kept = [];
+        keep("kept-1", session.id, { state, answer });
+        const body = await outcomeOf(await ownCall(token, "kept-1"));
+        expect([body.state, body.answer], state).toEqual([state, null]);
+      }
+    });
+
+    it("says whether the same call sent again gets the answer again, as the gateway says it", async () => {
+      const { token, session } = await started();
+      const answer = {
+        status: 200,
+        headers: {},
+        body: "listed",
+        bodyEncoding: "utf8",
+        bodyKept: true,
+      };
+      for (const readAgain of [true, false]) {
+        gateway.kept = [];
+        keep("kept-1", session.id, { state: "answered", answer, readAgain });
+        const res = await ownCall(token, "kept-1");
+        expect(res.status).toBe(200);
+        expect((await outcomeOf(res)).readAgain).toBe(readAgain);
+      }
+    });
+
+    it("an outcome that does not say whether it is read again is a failure, never a guess", async () => {
+      const { token, session } = await started();
+      keep("kept-1", session.id, { state: "answered", readAgain: undefined });
+      const res = await ownCall(token, "kept-1");
+      expect(res.status).toBe(503);
+      // The error and nothing beside it: no `readAgain` either way.
+      expect((await errorOf(res)).code).toBe("unavailable");
+    });
+
+    it("refuses a wait it does not hold for, and the gateway is not asked", async () => {
+      const { token, session } = await started();
+      keep("kept-1", session.id);
+      for (const wait of ["31", "-1", "1.5", "soon"]) {
+        const res = await ownCall(token, "kept-1", `?wait=${wait}`);
+        expect(res.status, wait).toBe(422);
+      }
+      expect(gateway.outcomeAsks).toEqual([]);
+    });
+
+    it("another session's call, and another organization's, read as no call at all", async () => {
+      const mine = await started({ name: "mine" });
+      const theirs = await started({ name: "theirs" });
+      const far = await started(
+        { vaultId: OTHER_VAULT, services: [OTHER_KEY], name: "far" },
+        personHeaders(OTHER_PERSON, OTHER_ORG),
+      );
+      keep("kept-theirs", theirs.session.id, {
+        state: "answered",
+        answer: {
+          status: 200,
+          headers: {},
+          body: STORED,
+          bodyEncoding: "utf8",
+          bodyKept: true,
+        },
+      });
+      keep("kept-far", far.session.id, { vault: OTHER_VAULT });
+
+      const notFound = async (res: Response, name: string) => {
+        expect(res.status, name).toBe(404);
+        const text = await res.text();
+        expect(errorIn(JSON.parse(text)), name).toMatchObject({
+          code: "not_found",
+          message: "No such call of this agent session.",
+        });
+        expect(text, name).not.toContain(STORED);
+      };
+      // The same answer as for a call that never was.
+      for (const id of ["kept-theirs", "kept-far", "kept-never"]) {
+        await notFound(await ownCall(mine.token, id), `read ${id}`);
+        await notFound(await cancelOwnCall(mine.token, id), `cancel ${id}`);
+      }
+      // And from the other organization, about this one's.
+      await notFound(await ownCall(far.token, "kept-theirs"), "far read");
+      await notFound(await cancelOwnCall(far.token, "kept-theirs"), "far");
+      // Every ask named the caller's own vault and session: nothing a
+      // caller sends picks another.
+      const own = { vault: VAULT, session: mine.session.id };
+      const farOwn = { vault: OTHER_VAULT, session: far.session.id };
+      expect(
+        gateway.outcomeAsks.map(({ vault, session }) => ({ vault, session })),
+      ).toEqual([own, own, own, farOwn]);
+      expect(
+        gateway.cancelAsks.map(({ vault, session }) => ({ vault, session })),
+      ).toEqual([own, own, own, farOwn]);
+      // Nothing was cancelled.
+      expect(gateway.kept.map((call) => call.state)).toEqual([
+        "answered",
+        "waiting",
+      ]);
+      // Each still reads its own.
+      expect((await ownCall(theirs.token, "kept-theirs")).status).toBe(200);
+      expect((await ownCall(far.token, "kept-far")).status).toBe(200);
+    });
+
+    it("a gateway that answers another call than the one asked for is not passed on", async () => {
+      const { token, session } = await started();
+      keep("kept-other", session.id, { state: "answered" });
+      gateway.outcome = (asked) => keptOutcome({ ...asked, id: "kept-other" });
+      const res = await ownCall(token, "kept-1");
+      expect(res.status).toBe(404);
+    });
+
+    it("cancels a waiting call of its own, again to the same answer, and leaves the record to the gateway", async () => {
+      const { token, session } = await started();
+      keep("kept-1", session.id);
+      for (const round of [1, 2]) {
+        const res = await cancelOwnCall(token, "kept-1");
+        expect(res.status, String(round)).toBe(204);
+        expect(await res.text()).toBe("");
+      }
+      expect(gateway.cancelAsks).toEqual([
+        { id: "kept-1", vault: VAULT, session: session.id },
+        { id: "kept-1", vault: VAULT, session: session.id },
+      ]);
+      expect(gateway.kept[0]?.state).toBe("cancelled");
+      // The gateway writes the cancel's audit row, before it cancels. A row
+      // from here would be a second one.
+      expect(
+        await db.auditLog.count({
+          where: { organizationId: ORG, action: "update" },
+        }),
+      ).toBe(0);
+    });
+
+    it("drops the kept answer of a read that is read again, again to the same answer, and writes no audit row", async () => {
+      const { token, session } = await started();
+      keep("kept-1", session.id, {
+        state: "answered",
+        answer: {
+          status: 200,
+          headers: {},
+          body: "listed",
+          bodyEncoding: "utf8",
+          bodyKept: true,
+        },
+        readAgain: true,
+      });
+      const auditRows = () =>
+        db.auditLog.count({ where: { organizationId: ORG } });
+      const before = await auditRows();
+      for (const round of [1, 2]) {
+        const res = await cancelOwnCall(token, "kept-1");
+        expect(res.status, String(round)).toBe(204);
+        expect(await res.text()).toBe("");
+      }
+      // It was sent and answered: it never reads as cancelled.
+      const read = await ownCall(token, "kept-1");
+      expect(await outcomeOf(read)).toMatchObject({
+        state: "answered",
+        readAgain: false,
+      });
+      // A drop changes nothing a person sees or decides: no row from here.
+      expect(await auditRows()).toBe(before);
+    });
+
+    it("does not cancel a call that is being sent or settled another way: 409", async () => {
+      const { token, session } = await started();
+      for (const state of [
+        "sending",
+        "answered",
+        "denied",
+        "expired",
+        "command_approved",
+        "unknown",
+      ]) {
+        gateway.kept = [];
+        keep("kept-1", session.id, { state });
+        const res = await cancelOwnCall(token, "kept-1");
+        expect(res.status, state).toBe(409);
+        expect((await errorOf(res)).code, state).toBe("conflict");
+        expect(gateway.kept[0]?.state, state).toBe(state);
+      }
     });
 
     it("passes on the gateway's answer field by field and nothing more", async () => {
@@ -1318,6 +1788,60 @@ describe.skipIf(!PROOF_URL)("agent session routes (real PostgreSQL)", () => {
       } finally {
         if (before === undefined) delete process.env.APP_URL;
         else process.env.APP_URL = before;
+      }
+    });
+
+    it("reads the certificates it trusts, and says which it holds", async () => {
+      const { logger } = await import("../logger.js");
+      const { agentSessionGatewayCaSchema } =
+        await import("./agent-sessions-me.js");
+      const info = vi.spyOn(logger, "info");
+      const { token, session } = await started();
+      const read = (query = "") =>
+        app.request(`/v2/agent-sessions/me/gateway-ca${query}`, {
+          headers: bearer(token),
+        });
+      /** What the reads logged for the count of sessions left behind. */
+      const reported = () =>
+        info.mock.calls.flatMap(([fields]: unknown[]) =>
+          typeof fields === "object" &&
+          fields !== null &&
+          "metric" in fields &&
+          fields.metric === "session_gateway_ca"
+            ? [fields]
+            : [],
+        );
+      try {
+        const res = await read();
+        expect(res.status).toBe(200);
+        const { pem, fingerprint } = agentSessionGatewayCaSchema.parse(
+          await res.json(),
+        );
+        // The CA, and not the bridge the gateway's list starts with.
+        expect(pem).toBe(NEW_CA);
+        expect(reported()).toEqual([
+          {
+            metric: "session_gateway_ca",
+            sessionId: session.id,
+            held: undefined,
+            current: false,
+          },
+        ]);
+
+        const older = `sha256:${"0".repeat(64)}`;
+        expect((await read(`?held=${older}`)).status).toBe(200);
+        expect(reported()[1]).toMatchObject({ held: older, current: false });
+        expect((await read(`?held=${fingerprint}`)).status).toBe(200);
+        expect(reported()[2]).toMatchObject({
+          held: fingerprint,
+          current: true,
+        });
+
+        // Only a fingerprint reaches the log.
+        expect((await read("?held=anything%0Aelse")).status).toBe(422);
+        expect(reported()).toHaveLength(3);
+      } finally {
+        info.mockRestore();
       }
     });
 
@@ -1610,7 +2134,7 @@ describe.skipIf(!PROOF_URL)("agent session routes (real PostgreSQL)", () => {
       expect((await own(String(res.json.token))).status).toBe(200);
     });
 
-    it("a device's session reads its held calls in the name of the device's person", async () => {
+    it("a device's session reads its held calls in its own name", async () => {
       const laptop = await device();
       const res = await call(bearer(laptop.token), "POST", "/agent-sessions", {
         vaultId: VAULT,
@@ -1640,15 +2164,19 @@ describe.skipIf(!PROOF_URL)("agent session routes (real PostgreSQL)", () => {
             path: "/v1/refunds/held-device",
             createdAt: "2026-01-01T00:01:00Z",
             expiresAt: "2026-01-01T00:04:00Z",
+            kept: false,
+            commandOnly: false,
+            hasCommand: false,
+            state: "waiting",
           },
         ],
         nextCursor: null,
         approveUrl: await approvePage(id),
       });
-      expect(gateway.heldAsks).toEqual([{ vault: VAULT, user: USER }]);
+      expect(gateway.heldAsks).toEqual([{ vault: VAULT, session: id }]);
     });
 
-    it("a machine's session cannot read its held calls: 409, and the gateway is not asked", async () => {
+    it("a machine's session reads, collects and cancels its own calls, with no person to ask in", async () => {
       const identity = await vaultIdentity();
       const res = await call(
         bearer(identity.token),
@@ -1658,26 +2186,28 @@ describe.skipIf(!PROOF_URL)("agent session routes (real PostgreSQL)", () => {
       );
       expect(res.status).toBe(201);
       const token = String(res.json.token);
+      const id = String(res.json.id);
       gateway.held = () =>
         Response.json({
           requests: [
-            heldRow("held-machine", 1, { id: String(res.json.id), name: "m" }),
+            { ...heldRow("kept-machine", 1, { id, name: "m" }), kept: true },
           ],
         });
+      keep("kept-machine", id);
       const held = await ownHeld(token);
-      expect(held.status).toBe(409);
-      const body = (await held.json()) as {
-        data?: unknown;
-        error: { code: string; message: string };
-      };
-      expect(body.data).toBeUndefined();
-      expect([body.error.code, body.error.message]).toEqual([
-        "conflict",
-        "A machine started this agent session: the calls it has waiting cannot be read with its token.",
+      expect(held.status).toBe(200);
+      expect((await heldOf(held)).data).toMatchObject([
+        { id: "kept-machine", kept: true, state: "waiting" },
       ]);
-      expect(gateway.heldAsks).toEqual([]);
-      // The session itself still works.
-      expect((await own(token)).status).toBe(200);
+      const read = await ownCall(token, "kept-machine");
+      expect(read.status).toBe(200);
+      expect((await outcomeOf(read)).state).toBe("waiting");
+      expect((await cancelOwnCall(token, "kept-machine")).status).toBe(204);
+      // Every door was asked in the session's name.
+      const asked = { vault: VAULT, session: id };
+      expect(gateway.heldAsks).toEqual([asked]);
+      expect(gateway.outcomeAsks).toMatchObject([asked]);
+      expect(gateway.cancelAsks).toMatchObject([asked]);
     });
 
     it("a vault's identity may name its own vault and no other: any other is not found", async () => {
@@ -1894,6 +2424,7 @@ describe.skipIf(!PROOF_URL)("agent session routes (real PostgreSQL)", () => {
         person: `${USER}@example.com`,
         keyName: null,
         yourKey: null,
+        mcpApp: null,
         identity: {
           id: laptop.id,
           name: "laptop",

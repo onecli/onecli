@@ -1,8 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { tavily } from "./tavily";
 import { tavilyPermissions } from "./app-permissions/tavily";
-import { hostPatternsOf, methodsOf } from "./app-permissions/types";
-import { hostMatches, pathMatches } from "../lib/path-match";
+import { catalogToolsFor } from "../testing/catalog-tools";
 
 const resolveMetadata =
   tavily.connectionMethod.type === "api_key"
@@ -53,20 +52,7 @@ describe("tavily resolveMetadata", () => {
 // research poll is its own read (one segment, never deeper), the one write is
 // feedback, and the MCP server is reached only by its own tool, on its own
 // path of the MCP host, never on that host's OAuth endpoints.
-const toolsFor = (method: string, host: string, path: string) =>
-  tavilyPermissions.groups
-    .flatMap((g) => g.tools)
-    .filter((t) => {
-      const methods = methodsOf(t);
-      return (
-        (methods.length === 0 || methods.includes(method)) &&
-        hostPatternsOf(t).some((h) => hostMatches(host, h)) &&
-        [t.pathPattern, ...(t.aliasPatterns ?? [])].some((p) =>
-          pathMatches(path, p),
-        )
-      );
-    })
-    .map((t) => t.id);
+const toolsFor = catalogToolsFor(tavilyPermissions);
 
 describe("tavily permission catalog", () => {
   const API = "api.tavily.com";

@@ -477,7 +477,9 @@ export interface OpenaiOAuthJson {
 
 export interface OpenaiSecretMetadata {
   authMode: OpenaiAuthMode;
-  accountId?: string;
+  /** A sign-in's ChatGPT account and plan, null when it did not say. */
+  accountId?: string | null;
+  planType?: string | null;
 }
 
 export const parseOpenaiOAuthJson = (value: string): OpenaiOAuthJson | null => {

@@ -2772,6 +2772,53 @@ static APP_PROVIDERS: &[AppProvider] = &[
         finalizer: None,
         body_transform: None,
     },
+    // Context.dev (docs.context.dev, Authentication) with one API key as a
+    // Bearer: every path of the REST API host and of the reader and search
+    // shortcuts (r. and s.context.dev, URL shortcuts), and only the MCP
+    // server's path on mcp.context.dev, which also serves Context.dev's own
+    // OAuth endpoints (/authorize, /token, /register) that must never carry
+    // the key.
+    AppProvider {
+        provider: "context-dev",
+        display_name: "Context.dev",
+        host_rules: &[
+            HostRule {
+                pattern: HostPattern::Exact("api.context.dev"),
+                path_prefix: None,
+                strategy: AuthStrategy::Bearer,
+                intercept: false,
+                credential_host_field: None,
+            },
+            HostRule {
+                pattern: HostPattern::Exact("r.context.dev"),
+                path_prefix: None,
+                strategy: AuthStrategy::Bearer,
+                intercept: false,
+                credential_host_field: None,
+            },
+            HostRule {
+                pattern: HostPattern::Exact("s.context.dev"),
+                path_prefix: None,
+                strategy: AuthStrategy::Bearer,
+                intercept: false,
+                credential_host_field: None,
+            },
+            HostRule {
+                pattern: HostPattern::Exact("mcp.context.dev"),
+                path_prefix: Some("/mcp/"),
+                strategy: AuthStrategy::Bearer,
+                intercept: false,
+                credential_host_field: None,
+            },
+        ],
+        refresh: None,
+        metadata_headers: &[],
+        credential_headers: &[],
+        credential_params: &[],
+        host_rewrite: None,
+        finalizer: None,
+        body_transform: None,
+    },
     // Tavily (docs.tavily.com, Headers & Authentication) with one API key as a
     // Bearer: every path of the REST API host, and only the MCP server's path
     // on mcp.tavily.com, which also serves Tavily's own OAuth endpoints
@@ -7640,6 +7687,63 @@ Some("https://test.salesforce.com/services/oauth2/token")
             "api.fireflies.ai",
             "/mcp"
         ));
+    }
+
+    // ── Context.dev ────────────────────────────────────────────────────
+    #[test]
+    fn context_dev_injects_on_its_api_hosts_and_the_mcp_path_only() {
+        assert!(refresh_config("context-dev").is_none());
+        // Every path of the API and shortcut hosts, only the MCP path of the
+        // MCP host.
+        for (host, pattern) in [
+            ("api.context.dev", "*"),
+            ("r.context.dev", "*"),
+            ("s.context.dev", "*"),
+            ("mcp.context.dev", "/mcp/*"),
+        ] {
+            assert_eq!(providers_for_host(host), vec!["context-dev"], "{host}");
+            assert_eq!(
+                build_app_injection_rules("context-dev", host, "ctxt_secret_tok"),
+                vec![(
+                    pattern.to_string(),
+                    vec![Injection::SetHeader {
+                        name: "authorization".to_string(),
+                        value: "Bearer ctxt_secret_tok".to_string().into(),
+                    }]
+                )],
+                "{host}"
+            );
+        }
+        for path in ["/mcp", "/mcp/"] {
+            assert!(
+                provider_matches_host_and_path("context-dev", "mcp.context.dev", path),
+                "{path}"
+            );
+        }
+        // Context.dev's OAuth server on the same host never carries the key.
+        for path in [
+            "/",
+            "/authorize",
+            "/token",
+            "/register",
+            "/.well-known/oauth-authorization-server",
+            "/mcpx",
+        ] {
+            assert!(
+                !provider_matches_host_and_path("context-dev", "mcp.context.dev", path),
+                "{path}"
+            );
+        }
+        // The dashboard, the docs, the marketing site, and lookalikes get nothing.
+        for host in [
+            "www.context.dev",
+            "docs.context.dev",
+            "context.dev",
+            "api.context.dev.evil.example",
+            "evilapi.context.dev",
+        ] {
+            assert!(providers_for_host(host).is_empty(), "{host}");
+        }
     }
 
     // ── Tavily ─────────────────────────────────────────────────────────

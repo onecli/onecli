@@ -13,13 +13,12 @@ import assert from "node:assert/strict";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { readApiSurfacePrefixes } from "./lib/api-surface.mjs";
+import { readApiPaths } from "./lib/api-surface.mjs";
 
 const REPO = fileURLToPath(new URL("..", import.meta.url));
 const read = (rel) => readFileSync(join(REPO, rel), "utf8");
 
 const DOC = read("docs/self-hosting.md");
-const API_SERVER = read("apps/api-server/src/app.ts");
 
 const fence = (lang) => {
   const match = DOC.match(new RegExp("```" + lang + "\\n([\\s\\S]*?)\\n```"));
@@ -51,8 +50,7 @@ const WEB_AUTH_PAGES = collectPages(
 );
 
 // ── Caddy ────────────────────────────────────────────────────────────────
-// A minimal model of the doc's Caddyfile: the dashboard matcher's paths and
-// methods, plus which upstream each `handle`/`handle_path` block sends to.
+// The dashboard matcher's paths and methods in the doc's Caddyfile.
 
 const caddyMatcher = CADDY.match(/@dashboard_auth\s*\{([\s\S]*?)\n\s*\}/);
 const caddyPaths =
@@ -71,15 +69,6 @@ const caddyPathMatches = (pattern, path) =>
   pattern.endsWith("*")
     ? path.startsWith(pattern.slice(0, -1))
     : path === pattern;
-
-const caddyUpstream = (prefix, caddy = CADDY) => {
-  const block = caddy.match(
-    new RegExp(
-      `handle(?:_path)?\\s+${prefix.replace(/[/*]/g, "\\$&")}\\s*\\{\\s*reverse_proxy\\s+127\\.0\\.0\\.1:(\\d+)`,
-    ),
-  );
-  return block ? Number(block[1]) : undefined;
-};
 
 test("caddy: the dashboard matcher covers exactly the dashboard's /auth pages", () => {
   assert.ok(caddyMatcher, "the Caddy example lost its @dashboard_auth matcher");
@@ -190,40 +179,86 @@ test("nginx: X-Forwarded-For is overwritten, never appended", () => {
 });
 
 // ── both ────────────────────────────────────────────────────────────────
-// Every outer-root surface the api-server mounts must be routed to it.
+// Every path the api-server serves at its root must be routed to it, and
+// nothing else. Each config is read as the router it is: which upstream a
+// path reaches.
 
-const apiMounts = () => {
-  // Each API version prefix (`API_SURFACE_PREFIXES`, what createApiApp mounts).
-  const mounts = new Set(readApiSurfacePrefixes(REPO));
-  for (const m of API_SERVER.matchAll(/app\.route\("(\/[^"]+)"/g))
-    mounts.add(m[1]);
-  if (/BETTER_AUTH_BASE_PATH\}\/\*/.test(API_SERVER)) mounts.add("/auth");
-  mounts.delete("/");
-  return [...mounts];
+const API_PATHS = readApiPaths(REPO);
+
+// Caddy: `handle` blocks are tried in the order written. A matcher is a
+// named `@name { path ... }` set, one path, or absent (everything).
+const caddyPort = (caddy, path) => {
+  const named = new Map(
+    [...caddy.matchAll(/@(\w+)\s*\{\s*path\s+([^\n]+)\n\s*\}/g)].map((m) => [
+      `@${m[1]}`,
+      m[2].trim().split(/\s+/),
+    ]),
+  );
+  for (const [, matcher, port] of caddy.matchAll(
+    /handle(?:_path)?(?: (\S+))? \{\s*reverse_proxy\s+127\.0\.0\.1:(\d+)/g,
+  )) {
+    const patterns = matcher ? (named.get(matcher) ?? [matcher]) : ["*"];
+    if (patterns.some((pattern) => caddyPathMatches(pattern, path)))
+      return Number(port);
+  }
+  return undefined;
 };
 
-// The mounts a pair of configs fails to send to the api, as messages.
-const unroutedMounts = (caddy, nginx, mounts) => {
+// nginx: an exact location wins, then a regex one, then the longest prefix.
+const nginxPort = (nginx, path) => {
+  const locations = [
+    ...nginx.matchAll(
+      /location (= |~ )?(\S+) \{[^}]*?proxy_pass http:\/\/127\.0\.0\.1:(\d+)/g,
+    ),
+  ].map(([, kind, pattern, port]) => ({ kind, pattern, port: Number(port) }));
+  const prefixes = locations
+    .filter((l) => !l.kind && path.startsWith(l.pattern))
+    .sort((a, b) => b.pattern.length - a.pattern.length);
+  return (
+    locations.find((l) => l.kind === "= " && l.pattern === path) ??
+    locations.find(
+      (l) => l.kind === "~ " && new RegExp(l.pattern).test(path),
+    ) ??
+    prefixes[0]
+  )?.port;
+};
+
+// The api's paths a pair of configs fails to send to the api, as messages.
+const unrouted = (caddy, nginx) => {
+  const paths = [
+    ...API_PATHS.prefixes.map((prefix) => `${prefix}/x`),
+    ...API_PATHS.bareEndpoints,
+    ...API_PATHS.exactPaths,
+  ];
   const missing = [];
-  for (const mount of mounts) {
-    if (caddyUpstream(`${mount}/*`, caddy) !== API)
-      missing.push(`Caddy does not route ${mount}/* to the api`);
-    const nginxRoute = new RegExp(
-      `location ${mount.replace(/\//g, "\\/")}\\/ \\{ proxy_pass http://127\\.0\\.0\\.1:${API};`,
-    );
-    if (!nginxRoute.test(nginx))
-      missing.push(`nginx does not route ${mount}/ to the api`);
+  for (const path of paths) {
+    if (caddyPort(caddy, path) !== API)
+      missing.push(`Caddy does not route ${path} to the api`);
+    if (nginxPort(nginx, path) !== API)
+      missing.push(`nginx does not route ${path} to the api`);
   }
   return missing;
 };
 
-test("both configs route every api-server mount to the api", () => {
-  const mounts = apiMounts();
-  // Positive controls: the better-auth surface and both API versions.
-  for (const expected of ["/auth", "/v1", "/v2"]) {
-    assert.ok(mounts.includes(expected), `expected the ${expected} mount`);
-  }
-  assert.deepEqual(unroutedMounts(CADDY, NGINX, mounts), []);
+test("both configs route every path of the api-server to the api", () => {
+  // Positive controls: the sign-in surface, both API versions, MCP, and the
+  // files an agent or a chat app reads before it has a credential.
+  for (const expected of ["/auth", "/v1", "/v2", "/mcp"])
+    assert.ok(
+      API_PATHS.prefixes.includes(expected),
+      `expected the ${expected} prefix`,
+    );
+  for (const expected of [
+    "/auth.md",
+    "/.well-known/oauth-authorization-server",
+  ])
+    assert.ok(API_PATHS.exactPaths.includes(expected), `expected ${expected}`);
+  for (const expected of ["/mcp", "/.well-known/oauth-protected-resource"])
+    assert.ok(
+      API_PATHS.bareEndpoints.includes(expected),
+      `expected ${expected} to be an endpoint itself`,
+    );
+  assert.deepEqual(unrouted(CADDY, NGINX), []);
 });
 
 test("positive control: a config without /v2 fails the route check", () => {
@@ -234,81 +269,63 @@ test("positive control: a config without /v2 fails the route check", () => {
   const nginx = NGINX.replace(/\n\s*location \/v2\/ \{[^\n]*\}/, "");
   assert.notEqual(caddy, CADDY);
   assert.notEqual(nginx, NGINX);
-  assert.deepEqual(unroutedMounts(caddy, NGINX, apiMounts()), [
-    "Caddy does not route /v2/* to the api",
+  assert.deepEqual(unrouted(caddy, NGINX), [
+    "Caddy does not route /v2/x to the api",
   ]);
-  assert.deepEqual(unroutedMounts(CADDY, nginx, apiMounts()), [
-    "nginx does not route /v2/ to the api",
+  assert.deepEqual(unrouted(CADDY, nginx), [
+    "nginx does not route /v2/x to the api",
   ]);
 });
 
-// ── the api's files at the root, for agents ──────────────────────────────
-// The api serves files at its root for an agent with no credential
-// (routes/agent-discovery.ts): auth.md, which the sign-in pages link, and
-// the protected resource metadata every 401 names. They sit outside every
-// mount above, so in proxy mode they reach the dashboard (a 404) unless
-// both configs send each exact path to the api.
-
-const DISCOVERY_ROUTES = read("packages/api/src/routes/agent-discovery.ts");
-const DISCOVERY_LIB = read("packages/api/src/lib/agent-auth-discovery.ts");
-
-const apiRootFiles = () =>
-  [...DISCOVERY_ROUTES.matchAll(/app\.get\(\s*(\w+)/g)].map(([, name]) => {
-    const path = DISCOVERY_LIB.match(
-      new RegExp(`export const ${name} =\\s*"([^"]+)"`),
-    )?.[1];
-    assert.ok(
-      path,
-      `${name} is not a path constant in agent-auth-discovery.ts`,
-    );
-    return path;
-  });
-
-const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
-
-// The root files a pair of configs fails to send to the api, as messages.
-const unroutedRootFiles = (caddy, nginx, files) => {
-  const matcher = caddy.match(/@api_files\s*\{([\s\S]*?)\n\s*\}/);
-  const paths =
-    matcher?.[1]
-      .match(/^\s*path\s+(.+)$/m)?.[1]
-      .trim()
-      .split(/\s+/) ?? [];
-  const upstream = Number(
-    caddy.match(
-      /handle @api_files\s*\{\s*reverse_proxy\s+127\.0\.0\.1:(\d+)/,
-    )?.[1],
-  );
-  const missing = [];
-  for (const file of files) {
-    if (!paths.includes(file) || upstream !== API)
-      missing.push(`Caddy does not route ${file} to the api`);
-    const nginxRoute = new RegExp(
-      `location = ${escapeRe(file)} \\{ proxy_pass http://127\\.0\\.0\\.1:${API};`,
-    );
-    if (!nginxRoute.test(nginx))
-      missing.push(`nginx does not route ${file} to the api`);
-  }
-  return missing;
-};
-
-test("both configs route the api's root files for agents to the api", () => {
-  const files = apiRootFiles();
-  // Positive control: the route file still declares both.
-  for (const expected of ["/auth.md", "/.well-known/oauth-protected-resource"])
-    assert.ok(files.includes(expected), `expected the ${expected} file`);
-  assert.deepEqual(unroutedRootFiles(CADDY, NGINX, files), []);
-});
-
-test("positive control: a config without /auth.md fails the root-file check", () => {
+// The api's single paths sit outside every prefix, so in proxy mode they
+// reach the dashboard (a 404) unless both configs name each one.
+test("positive control: a config without /auth.md fails the route check", () => {
   const caddy = CADDY.replace(" /auth.md ", " ");
   const nginx = NGINX.replace(/\n\s*location = \/auth\.md \{[^\n]*\}/, "");
   assert.notEqual(caddy, CADDY);
   assert.notEqual(nginx, NGINX);
-  assert.deepEqual(unroutedRootFiles(caddy, NGINX, apiRootFiles()), [
+  assert.deepEqual(unrouted(caddy, NGINX), [
     "Caddy does not route /auth.md to the api",
   ]);
-  assert.deepEqual(unroutedRootFiles(CADDY, nginx, apiRootFiles()), [
+  assert.deepEqual(unrouted(CADDY, nginx), [
     "nginx does not route /auth.md to the api",
   ]);
+});
+
+test("positive control: a config that sends only /mcp/ misses the endpoint itself", () => {
+  const caddy = CADDY.replace(" /mcp ", " ");
+  const nginx = NGINX.replace(/\n\s*location = \/mcp \{[^\n]*\}/, "");
+  assert.notEqual(caddy, CADDY);
+  assert.notEqual(nginx, NGINX);
+  assert.deepEqual(unrouted(caddy, NGINX), [
+    "Caddy does not route /mcp to the api",
+  ]);
+  assert.deepEqual(unrouted(CADDY, nginx), [
+    "nginx does not route /mcp to the api",
+  ]);
+});
+
+test("both configs keep the dashboard's pages on the dashboard", () => {
+  // /authorize is where a person approves a chat app. It starts with the
+  // letters of /auth, which the api serves.
+  for (const page of [
+    "/",
+    "/authorize/request-1",
+    "/mcp-apps",
+    ...WEB_AUTH_PAGES,
+  ]) {
+    assert.equal(caddyPort(CADDY, page), WEB, `Caddy: ${page}`);
+    assert.equal(nginxPort(NGINX, page), WEB, `nginx: ${page}`);
+  }
+});
+
+test("nginx: an MCP answer is passed on as it comes", () => {
+  // A tool call that waits for a person answers as a stream. Buffered, the
+  // chat app sees nothing until it ends.
+  for (const location of ["= /mcp", "/mcp/"])
+    assert.match(
+      NGINX,
+      new RegExp(`location ${location} \\{[^}]*proxy_buffering off;`),
+      `location ${location}`,
+    );
 });

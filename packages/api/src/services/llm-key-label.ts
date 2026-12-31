@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { cleanLabel } from "../lib/clean-label";
 import { jwtPayloadOf } from "../lib/jwt-payload";
 import { logger } from "../lib/logger";
 import {
@@ -37,20 +38,6 @@ const ANTHROPIC = {
 
 const profileSchema = z.object({ account: z.object({ email: z.string() }) });
 const organizationSchema = z.object({ name: z.string() });
-
-/**
- * A provider's word as a name can hold it: a run of spaces, control or
- * format characters reads as one space, then it is cut to fit. Null when
- * nothing is left.
- */
-export const cleanLabel = (text: string): string | null => {
-  const clean = text
-    .replace(/[\s\p{Cc}\p{Cf}]+/gu, " ")
-    .trim()
-    .slice(0, MAX_LABEL_LENGTH)
-    .trimEnd();
-  return clean || null;
-};
 
 /** Anthropic's answer at `url`, read as `schema`, or null. */
 const askAnthropic = async <T>(
@@ -121,5 +108,5 @@ export const llmKeyLabel = async (
   const key = value.trim();
   const label =
     provider === "anthropic" ? await anthropicLabel(key) : openaiLabel(key);
-  return label === null ? null : cleanLabel(label);
+  return label === null ? null : cleanLabel(label, MAX_LABEL_LENGTH);
 };

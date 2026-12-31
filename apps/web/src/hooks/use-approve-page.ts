@@ -34,8 +34,18 @@ import { isNotOver } from "@/lib/screens/sessions/session-words";
 /** How often the page looks for a request, while its tab shows. */
 const APPROVE_REFETCH_MS = 3_000;
 
-/** The one answer this page gives: it changes no permission. */
-export type ApproveDecision = Extract<V2ApprovalDecision, "approve" | "deny">;
+/** The answers this page gives: none of them changes a permission. */
+export type ApproveDecision = Extract<
+  V2ApprovalDecision,
+  "approve" | "deny" | "approve_command"
+>;
+
+/** What of a request says how an answer to it ends, as it stood on the
+ *  card the person answered. */
+export type AnsweredCard = Pick<
+  V2Approval,
+  "kept" | "command" | "commandReadsOnly" | "commandOnly"
+>;
 
 /** How long the session's answer counts as fresh. The lookup has just
  *  read it, so the page does not ask for it a second time on opening. */
@@ -155,17 +165,24 @@ export const useSessionWaiting = (target: ApproveLinkTarget) => {
 };
 
 /**
- * Approves or denies one waiting request, in the vault's organization.
+ * Approves or denies one waiting request, or approves the command it came
+ * from, in the vault's organization.
  * What waits is read again whatever the answer was: a refused answer often
  * means the request is gone. The organization's own lists of approvals
  * and Activity are marked old too, as the dashboard's answer marks them,
  * so its bell and Activity, opened from here, say what came of it.
  * `onAnswered` is told of an answer that went through, here and not at
  * the call: it is heard even when the card that sent it is gone by then.
+ * It is given the card as it stood at the click (`card`), since the list
+ * can let go of the request before the answer's own reply lands.
  */
 export const useAnswerRequest = (
   target: ApproveLinkTarget,
-  onAnswered: (approvalId: string, decision: ApproveDecision) => void,
+  onAnswered: (
+    approvalId: string,
+    decision: ApproveDecision,
+    card: AnsweredCard,
+  ) => void,
 ) => {
   const queryKeys = useQueryKeys();
   const queryClient = useQueryClient();
@@ -176,9 +193,11 @@ export const useAnswerRequest = (
     }: {
       approval: Pick<V2Approval, "id" | "vaultId">;
       decision: ApproveDecision;
+      /** The request as the person saw it when they answered. */
+      card: AnsweredCard;
     }) => decide(approval, decision, target.orgId),
-    onSuccess: (_answer, { approval, decision }) =>
-      onAnswered(approval.id, decision),
+    onSuccess: (_answer, { approval, decision, card }) =>
+      onAnswered(approval.id, decision, card),
     // A refusal may mean the session is over: its state is read again.
     onError: () =>
       queryClient.invalidateQueries({

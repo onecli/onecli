@@ -82,6 +82,11 @@ export interface SessionUser {
    * identity trust must scan this array. Empty/unset for native sign-ins.
    */
   identityProviders?: string[];
+  /**
+   * When the person signed in (an ID token's `auth_time`). Unset when the
+   * provider does not know.
+   */
+  authenticatedAt?: Date | null;
 }
 
 export interface SessionProvider {

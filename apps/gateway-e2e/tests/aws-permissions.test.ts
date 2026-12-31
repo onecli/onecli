@@ -79,7 +79,12 @@ describe("aws per-tool permissions (wire-level refusals)", () => {
       });
 
       expect(res.status).toBe(403);
-      expect(res.json()).toMatchObject({ error: "blocked_by_policy" });
+      // An `Action` in the query is the query protocol, so the refusal is in
+      // the XML its clients read. The header names the code in every shape.
+      expect(res.header("x-onecli-error")).toBe("blocked_by_policy");
+      expect(res.body).toContain(
+        "<ErrorResponse><Error><Type>Sender</Type><Code>blocked_by_policy</Code><Message>",
+      );
     },
   );
 
@@ -111,7 +116,7 @@ describe("aws per-tool permissions (wire-level refusals)", () => {
         token: cx.ids.sessionToken,
       }).then(
         (res) => {
-          if (isLookupTimeout(res.status, res.body)) return "lookup timed out";
+          if (isLookupTimeout(res)) return "lookup timed out";
           return res.status === 502 &&
             res.body.includes('"upstream_unreachable"')
             ? "unreachable"
@@ -150,10 +155,12 @@ describe("aws per-tool permissions (wire-level refusals)", () => {
       });
 
       expect(res.status).toBe(403);
-      expect(res.json()).toMatchObject({
-        error: "blocked_by_policy",
-        rule_name: "Permission",
-      });
+      // The query protocol's XML carries the code and the words only, so
+      // the rule's name is not in it.
+      expect(res.header("x-onecli-error")).toBe("blocked_by_policy");
+      expect(res.body).toContain(
+        "<ErrorResponse><Error><Type>Sender</Type><Code>blocked_by_policy</Code><Message>",
+      );
     },
   );
 });

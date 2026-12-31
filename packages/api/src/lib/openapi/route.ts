@@ -30,6 +30,7 @@ import { recordRequestOrg } from "../request-log";
 import { ServiceError } from "../../services/errors";
 import type { ApiEnv } from "../../types";
 import {
+  DOCS_INDEX,
   ERROR_STATUS,
   SERVICE_ERROR_CODES,
   errorBody,
@@ -752,10 +753,15 @@ export const v2ErrorHandler: ErrorHandler = (err, c) => {
 };
 
 export const v2NotFound = (c: Context) =>
-  errorResponse(
-    c,
-    "not_found",
-    `No route for ${c.req.method} ${new URL(c.req.url).pathname}.`,
+  c.json(
+    errorBody(
+      c,
+      "not_found",
+      `No route for ${c.req.method} ${new URL(c.req.url).pathname}. Start at ${DOCS_INDEX}.`,
+      [],
+      DOCS_INDEX,
+    ),
+    ERROR_STATUS.not_found,
   );
 
 /** A `/v2` router: our default hook, error handler and 404 already set. */

@@ -75,7 +75,8 @@ pub enum Pass {
 /// `body` is the request's whole body, when the gateway read it whole.
 /// `origin` is the server the request goes to, as
 /// `crate::git_answer::remote_url` gives it (`https://github.com/`).
-/// `service` is the credential it goes out with, as [`service_of`] names it.
+/// `service` is the credential it goes out with, as [`crate::kept::service_of`]
+/// names it.
 #[allow(clippy::too_many_arguments)]
 pub async fn pass(
     cache: &dyn CacheStore,
@@ -126,22 +127,6 @@ pub async fn grant_read(
     }
 }
 
-/// The credential a git request goes out with, as a grant names it: the
-/// app connection the rules chose for it and the keys it carries (in one
-/// order), the two things a rule matches a service on. Two GitHub services
-/// of one session never share a grant, so approving a clone with one never
-/// lets the other read.
-pub fn service_of(winning_connection_id: Option<&str>, injected_secret_ids: &[String]) -> String {
-    let mut keys: Vec<&str> = injected_secret_ids.iter().map(String::as_str).collect();
-    keys.sort_unstable();
-    keys.dedup();
-    format!(
-        "connection={}/keys={}",
-        winning_connection_id.unwrap_or(""),
-        keys.join(","),
-    )
-}
-
 /// The body of git's push probe: an empty command list.
 const PUSH_PROBE: &[u8] = FLUSH_PKT;
 
@@ -157,6 +142,13 @@ pub fn reads_body(method: &str, path: &str, content_length: Option<u64>) -> bool
     }
     content_length == u64::try_from(PUSH_PROBE.len()).ok()
         && smart_http(method, path).is_some_and(|g| g.service == PackService::ReceivePack)
+}
+
+/// Whether a request is one of a clone's or a fetch's: it only reads,
+/// though git sends most of them as a `POST`. `body` is as for [`pass`].
+#[must_use]
+pub fn reads(method: &str, path: &str, body: Option<&[u8]>) -> bool {
+    read_repo(method, path, body).is_some()
 }
 
 /// The repository a clone or fetch request reads, if the request is one
@@ -180,7 +172,7 @@ fn read_repo<'a>(method: &str, path: &'a str, body: Option<&[u8]>) -> Option<&'a
 }
 
 /// The grant's key: one session's reads of one repository on one server,
-/// with one service ([`service_of`]). The server is its scheme, host and
+/// with one service ([`crate::kept::service_of`]). The server is its scheme, host and
 /// port, so two servers on one host never share a grant, and it compares
 /// without case. The repository keeps its case: a server may hold `App`
 /// and `app` as two repositories, so one spelling's approval never reads
@@ -207,6 +199,7 @@ fn grant_key(ctx: &ProxyContext, origin: &str, service: &str, repo: &str) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kept::service_of;
 
     const HOST: &str = "https://github.com/";
     /// The service a test's requests go out with.
@@ -414,24 +407,6 @@ mod tests {
         assert_eq!(
             read_with(SVC.to_string()).await.as_deref(),
             Some("granted ap-1")
-        );
-    }
-
-    #[test]
-    fn a_service_is_its_connection_and_its_keys_in_one_order() {
-        assert_eq!(service_of(Some("gh-personal"), &[]), SVC);
-        assert_eq!(
-            service_of(None, &["k2".into(), "k1".into(), "k2".into()]),
-            service_of(None, &["k1".into(), "k2".into()])
-        );
-        assert_ne!(service_of(None, &["k1".into()]), service_of(None, &[]));
-        assert_ne!(
-            service_of(Some("c1"), &["k1".into()]),
-            service_of(Some("c1"), &[])
-        );
-        assert_ne!(
-            service_of(None, &["c1".into()]),
-            service_of(Some("c1"), &[])
         );
     }
 

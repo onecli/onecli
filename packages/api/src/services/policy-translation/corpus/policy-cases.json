@@ -5444,5 +5444,2666 @@
       "action": "allow",
       "requireApproval": true
     }
+  },
+  {
+    "name": "path spelling: a trailing slash does not get past a tool at never",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 0,
+        "isDefault": false,
+        "source": "permission",
+        "name": "refunds: never",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c-stripe",
+            "provider": "stripe",
+            "tools": ["create_refund"]
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 1,
+        "isDefault": false,
+        "source": "permission",
+        "name": "stripe: allow",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c-stripe",
+            "provider": "stripe",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.stripe.com",
+      "path": "/v1/refunds/",
+      "method": "POST",
+      "profileId": "profile-1",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "winningConnectionId": "c-stripe"
+    },
+    "expected": {
+      "action": "block"
+    }
+  },
+  {
+    "name": "path spelling: capitals does not get past a tool at never",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 0,
+        "isDefault": false,
+        "source": "permission",
+        "name": "refunds: never",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c-stripe",
+            "provider": "stripe",
+            "tools": ["create_refund"]
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 1,
+        "isDefault": false,
+        "source": "permission",
+        "name": "stripe: allow",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c-stripe",
+            "provider": "stripe",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.stripe.com",
+      "path": "/v1/Refunds",
+      "method": "POST",
+      "profileId": "profile-1",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "winningConnectionId": "c-stripe"
+    },
+    "expected": {
+      "action": "block"
+    }
+  },
+  {
+    "name": "path spelling: a doubled slash does not get past a tool at never",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 0,
+        "isDefault": false,
+        "source": "permission",
+        "name": "refunds: never",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c-stripe",
+            "provider": "stripe",
+            "tools": ["create_refund"]
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 1,
+        "isDefault": false,
+        "source": "permission",
+        "name": "stripe: allow",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c-stripe",
+            "provider": "stripe",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.stripe.com",
+      "path": "/v1//refunds",
+      "method": "POST",
+      "profileId": "profile-1",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "winningConnectionId": "c-stripe"
+    },
+    "expected": {
+      "action": "block"
+    }
+  },
+  {
+    "name": "path spelling: an encoded slash does not get past a tool at never",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 0,
+        "isDefault": false,
+        "source": "permission",
+        "name": "refunds: never",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c-stripe",
+            "provider": "stripe",
+            "tools": ["create_refund"]
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 1,
+        "isDefault": false,
+        "source": "permission",
+        "name": "stripe: allow",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c-stripe",
+            "provider": "stripe",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.stripe.com",
+      "path": "/v1%2Frefunds",
+      "method": "POST",
+      "profileId": "profile-1",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "winningConnectionId": "c-stripe"
+    },
+    "expected": {
+      "action": "block"
+    }
+  },
+  {
+    "name": "path spelling: a tool at ask still asks",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 0,
+        "isDefault": false,
+        "source": "permission",
+        "name": "refunds: ask",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c-stripe",
+            "provider": "stripe",
+            "tools": ["create_refund"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 1,
+        "isDefault": false,
+        "source": "permission",
+        "name": "stripe: allow",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c-stripe",
+            "provider": "stripe",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.stripe.com",
+      "path": "/v1/refunds/",
+      "method": "POST",
+      "profileId": "profile-1",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "winningConnectionId": "c-stripe"
+    },
+    "expected": {
+      "action": "allow",
+      "requireApproval": true
+    }
+  },
+  {
+    "name": "path spelling: a limited tool is still counted",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 0,
+        "isDefault": false,
+        "source": "permission",
+        "name": "refunds: limited",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c-stripe",
+            "provider": "stripe",
+            "tools": ["create_refund"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": 5,
+        "rateLimitWindow": "minute",
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 1,
+        "isDefault": false,
+        "source": "permission",
+        "name": "stripe: allow",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c-stripe",
+            "provider": "stripe",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.stripe.com",
+      "path": "/v1/refunds/",
+      "method": "POST",
+      "profileId": "profile-1",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "winningConnectionId": "c-stripe"
+    },
+    "expected": {
+      "action": "allow",
+      "rateLimit": 5,
+      "rateLimitWindow": "minute"
+    }
+  },
+  {
+    "name": "path spelling: a tool at allow opens only its exact path",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 0,
+        "isDefault": false,
+        "source": "permission",
+        "name": "refunds: allow",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c-stripe",
+            "provider": "stripe",
+            "tools": ["create_refund"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 1,
+        "isDefault": false,
+        "source": "permission",
+        "name": "stripe: never",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c-stripe",
+            "provider": "stripe",
+            "tools": []
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.stripe.com",
+      "path": "/v1/refunds/",
+      "method": "POST",
+      "profileId": "profile-1",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "winningConnectionId": "c-stripe"
+    },
+    "expected": {
+      "action": "block"
+    }
+  },
+  {
+    "name": "path spelling: a custom block covers the other spellings of its path",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 0,
+        "isDefault": false,
+        "source": "custom",
+        "name": "admin",
+        "identities": [],
+        "targets": [
+          {
+            "kind": "network",
+            "hostPattern": "api.example.com",
+            "pathPattern": "/admin",
+            "method": null
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.example.com",
+      "path": "/Admin/",
+      "method": "GET",
+      "profileId": "profile-1",
+      "hasInjections": false,
+      "isLlmHost": false
+    },
+    "expected": {
+      "action": "block"
+    }
+  },
+  {
+    "name": "permission split: reads at ask hold an unlisted GET",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission get_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["get_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 11,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission delete_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["delete_record"]
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 12,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission create_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["create_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 13,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other reads",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": [],
+            "method": "GET,HEAD"
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 14,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other writes",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.attio.com",
+      "path": "/v2/meetings",
+      "method": "GET",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": [],
+      "winningConnectionId": "c1"
+    },
+    "expected": {
+      "action": "allow",
+      "requireApproval": true
+    }
+  },
+  {
+    "name": "permission split: reads at ask hold an unlisted HEAD, in any letter case",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission get_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["get_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 11,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission delete_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["delete_record"]
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 12,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission create_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["create_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 13,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other reads",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": [],
+            "method": "GET,HEAD"
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 14,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other writes",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.attio.com",
+      "path": "/v2/meetings",
+      "method": "head",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": [],
+      "winningConnectionId": "c1"
+    },
+    "expected": {
+      "action": "allow",
+      "requireApproval": true
+    }
+  },
+  {
+    "name": "permission split: reads at ask let an unlisted POST fall to the writes row",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission get_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["get_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 11,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission delete_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["delete_record"]
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 12,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission create_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["create_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 13,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other reads",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": [],
+            "method": "GET,HEAD"
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 14,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other writes",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.attio.com",
+      "path": "/v2/meetings",
+      "method": "POST",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": [],
+      "winningConnectionId": "c1"
+    },
+    "expected": {
+      "action": "allow"
+    }
+  },
+  {
+    "name": "permission split: reads at ask do not hold a read tool with its own row at allow",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission get_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["get_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 11,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission delete_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["delete_record"]
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 12,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission create_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["create_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 13,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other reads",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": [],
+            "method": "GET,HEAD"
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 14,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other writes",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.attio.com",
+      "path": "/v2/objects/people/records/r1",
+      "method": "GET",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": [],
+      "winningConnectionId": "c1"
+    },
+    "expected": {
+      "action": "allow"
+    }
+  },
+  {
+    "name": "permission split: writes at allow do not open a write tool with its own row at never",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission get_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["get_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 11,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission delete_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["delete_record"]
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 12,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission create_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["create_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 13,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other reads",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": [],
+            "method": "GET,HEAD"
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 14,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other writes",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.attio.com",
+      "path": "/v2/objects/people/records/r1",
+      "method": "DELETE",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": [],
+      "winningConnectionId": "c1"
+    },
+    "expected": {
+      "action": "block"
+    }
+  },
+  {
+    "name": "permission split: reads at never refuse an unlisted GET",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission get_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["get_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 11,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission create_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["create_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 12,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other reads",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": [],
+            "method": "GET,HEAD"
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 13,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other writes",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.attio.com",
+      "path": "/v2/meetings",
+      "method": "GET",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": [],
+      "winningConnectionId": "c1"
+    },
+    "expected": {
+      "action": "block"
+    }
+  },
+  {
+    "name": "permission split: reads at never leave an unlisted PATCH to the writes row at ask",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission get_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["get_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 11,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission create_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["create_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 12,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other reads",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": [],
+            "method": "GET,HEAD"
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 13,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other writes",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.attio.com",
+      "path": "/v2/meetings",
+      "method": "PATCH",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": [],
+      "winningConnectionId": "c1"
+    },
+    "expected": {
+      "action": "allow",
+      "requireApproval": true
+    }
+  },
+  {
+    "name": "permission split: writes at ask hold an unlisted POST",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission get_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["get_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 11,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission create_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["create_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 12,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission delete_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["delete_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 13,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other writes",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": [],
+            "method": "!GET,HEAD"
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 14,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other reads",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.attio.com",
+      "path": "/v2/meetings",
+      "method": "POST",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": [],
+      "winningConnectionId": "c1"
+    },
+    "expected": {
+      "action": "allow",
+      "requireApproval": true
+    }
+  },
+  {
+    "name": "permission split: writes at ask hold an unlisted DELETE",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission get_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["get_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 11,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission create_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["create_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 12,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission delete_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["delete_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 13,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other writes",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": [],
+            "method": "!GET,HEAD"
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 14,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other reads",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.attio.com",
+      "path": "/v2/meetings",
+      "method": "DELETE",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": [],
+      "winningConnectionId": "c1"
+    },
+    "expected": {
+      "action": "allow",
+      "requireApproval": true
+    }
+  },
+  {
+    "name": "permission split: writes at ask let an unlisted GET fall to the reads row",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission get_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["get_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 11,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission create_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["create_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 12,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission delete_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["delete_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 13,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other writes",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": [],
+            "method": "!GET,HEAD"
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 14,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other reads",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.attio.com",
+      "path": "/v2/meetings",
+      "method": "GET",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": [],
+      "winningConnectionId": "c1"
+    },
+    "expected": {
+      "action": "allow"
+    }
+  },
+  {
+    "name": "permission split: writes at ask let an unlisted HEAD fall to the reads row",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission get_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["get_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 11,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission create_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["create_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 12,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission delete_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["delete_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 13,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other writes",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": [],
+            "method": "!GET,HEAD"
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 14,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other reads",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.attio.com",
+      "path": "/v2/meetings",
+      "method": "HEAD",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": [],
+      "winningConnectionId": "c1"
+    },
+    "expected": {
+      "action": "allow"
+    }
+  },
+  {
+    "name": "permission split: writes at ask do not hold a write tool with its own row at allow",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission get_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["get_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 11,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission create_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["create_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 12,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission delete_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["delete_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 13,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other writes",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": [],
+            "method": "!GET,HEAD"
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 14,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other reads",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.attio.com",
+      "path": "/v2/objects/people/records",
+      "method": "POST",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": [],
+      "winningConnectionId": "c1"
+    },
+    "expected": {
+      "action": "allow"
+    }
+  },
+  {
+    "name": "permission split: reads at allow do not release a read tool with its own row at ask",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission get_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["get_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 11,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission create_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["create_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 12,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission delete_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["delete_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 13,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other writes",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": [],
+            "method": "!GET,HEAD"
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 14,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other reads",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.attio.com",
+      "path": "/v2/objects/people/records/r1",
+      "method": "GET",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": [],
+      "winningConnectionId": "c1"
+    },
+    "expected": {
+      "action": "allow",
+      "requireApproval": true
+    }
+  },
+  {
+    "name": "permission split: writes at never refuse an unlisted PUT",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission get_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["get_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 11,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission create_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["create_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 12,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other writes",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": [],
+            "method": "!GET,HEAD"
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 13,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other reads",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.attio.com",
+      "path": "/v2/meetings",
+      "method": "PUT",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": [],
+      "winningConnectionId": "c1"
+    },
+    "expected": {
+      "action": "block"
+    }
+  },
+  {
+    "name": "permission split: writes at never leave an unlisted GET to the reads row at allow",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission get_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["get_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 11,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission create_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["create_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 12,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other writes",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": [],
+            "method": "!GET,HEAD"
+          }
+        ],
+        "action": "block",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 13,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission other reads",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.attio.com",
+      "path": "/v2/meetings",
+      "method": "GET",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": [],
+      "winningConnectionId": "c1"
+    },
+    "expected": {
+      "action": "allow"
+    }
+  },
+  {
+    "name": "permission split: equal levels write one row with no method, which holds reads and writes alike",
+    "rules": [
+      {
+        "scope": "workspace",
+        "priority": 10,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission get_record",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": ["get_record"]
+          }
+        ],
+        "action": "allow",
+        "requireApproval": false,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      },
+      {
+        "scope": "workspace",
+        "priority": 11,
+        "isDefault": false,
+        "source": "permission",
+        "name": "Permission",
+        "identities": [
+          {
+            "type": "profile",
+            "id": "profile-1"
+          }
+        ],
+        "targets": [
+          {
+            "kind": "connection",
+            "connectionId": "c1",
+            "provider": "attio",
+            "tools": []
+          }
+        ],
+        "action": "allow",
+        "requireApproval": true,
+        "rateLimit": null,
+        "rateLimitWindow": null,
+        "conditions": null
+      }
+    ],
+    "request": {
+      "host": "api.attio.com",
+      "path": "/v2/meetings",
+      "method": "POST",
+      "hasInjections": true,
+      "isLlmHost": false,
+      "profileId": "profile-1",
+      "injectedSecretIds": [],
+      "winningConnectionId": "c1"
+    },
+    "expected": {
+      "action": "allow",
+      "requireApproval": true
+    }
   }
 ]

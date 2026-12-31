@@ -50,6 +50,9 @@ export const ALWAYS_ALLOW_MAX_IDS = 25;
 
 const NOT_OFFERED =
   "Always allow isn't offered for this request. Allow it once instead.";
+// A request the gateway could not keep cannot be allowed once either.
+const NOT_OFFERED_COMMAND_ONLY =
+  "Always allow isn't offered for this request. Approve the command, or deny it.";
 const REACHES_SOMEONE =
   "Anything that reaches another person always asks. Allow it once instead.";
 
@@ -70,7 +73,11 @@ type HeldRow = GatewayPendingApproval & {
   alwaysAllowTool: { serviceId: string; toolId: string };
 };
 
+/** A call the gateway could not keep (`commandOnly`) is never one:
+ * nothing of it can be sent, and approving its command instead would let
+ * through more than the one tool this answer names. */
 const isFlippable = (r: GatewayPendingApproval): r is HeldRow =>
+  !r.commandOnly &&
   !!r.method &&
   !!r.path &&
   !!r.app &&
@@ -142,7 +149,12 @@ export const alwaysAllowApprovals = async (input: {
   );
   const rows: HeldRow[] = [];
   for (const row of held) {
-    if (!isFlippable(row)) throw new ServiceError("UNPROCESSABLE", NOT_OFFERED);
+    if (!isFlippable(row)) {
+      throw new ServiceError(
+        "UNPROCESSABLE",
+        row.commandOnly ? NOT_OFFERED_COMMAND_ONLY : NOT_OFFERED,
+      );
+    }
     if (
       reachesSomeone({
         method: row.method,

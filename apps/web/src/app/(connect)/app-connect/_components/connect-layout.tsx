@@ -97,7 +97,7 @@ export const ConnectLayout = ({
           height={12}
           className="opacity-30"
         />
-        <span className="text-[11px] text-muted-foreground/70">
+        <span className="text-[11px] text-muted-foreground">
           Secured by OneCLI
         </span>
       </div>

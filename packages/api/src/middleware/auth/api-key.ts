@@ -67,12 +67,13 @@ export const isAuthKeyTriesBlocked = (
  * The `oc_` bearer a request carries, or `null` when it presents none (no
  * header, another scheme, or a non-OneCLI token). The ONE definition of "is
  * this an API-key request" — shared by the key authenticator and the
- * session-only middleware that refuses keys.
+ * session-only middleware that refuses keys. The scheme is read in any case
+ * of letters, as HTTP has it (RFC 9110 §11.1) and as the gateway does.
  */
 export const apiKeyBearer = (request: Request): string | null => {
   const header = request.headers.get("authorization");
   if (!header) return null;
-  const token = header.startsWith("Bearer ") ? header.slice(7).trim() : null;
+  const token = /^bearer /i.test(header) ? header.slice(7).trim() : null;
   return token && token.startsWith("oc_") ? token : null;
 };
 

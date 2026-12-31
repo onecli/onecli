@@ -1,3 +1,5 @@
+import { firstFreeName } from "./free-name";
+
 // Pure, dependency-free display helpers for app connections. Client
 // components import these, so this module must never import the DB, the
 // crypto provider, or any service graph; keep it leaf-only.
@@ -178,6 +180,107 @@ export const databaseConnectionUrl = ({
   return `postgresql://${user}${h}:${port}/${encodeURIComponent(database)}`;
 };
 
+/**
+ * The metadata key a pasted-key connection records its key's public id under
+ * (AWS: the access key id, masked). Never the secret, and never the name.
+ */
+export const KEY_ID_METADATA_KEY = "keyId";
+
+/**
+ * The metadata key a pasted-key connection records its key's whole public
+ * id under (AWS: the access key id). The connect form's field of the same
+ * name starts from it on a reconnect. A public id, never the secret.
+ */
+export const WHOLE_KEY_ID_METADATA_KEY = "accessKeyId";
+
+/** The whole public id of the key a connection holds, or null for one that
+ *  records none (any other app, or a connection saved before it was). */
+const wholeKeyId = (metadata: unknown): string | null => {
+  const value = asRecord(metadata)?.[WHOLE_KEY_ID_METADATA_KEY];
+  return typeof value === "string" && value ? value : null;
+};
+
+/** A masked key id as AWS connections kept it: `AKIA...MPLE`. */
+const MASKED_KEY_ID = /^[A-Z0-9]{4}\.\.\.[A-Z0-9]{4}$/;
+
+/**
+ * Which key a connection holds, from non-secret metadata of any JSON shape,
+ * or null for a connection that records none. A connection saved before the
+ * key id had its own field kept it as the username.
+ */
+export const extractKeyId = (metadata: unknown): string | null => {
+  const record = asRecord(metadata);
+  const keyId = record?.[KEY_ID_METADATA_KEY];
+  if (typeof keyId === "string" && keyId) return keyId;
+  const legacy = record?.username;
+  return typeof legacy === "string" && MASKED_KEY_ID.test(legacy)
+    ? legacy
+    : null;
+};
+
+/** The metadata keys a pasted-key connection records its key's owner under
+ *  (AWS: the account id, and the IAM user's name). Not `username`: a label
+ *  prefers that to the connection's name. */
+export const KEY_ACCOUNT_METADATA_KEY = "accountId";
+export const KEY_USER_METADATA_KEY = "iamUser";
+
+/**
+ * Whose key a connection holds, from non-secret metadata of any JSON shape.
+ * Each is null for a connection that records none, and both for one that
+ * records no key id: another app's own `accountId` (a Stripe account, an
+ * assumed role's) is not a key's owner.
+ */
+export const extractKeyOwner = (
+  metadata: unknown,
+): { account: string | null; user: string | null } => {
+  if (extractKeyId(metadata) === null) return { account: null, user: null };
+  const record = asRecord(metadata);
+  const text = (value: unknown): string | null =>
+    typeof value === "string" && value ? value : null;
+  return {
+    account: text(record?.[KEY_ACCOUNT_METADATA_KEY]),
+    user: text(record?.[KEY_USER_METADATA_KEY]),
+  };
+};
+
+/**
+ * The metadata key a connection made in a form records its method under:
+ * a pasted key (`api_key`) or account details (`credentials_import`). An app
+ * can offer a form beside its sign-in, so the app alone does not say which
+ * one a connection used. A sign-in records none.
+ */
+export const CONNECTED_WITH_METADATA_KEY = "connectedWith";
+export const FORM_CONNECT_METHODS = ["api_key", "credentials_import"] as const;
+export type FormConnectMethod = (typeof FORM_CONNECT_METHODS)[number];
+
+/** The form a connection was made in, from non-secret metadata of any JSON
+ *  shape. Null: a sign-in, or a connection saved before it was recorded. */
+export const extractConnectedWith = (
+  metadata: unknown,
+): FormConnectMethod | null => {
+  const value = asRecord(metadata)?.[CONNECTED_WITH_METADATA_KEY];
+  return FORM_CONNECT_METHODS.find((method) => method === value) ?? null;
+};
+
+/**
+ * What a connect form starts from on a reconnect: for each field marked
+ * `prefill`, the text the connection's non-secret metadata holds under the
+ * field's name. A `secret` field is never read, whatever else it is marked.
+ */
+export const connectFieldValues = (
+  fields: readonly { name: string; prefill?: boolean; secret?: boolean }[],
+  metadata: unknown,
+): Record<string, string> => {
+  const record = asRecord(metadata);
+  return Object.fromEntries(
+    fields.flatMap((field): [string, string][] => {
+      if (!field.prefill || field.secret) return [];
+      const value = record?.[field.name];
+      return typeof value === "string" && value ? [[field.name, value]] : [];
+    }),
+  );
+};
+
 /** Two targets are the same database login: same server, database and user. */
 const sameDatabaseTarget = (a: DatabaseTarget, b: DatabaseTarget): boolean =>
   a.host.toLowerCase() === b.host.toLowerCase() &&
@@ -190,6 +293,10 @@ const sameDatabaseTarget = (a: DatabaseTarget, b: DatabaseTarget): boolean =>
  * second one. A database is the same connection when it is the same login
  * (server, database, user): its short name alone (`app`) is shared across
  * servers, and matching by name would overwrite another server's connection.
+ * A connection that records which key it holds is the same connection when
+ * it is the same key: its name is its app's, shared by every key of the app.
+ * Two whole key ids decide that. A masked one, which two keys can share,
+ * decides only for a connection saved before the whole id was recorded.
  * Anything else matches by label, else the provider's only account.
  */
 export const findDuplicateConnection = <
@@ -206,9 +313,70 @@ export const findDuplicateConnection = <
       return other !== null && sameDatabaseTarget(other, target);
     });
   }
+  const keyId = asRecord(metadata)?.[KEY_ID_METADATA_KEY];
+  if (typeof keyId === "string" && keyId) {
+    const whole = wholeKeyId(metadata);
+    return existing.find((conn) => {
+      const other = wholeKeyId(conn.metadata);
+      return whole && other
+        ? other === whole
+        : extractKeyId(conn.metadata) === keyId;
+    });
+  }
   if (!effectiveLabel) return existing[0];
   const wanted = effectiveLabel.toLowerCase().trim();
   return existing.find((conn) => conn.label?.toLowerCase().trim() === wanted);
+};
+
+/**
+ * `findDuplicateConnection`, for a caller that can look at what a
+ * connection holds. A connection saved before the whole key id was recorded
+ * is matched by its masked one, which another key can share. Such a match
+ * counts only once `holdsSameKey` says the connection holds this very key:
+ * else the next match is tried, and with none the key is a new connection.
+ * It is never taken on the masked id alone, because a match is replaced.
+ */
+export const findConfirmedDuplicateConnection = async <
+  T extends { label: string | null; metadata: unknown },
+>(
+  existing: T[],
+  effectiveLabel: string | null,
+  metadata: Record<string, unknown> | undefined,
+  holdsSameKey: (connection: T, wholeKeyId: string) => Promise<boolean>,
+): Promise<T | undefined> => {
+  const whole = wholeKeyId(metadata);
+  let pool = existing;
+  for (;;) {
+    const candidate = findDuplicateConnection(pool, effectiveLabel, metadata);
+    // No match, a connect that names no key, or two whole ids that agreed.
+    if (!candidate || whole === null || extractKeyId(metadata) === null)
+      return candidate;
+    if (wholeKeyId(candidate.metadata) !== null) return candidate;
+    if (await holdsSameKey(candidate, whole)) return candidate;
+    pool = pool.filter((connection) => connection !== candidate);
+  }
+};
+
+/**
+ * The label for a new connection that records which key it holds, among the
+ * app's `existing` ones: `effectiveLabel`, else `<label> 2`, `<label> 3` and
+ * so on, the first none of them has. A second key of an app is kept beside
+ * the first (see `findDuplicateConnection`), so it cannot take its name.
+ * Undefined for any other connection: its label is settled as before.
+ */
+export const newKeyConnectionLabel = (
+  existing: readonly { label: string | null }[],
+  effectiveLabel: string | null,
+  metadata: Record<string, unknown> | undefined,
+): string | undefined => {
+  const keyId = asRecord(metadata)?.[KEY_ID_METADATA_KEY];
+  if (typeof keyId !== "string" || !keyId || !effectiveLabel) return undefined;
+  const held = new Set(
+    existing.map((conn) => conn.label?.toLowerCase().trim() ?? ""),
+  );
+  return firstFreeName(effectiveLabel.trim(), {
+    has: (label) => held.has(label.toLowerCase()),
+  });
 };
 
 /**

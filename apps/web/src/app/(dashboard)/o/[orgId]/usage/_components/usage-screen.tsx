@@ -6,7 +6,7 @@ import { useUsage, useVaultNames } from "@/hooks/use-v2-activity";
 import { logHref, type UsageChanges } from "@/lib/screens/activity/log-href";
 import { TabsAction, TabsActionRow } from "@/lib/components/tabs-action";
 import { NamedFilter } from "@/lib/screens/activity/named-filter";
-import { requestIdOf } from "@/lib/screens/refusals";
+import { failedToShow, requestIdOf } from "@/lib/screens/refusals";
 import { ScreenError } from "@/lib/screens/screen-error";
 import { SessionPanel } from "@/lib/screens/sessions/session-panel";
 import { useSessionPanel } from "@/lib/screens/sessions/session-panel-place";
@@ -70,7 +70,7 @@ export const UsageScreen = ({ orgId }: UsageScreenProps) => {
               />
             </div>
           </TabsAction>
-          {usage.isError ? (
+          {failedToShow(usage) ? (
             <ScreenError
               title="Could not load usage"
               requestId={requestIdOf(usage.error)}

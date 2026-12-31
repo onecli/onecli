@@ -183,6 +183,7 @@ describe("queryKeys.v2", () => {
       "machines",
       "devices",
       "orgApps",
+      "orgMcpApps",
       "sources",
       "activity",
       "usage",

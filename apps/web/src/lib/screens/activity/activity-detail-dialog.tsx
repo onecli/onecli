@@ -10,7 +10,7 @@ import {
 } from "@onecli/ui/components/dialog";
 import { appById, useApps } from "@/hooks/use-apps";
 import { useEveryVaultService } from "@/hooks/use-services";
-import { useVaultNames } from "@/hooks/use-v2-activity";
+import { useRequestNow, useVaultNames } from "@/hooks/use-v2-activity";
 import {
   useCanOpenSharedServices,
   useSharedServiceOptions,
@@ -22,6 +22,7 @@ import { serviceLink, vaultPath } from "@/lib/navigation";
 import { nameOf } from "@/lib/screens/usage/count-list";
 import { ActivitySessionLink } from "./activity-session-link";
 import {
+  answererWords,
   bareHost,
   providerWords,
   resultWords,
@@ -35,7 +36,8 @@ import { StatusCode } from "./status-code";
 
 export interface ActivityDetailDialogProps {
   orgId: string;
-  /** The request shown. It stays set while the dialog closes, so the
+  /** The request shown, as its row was when it was opened: a held one is
+   *  followed from there. It stays set while the dialog closes, so the
    *  dialog fades out whole. */
   row: ActivityRow | null;
   open: boolean;
@@ -55,14 +57,15 @@ export interface ActivityDetailDialogProps {
 
 /**
  * One request, opened from its row in the log: the request itself as the
- * title, then what the gateway did, what the agent got back, the services it
- * used, who sent it where, and when to the second. Only what the activity
- * route answers: never a header value or a body. A fact the row does not
- * have, or one the title already says, is left out.
+ * title, then what the gateway did, who answered it when it was held for a
+ * person, what the agent got back, the services it used, who sent it where,
+ * and when to the second. Only what the activity route answers: never a
+ * header value or a body. A fact the row does not have, or one the title
+ * already says, is left out.
  */
 export const ActivityDetailDialog = ({
   orgId,
-  row,
+  row: opened,
   open,
   onOpenChange,
   onCloseAutoFocus,
@@ -70,6 +73,7 @@ export const ActivityDetailDialog = ({
   showSession,
   sessionHref,
 }: ActivityDetailDialogProps) => {
+  const row = useRequestNow(opened, open);
   const apps = useApps();
   // The names the log's Vault filter already read: no read of its own. A
   // vault past the first page of names shows its short id.
@@ -142,6 +146,14 @@ export const ActivityDetailDialog = ({
                   </span>
                 )}
               </Fact>
+              {row.answeredBy ? (
+                <Fact
+                  term={row.approval === "denied" ? "Denied by" : "Approved by"}
+                  className="wrap-anywhere"
+                >
+                  {answererWords(row.answeredBy)}
+                </Fact>
+              ) : null}
               <Fact term="Status">
                 <StatusCode status={row.status} />
               </Fact>

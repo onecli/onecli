@@ -22,7 +22,7 @@ import { TEXT_LINK_CLASS } from "@/lib/components/text-link-class";
 import { giveFocusBack } from "@/lib/focus-back";
 import { vaultPath } from "@/lib/navigation";
 import { ActivityLog } from "@/lib/screens/activity/activity-log";
-import { isNotYours, requestIdOf } from "@/lib/screens/refusals";
+import { isNotYours, isRefused, requestIdOf } from "@/lib/screens/refusals";
 import { ScreenError } from "@/lib/screens/screen-error";
 import { VaultTile } from "@/lib/screens/vaults/vault-tile";
 import { ChangeSessionEndDialog } from "./change-session-end-dialog";
@@ -148,7 +148,9 @@ const PanelBody = ({
         </SheetDescription>
       </SheetHeader>
     );
-  if (session.isError)
+  // A failed read of a session already shown keeps it on screen, unless
+  // the API refused it.
+  if (session.data === undefined || isRefused(session.error))
     return (
       <>
         <SheetHeader>

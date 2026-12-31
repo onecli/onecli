@@ -23,6 +23,7 @@ export const aSessionSummary = (
     keyName: null,
     yourKey: null,
     identity: null,
+    mcpApp: null,
   },
   services: [
     {

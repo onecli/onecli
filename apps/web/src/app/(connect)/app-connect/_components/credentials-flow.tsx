@@ -1,7 +1,7 @@
 "use client";
 
 import type { ReactNode } from "react";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ChevronRight } from "lucide-react";
 import {
   isConnectFieldShown,
@@ -20,6 +20,7 @@ import { Input } from "@onecli/ui/components/input";
 import { Label } from "@onecli/ui/components/label";
 import { SetupGuideLink } from "@/lib/components/setup-guide-link";
 import { useSaveCredentials } from "@/hooks/use-save-credentials";
+import { useSavedFields } from "@/hooks/use-saved-fields";
 import { ConnectLayout } from "./connect-layout";
 import { OrDivider } from "./or-divider";
 import { FieldInput } from "./field-input";
@@ -28,13 +29,12 @@ import { ConnectionTestError } from "@/lib/api/connection-test-error";
 import { ConnectionTestResult } from "@/lib/connections/connection-test-result";
 import { focusOnMount } from "@/lib/focus-on-mount";
 
-/** Defaults are submitted even when Advanced is never opened. */
+/** Defaults are submitted even when Advanced is never opened: a
+ *  dropdown's chosen option, and the text a text field starts with. */
 const initialValues = (fields: ConnectFormField[]): Record<string, string> =>
   Object.fromEntries(
     fields.flatMap((f) =>
-      f.options && f.defaultValue !== undefined
-        ? [[f.name, f.defaultValue]]
-        : [],
+      f.defaultValue !== undefined ? [[f.name, f.defaultValue]] : [],
     ),
   );
 
@@ -86,7 +86,6 @@ export interface CredentialsFlowProps {
   connectionId?: string;
   preContent?: ReactNode;
   onSuccess: (connection?: { id: string; label: string | null }) => void;
-  onError: (message: string) => void;
   vaultId?: string;
   orgId?: string;
   method?: string;
@@ -94,7 +93,6 @@ export interface CredentialsFlowProps {
   /** Opt-in verification keeps this form mounted until it resolves. */
   onSaved?: (response: ConnectResponse) => Promise<void>;
   progressLabel?: string;
-  inlineErrors?: boolean;
   /** Database verification requires an explicit scope before any save. */
   beforeSave?: () => void;
 }
@@ -106,14 +104,12 @@ export const CredentialsFlow = ({
   connectionId,
   preContent,
   onSuccess,
-  onError,
   vaultId,
   orgId,
   method,
   onBack,
   onSaved,
   progressLabel,
-  inlineErrors = false,
   beforeSave,
 }: CredentialsFlowProps) => {
   const [values, setValues] = useState<Record<string, string>>(() =>
@@ -122,6 +118,7 @@ export const CredentialsFlow = ({
   const [connectionLabel, setConnectionLabel] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [fileError, setFileError] = useState(false);
   // A refused connection check, rendered with its code's own help.
   const [testError, setTestError] = useState<ConnectionTestError | null>(null);
   const submittingRef = useRef(false);
@@ -147,6 +144,68 @@ export const CredentialsFlow = ({
   // field, not tucked under Advanced.
   const nameFirst = !!app.database;
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  // A reconnect starts from what the connection already holds, for the
+  // fields that say so (an AWS access key id, its region): the person types
+  // only what changes, and the secret, which is never read back.
+  const saved = useSavedFields({ connectionId, vaultId, orgId, fields });
+  // The fields the person set themselves: typed in, pasted, imported or
+  // reset. What the read brings never replaces one, however late it lands,
+  // and whatever the field holds by then (emptied, or back at its default).
+  const [edited, setEdited] = useState<ReadonlySet<string>>(() => new Set());
+  const markEdited = (names: Iterable<string>) =>
+    setEdited((prev) => new Set([...prev, ...names]));
+  const setField = (name: string, value: string) => {
+    markEdited([name]);
+    setValues((prev) => ({ ...prev, [name]: value }));
+  };
+  // Taken into the form once, when the read lands, in the render that sees
+  // it. A field the person set is left as it is.
+  const [savedTaken, setSavedTaken] = useState(false);
+  if (saved.data && !savedTaken) {
+    setSavedTaken(true);
+    const held = saved.data;
+    setValues((prev) => ({
+      ...prev,
+      ...Object.fromEntries(
+        fields.flatMap((f) => {
+          const value = held[f.name];
+          return value && !edited.has(f.name) ? [[f.name, value]] : [];
+        }),
+      ),
+    }));
+    // A saved value away from its default is under Advanced: show it.
+    if (
+      leavesDefault(
+        fields.filter((f) => f.optional),
+        held,
+      )
+    )
+      setAdvancedOpen(true);
+  }
+  // The read failed: the form shows defaults, not what the connection
+  // holds. Advanced opens, with a line saying so, so a default (the region)
+  // is not saved over the real one out of sight.
+  const savedFailed = saved.isError && advancedFields.some((f) => f.prefill);
+  const [failureShown, setFailureShown] = useState(false);
+  if (savedFailed && !failureShown) {
+    setFailureShown(true);
+    setAdvancedOpen(true);
+  }
+  // Until the read lands the form holds defaults, not what the connection
+  // holds: saving waits for it, so no default replaces a saved value.
+  const reading = saved.isLoading;
+  // The keyboard goes to the first thing still to type (the secret), once
+  // the first field came filled. Only while nobody has typed and it is still
+  // where the form put it: a late read never moves a person's cursor.
+  const untouched = edited.size === 0;
+  useEffect(() => {
+    if (!savedTaken || !saved.data || !untouched) return;
+    const first = fields.find((f) => !f.optional);
+    const next = fields.find((f) => !f.optional && !saved.data[f.name]);
+    if (!next || !first || !saved.data[first.name]) return;
+    if (document.activeElement?.id === `connect-${first.name}`)
+      document.getElementById(`connect-${next.name}`)?.focus();
+  }, [savedTaken, saved.data, untouched, fields]);
   const labelField = (
     <div className="grid gap-1.5">
       <Label htmlFor="connect-label">
@@ -199,9 +258,13 @@ export const CredentialsFlow = ({
           groups.includes(json.type)
         )
           setActiveGroup(json.type);
-        setValues({ ...initialValues(fields), ...mapped });
+        // The file replaces what was typed. What it does not name (a region)
+        // stays as the connection holds it, now or when the read lands.
+        setFileError(false);
+        setEdited(new Set(Object.keys(mapped)));
+        setValues({ ...initialValues(fields), ...saved.data, ...mapped });
       } catch {
-        onError("Invalid JSON file");
+        setFileError(true);
       }
     };
     reader.readAsText(file);
@@ -209,7 +272,7 @@ export const CredentialsFlow = ({
   };
 
   const handleSubmit = async () => {
-    if (!hasInput || submittingRef.current || progressLabel) return;
+    if (!hasInput || reading || submittingRef.current || progressLabel) return;
     submittingRef.current = true;
     setSubmitting(true);
     setError(null);
@@ -247,13 +310,18 @@ export const CredentialsFlow = ({
     } catch (err) {
       const message = err instanceof Error ? err.message : "Failed to connect";
       setTestError(err instanceof ConnectionTestError ? err : null);
-      if (inlineErrors) setError(message);
-      else onError(message);
+      setError(message);
     } finally {
       submittingRef.current = false;
       setSubmitting(false);
     }
   };
+  // On a reconnect a sample key in the empty secret field reads as the saved
+  // one, which is never shown: the field says so instead.
+  const asked = (field: ConnectFormField): ConnectFormField =>
+    connectionId && field.secret
+      ? { ...field, placeholder: "Enter it again" }
+      : field;
   const alternateGroup =
     hasGroups && groups.length > 1
       ? groups.find((g) => g !== activeGroup)
@@ -301,6 +369,12 @@ export const CredentialsFlow = ({
                 >
                   {fileImport.label}
                 </Button>
+                {fileError ? (
+                  <p role="alert" className="mt-1.5 text-xs text-destructive">
+                    That file is not valid JSON. Choose another, or fill in the
+                    fields.
+                  </p>
+                ) : null}
               </div>
               <OrDivider label="or fill manually" />
             </>
@@ -308,6 +382,10 @@ export const CredentialsFlow = ({
           {nameFirst && (
             <ConnectionStringPaste
               onParsed={(parsed) => {
+                markEdited([
+                  ...Object.keys(knownValues(fields, parsed)),
+                  "password",
+                ]);
                 setValues((prev) => ({
                   ...prev,
                   ...knownValues(fields, parsed),
@@ -325,11 +403,9 @@ export const CredentialsFlow = ({
           {visibleFields.map((field, i) => (
             <FieldInput
               key={field.name}
-              field={field}
+              field={asked(field)}
               value={values[field.name] ?? ""}
-              onChange={(val) =>
-                setValues((prev) => ({ ...prev, [field.name]: val }))
-              }
+              onChange={(val) => setField(field.name, val)}
               connectionType={app.connectionType}
               autoFocus={!nameFirst && i === 0}
             />
@@ -351,14 +427,19 @@ export const CredentialsFlow = ({
             </CollapsibleTrigger>
             <CollapsibleContent className="overflow-hidden motion-safe:data-[state=closed]:animate-collapsible-up motion-safe:data-[state=open]:animate-collapsible-down motion-reduce:animate-none">
               <div className="mt-4 space-y-5">
-                {!nameFirst && labelField}
+                {savedFailed ? (
+                  <p role="status" className="text-xs text-muted-foreground">
+                    The saved settings could not be loaded. Check these before
+                    you save.
+                  </p>
+                ) : null}
                 {advancedFields.map((field) => (
                   <FieldInput
                     key={field.name}
-                    field={field}
+                    field={asked(field)}
                     value={values[field.name] ?? ""}
                     onChange={(val) => {
-                      setValues((prev) => ({ ...prev, [field.name]: val }));
+                      setField(field.name, val);
                       // The SSL-off message tells the user to change TLS;
                       // once they do, it no longer describes the form.
                       if (
@@ -372,6 +453,9 @@ export const CredentialsFlow = ({
                     connectionType={app.connectionType}
                   />
                 ))}
+                {/* The app's own settings first, then the name a person may
+                    give the connection. */}
+                {!nameFirst && labelField}
               </div>
             </CollapsibleContent>
           </Collapsible>
@@ -398,17 +482,19 @@ export const CredentialsFlow = ({
           type="submit"
           aria-live="polite"
           className="min-h-11 w-full"
-          loading={busy}
-          disabled={!hasInput || busy}
+          loading={busy || (hasInput && reading)}
+          disabled={!hasInput || busy || reading}
         >
           {progressLabel ??
             (submitting
               ? onSaved
                 ? "Saving connection…"
                 : "Connecting…"
-              : error
-                ? "Save and retry"
-                : `Connect ${app.name}`)}
+              : hasInput && reading
+                ? "Loading saved settings…"
+                : error
+                  ? "Save and retry"
+                  : `Connect ${app.name}`)}
         </Button>
         {alternateGroup && (
           <p className="text-center text-xs text-muted-foreground dark:text-foreground/70">
@@ -418,6 +504,8 @@ export const CredentialsFlow = ({
               className="underline decoration-muted-foreground/40 underline-offset-2 transition-colors hover:text-foreground hover:decoration-foreground/60"
               onClick={() => {
                 setActiveGroup(alternateGroup);
+                // Another form: what was read was for the first one.
+                markEdited(fields.map((f) => f.name));
                 setValues(initialValues(fields));
               }}
             >

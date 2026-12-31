@@ -39,7 +39,6 @@ const renderFlow = (props: Partial<CredentialsFlowProps> = {}) =>
         app={app}
         fields={fields}
         onSuccess={() => {}}
-        onError={() => {}}
         {...props}
       />
     </QueryClientProvider>,
@@ -308,6 +307,377 @@ describe("CredentialsFlow option fields", () => {
     expect(body.fields).toEqual({ apiKey: "pd-key", region: "us" });
     // A connect is for a vault or the organization, never for one session.
     expect(body).not.toHaveProperty("sessionId");
+  });
+});
+
+describe("CredentialsFlow text field default", () => {
+  const awsFields = [
+    { name: "accessKeyId", label: "Access Key ID", placeholder: "AKIA…" },
+    {
+      name: "secretAccessKey",
+      label: "Secret Access Key",
+      placeholder: "…",
+      secret: true,
+    },
+    {
+      name: "region",
+      label: "Default Region",
+      placeholder: "us-east-1",
+      optional: true,
+      defaultValue: "us-east-1",
+    },
+  ];
+  const aws = { ...app, id: "aws", name: "AWS" };
+  const saved = () =>
+    new Response(JSON.stringify({ success: true, connectionId: "c1" }), {
+      status: 200,
+    });
+  const sentFields = (fetchMock: { mock: { calls: unknown[][] } }) =>
+    (
+      JSON.parse(
+        String((fetchMock.mock.calls[0]?.[1] as RequestInit).body),
+      ) as { fields: Record<string, string> }
+    ).fields;
+
+  it("keeps the region under Advanced, already filled, and submits it unopened", async () => {
+    const { apiFetch } = await import("@/lib/api-fetch");
+    const fetchMock = vi.mocked(apiFetch);
+    fetchMock.mockResolvedValue(saved());
+    renderFlow({ app: aws, fields: awsFields });
+    // Not among the fields a person must fill.
+    expect(document.getElementById("connect-region")).toBeNull();
+    fireEvent.change(document.getElementById("connect-accessKeyId")!, {
+      target: { value: "AKIAEXAMPLE" },
+    });
+    fireEvent.change(document.getElementById("connect-secretAccessKey")!, {
+      target: { value: "s3cret" },
+    });
+    const button = screen.getByRole("button", { name: "Connect AWS" });
+    expect(button.hasAttribute("disabled")).toBe(false);
+    fireEvent.click(button);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalled());
+    expect(sentFields(fetchMock)).toEqual({
+      accessKeyId: "AKIAEXAMPLE",
+      secretAccessKey: "s3cret",
+      region: "us-east-1",
+    });
+  });
+
+  it("shows the default in the field under Advanced, where it can be changed", async () => {
+    const { apiFetch } = await import("@/lib/api-fetch");
+    const fetchMock = vi.mocked(apiFetch);
+    fetchMock.mockResolvedValue(saved());
+    renderFlow({ app: aws, fields: awsFields });
+    await userEvent.click(screen.getByRole("button", { name: "Advanced" }));
+    const region = document.getElementById(
+      "connect-region",
+    ) as HTMLInputElement;
+    expect(region.value).toBe("us-east-1");
+    // The app's own setting leads, and the connection's label follows it.
+    const label = document.getElementById("connect-label") as HTMLInputElement;
+    expect(
+      region.compareDocumentPosition(label) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    fireEvent.change(region, { target: { value: "eu-west-2" } });
+    fireEvent.change(document.getElementById("connect-accessKeyId")!, {
+      target: { value: "AKIAEXAMPLE" },
+    });
+    fireEvent.change(document.getElementById("connect-secretAccessKey")!, {
+      target: { value: "s3cret" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Connect AWS" }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalled());
+    expect(sentFields(fetchMock).region).toBe("eu-west-2");
+  });
+});
+
+describe("CredentialsFlow reconnect starts from what is saved", () => {
+  const awsFields = [
+    {
+      name: "accessKeyId",
+      label: "Access Key ID",
+      placeholder: "AKIA…",
+      prefill: true,
+    },
+    {
+      name: "secretAccessKey",
+      label: "Secret Access Key",
+      placeholder: "…",
+      secret: true,
+      // Even a secret field that asks is never filled.
+      prefill: true,
+    },
+    {
+      name: "region",
+      label: "Default Region",
+      placeholder: "us-east-1",
+      optional: true,
+      defaultValue: "us-east-1",
+      prefill: true,
+    },
+  ];
+  const aws = { ...app, id: "aws", name: "AWS" };
+  const held = (fields: unknown) =>
+    new Response(JSON.stringify({ fields }), { status: 200 });
+  const input = (name: string) =>
+    document.getElementById(`connect-${name}`) as HTMLInputElement | null;
+
+  it("fills the access key id and the region, never the secret, and asks for this one connection in its vault", async () => {
+    const { apiFetch } = await import("@/lib/api-fetch");
+    const fetchMock = vi.mocked(apiFetch);
+    fetchMock.mockResolvedValue(
+      held({
+        accessKeyId: "AKIAIOSFODNN7EXAMPLE",
+        // The API never answers one. The form would not take it either.
+        secretAccessKey: "must-never-show",
+        region: "eu-west-2",
+      }),
+    );
+    renderFlow({ app: aws, fields: awsFields, connectionId: "c1" });
+    await waitFor(() =>
+      expect(input("accessKeyId")?.value).toBe("AKIAIOSFODNN7EXAMPLE"),
+    );
+    expect(input("secretAccessKey")?.value).toBe("");
+    // Its sample key would read as the saved one.
+    expect(input("secretAccessKey")?.placeholder).toBe("Enter it again");
+    // A region away from the default is shown, not saved out of sight.
+    await waitFor(() => expect(input("region")?.value).toBe("eu-west-2"));
+    // The keyboard is on what is still to type.
+    expect(input("secretAccessKey")).toHaveFocus();
+    // The secret is still required.
+    expect(
+      screen
+        .getByRole("button", { name: "Connect AWS" })
+        .hasAttribute("disabled"),
+    ).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    // One connection's fields, not the vault's list of connections.
+    expect(url).toBe("/v2/services/c1/connect-fields");
+    expect(init.method).toBe("GET");
+    expect(init.headers).toEqual({ "X-Workspace-Id": "w" });
+  });
+
+  it("asks the organization for a connection that is the organization's own", async () => {
+    const { apiFetch } = await import("@/lib/api-fetch");
+    const fetchMock = vi.mocked(apiFetch);
+    fetchMock.mockResolvedValue(held({ region: "eu-west-2" }));
+    renderFlow({
+      app: aws,
+      fields: awsFields,
+      connectionId: "c1",
+      vaultId: undefined,
+      orgId: "org_1",
+    });
+    // The real region, not the default, is what a save would send.
+    await waitFor(() => expect(input("region")?.value).toBe("eu-west-2"));
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("/v2/org/connections/c1/connect-fields");
+    expect(init.headers).toEqual({ "X-Organization-Id": "org_1" });
+  });
+
+  it("never replaces what the person set, however late the read lands", async () => {
+    const { apiFetch } = await import("@/lib/api-fetch");
+    let land: (response: Response) => void = () => undefined;
+    vi.mocked(apiFetch).mockReturnValue(
+      new Promise<Response>((resolve) => {
+        land = resolve;
+      }),
+    );
+    renderFlow({ app: aws, fields: awsFields, connectionId: "c1" });
+    // Typed, then emptied again: the field is the person's, though empty.
+    const keyId = input("accessKeyId")!;
+    fireEvent.change(keyId, { target: { value: "AKIATYPED" } });
+    fireEvent.change(keyId, { target: { value: "" } });
+    // Set back to the very default it started with: still the person's.
+    fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
+    const region = await waitFor(() => input("region")!);
+    fireEvent.change(region, { target: { value: "ap-south-1" } });
+    fireEvent.change(region, { target: { value: "us-east-1" } });
+    land(held({ accessKeyId: "AKIAIOSFODNN7EXAMPLE", region: "eu-west-2" }));
+    await waitFor(() =>
+      expect(vi.mocked(apiFetch).mock.results[0]?.type).toBe("return"),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(input("accessKeyId")?.value).toBe("");
+    expect(input("region")?.value).toBe("us-east-1");
+  });
+
+  it("still fills the fields the person did not set when the read lands late", async () => {
+    const { apiFetch } = await import("@/lib/api-fetch");
+    let land: (response: Response) => void = () => undefined;
+    vi.mocked(apiFetch).mockReturnValue(
+      new Promise<Response>((resolve) => {
+        land = resolve;
+      }),
+    );
+    renderFlow({ app: aws, fields: awsFields, connectionId: "c1" });
+    fireEvent.change(input("accessKeyId")!, { target: { value: "AKIATYPED" } });
+    land(held({ accessKeyId: "AKIAIOSFODNN7EXAMPLE", region: "eu-west-2" }));
+    await waitFor(() => expect(input("region")?.value).toBe("eu-west-2"));
+    expect(input("accessKeyId")?.value).toBe("AKIATYPED");
+  });
+
+  it("leaves the keyboard where the person is typing when the read lands late", async () => {
+    const { apiFetch } = await import("@/lib/api-fetch");
+    let land: (response: Response) => void = () => undefined;
+    vi.mocked(apiFetch).mockReturnValue(
+      new Promise<Response>((resolve) => {
+        land = resolve;
+      }),
+    );
+    renderFlow({ app: aws, fields: awsFields, connectionId: "c1" });
+    const keyId = input("accessKeyId")!;
+    await userEvent.type(keyId, "AKIANEW");
+    land(held({ accessKeyId: "AKIAIOSFODNN7EXAMPLE", region: "eu-west-2" }));
+    await waitFor(() => expect(input("region")?.value).toBe("eu-west-2"));
+    expect(keyId).toHaveFocus();
+    await userEvent.keyboard("REST");
+    expect(keyId.value).toBe("AKIANEWREST");
+    expect(input("secretAccessKey")?.value).toBe("");
+  });
+
+  it("saves only once the read lands, so the default never replaces the saved region", async () => {
+    const { apiFetch } = await import("@/lib/api-fetch");
+    let land: (response: Response) => void = () => undefined;
+    const saves: string[] = [];
+    vi.mocked(apiFetch).mockImplementation((_path, init) => {
+      if (init?.method === "POST") {
+        saves.push(String(init.body));
+        return Promise.resolve(
+          new Response(JSON.stringify({ success: true, connectionId: "c1" })),
+        );
+      }
+      return new Promise<Response>((resolve) => {
+        land = resolve;
+      });
+    });
+    renderFlow({ app: aws, fields: awsFields, connectionId: "c1" });
+    fireEvent.change(input("accessKeyId")!, { target: { value: "AKIATYPED" } });
+    fireEvent.change(input("secretAccessKey")!, {
+      target: { value: "s3cret" },
+    });
+    // Finished before the read: the button says what it waits for, and
+    // Enter in a field does not go round it.
+    const button = screen.getByRole("button", {
+      name: /Loading saved settings/,
+    });
+    expect(button).toBeDisabled();
+    fireEvent.submit(screen.getByRole("form", { name: "AWS credentials" }));
+    expect(saves).toEqual([]);
+    land(held({ accessKeyId: "AKIAIOSFODNN7EXAMPLE", region: "eu-west-2" }));
+    await userEvent.click(
+      await screen.findByRole("button", { name: "Connect AWS" }),
+    );
+    await waitFor(() => expect(saves).toHaveLength(1));
+    expect(JSON.parse(saves[0]!)).toMatchObject({
+      fields: { accessKeyId: "AKIATYPED", region: "eu-west-2" },
+    });
+  });
+
+  it("keeps the saved region when an imported file names none", async () => {
+    const { apiFetch } = await import("@/lib/api-fetch");
+    vi.mocked(apiFetch).mockResolvedValue(
+      held({ accessKeyId: "AKIAIOSFODNN7EXAMPLE", region: "eu-west-2" }),
+    );
+    renderFlow({
+      app: aws,
+      fields: awsFields,
+      connectionId: "c1",
+      fileImport: {
+        label: "Import from credentials file",
+        accept: ".json",
+        keyMap: {
+          aws_access_key_id: "accessKeyId",
+          aws_secret_access_key: "secretAccessKey",
+          region: "region",
+        },
+      },
+    });
+    await waitFor(() => expect(input("region")?.value).toBe("eu-west-2"));
+    const pick = (text: string) =>
+      fireEvent.change(document.querySelector('input[type="file"]')!, {
+        target: { files: [new File([text], "keys.json")] },
+      });
+    pick("not json");
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /not valid JSON/,
+    );
+    pick(
+      JSON.stringify({
+        aws_access_key_id: "AKIAFROMFILE",
+        aws_secret_access_key: "from-file",
+      }),
+    );
+    await waitFor(() =>
+      expect(input("accessKeyId")?.value).toBe("AKIAFROMFILE"),
+    );
+    expect(input("secretAccessKey")?.value).toBe("from-file");
+    expect(input("region")?.value).toBe("eu-west-2");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("says why a save was refused in the form, and keeps what was typed", async () => {
+    const { apiFetch } = await import("@/lib/api-fetch");
+    vi.mocked(apiFetch).mockResolvedValue(
+      new Response(JSON.stringify({ error: "AWS rejected this key." }), {
+        status: 400,
+      }),
+    );
+    renderFlow({ app: aws, fields: awsFields });
+    fireEvent.change(input("accessKeyId")!, { target: { value: "AKIATYPED" } });
+    fireEvent.change(input("secretAccessKey")!, {
+      target: { value: "s3cret" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Connect AWS" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /AWS rejected this key\./,
+    );
+    expect(input("accessKeyId")?.value).toBe("AKIATYPED");
+    expect(input("secretAccessKey")?.value).toBe("s3cret");
+    expect(
+      screen.getByRole("button", { name: "Save and retry" }),
+    ).toBeEnabled();
+  });
+
+  it("starts empty for a new connection, and asks nothing", async () => {
+    const { apiFetch } = await import("@/lib/api-fetch");
+    renderFlow({ app: aws, fields: awsFields });
+    expect(input("accessKeyId")?.value).toBe("");
+    expect(vi.mocked(apiFetch)).not.toHaveBeenCalled();
+  });
+
+  it("starts empty when the connection holds nothing", async () => {
+    const { apiFetch } = await import("@/lib/api-fetch");
+    const fetchMock = vi.mocked(apiFetch);
+    fetchMock.mockResolvedValue(held({}));
+    renderFlow({ app: aws, fields: awsFields, connectionId: "c1" });
+    await waitFor(() => expect(fetchMock).toHaveBeenCalled());
+    expect(input("accessKeyId")?.value).toBe("");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByText(/could not be loaded/)).toBeNull();
+  });
+
+  it("shows the default region, and says so, when the connection cannot be read", async () => {
+    const { apiFetch } = await import("@/lib/api-fetch");
+    const fetchMock = vi.mocked(apiFetch);
+    fetchMock.mockResolvedValue(new Response("", { status: 500 }));
+    renderFlow({ app: aws, fields: awsFields, connectionId: "c1" });
+    // Advanced opens by itself: the default is not saved out of sight.
+    await waitFor(() => expect(input("region")?.value).toBe("us-east-1"));
+    expect(
+      screen.getByText(
+        "The saved settings could not be loaded. Check these before you save.",
+      ),
+    ).toBeVisible();
+    expect(input("accessKeyId")?.value).toBe("");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("asks nothing for a form with no field to start from", async () => {
+    const { apiFetch } = await import("@/lib/api-fetch");
+    renderFlow({ connectionId: "c1" });
+    expect(vi.mocked(apiFetch)).not.toHaveBeenCalled();
   });
 });
 

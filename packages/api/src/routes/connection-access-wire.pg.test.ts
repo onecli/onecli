@@ -15,6 +15,7 @@
  *     survives a re-add of the same account (add-only), and still no
  *     session is given the service: a person adds a service to a session.
  */
+import { oneLevel } from "../testing/one-level";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { proofDatabaseUrl } from "../testing/pg-proof.js";
 
@@ -269,10 +270,7 @@ describe.skipIf(!PROOF_URL)(
         injectionConfig: { headerName: "x-api-key" },
       });
       expect(custom.allowedOnVault).toBe(false);
-      expect(await permissionsOf(custom.id)).toEqual({
-        service: null,
-        tools: [],
-      });
+      expect(await permissionsOf(custom.id)).toEqual(oneLevel(null));
       for (const session of [alpha, beta]) {
         expect(await servicesOf(session.id)).not.toContain(custom.id);
       }
