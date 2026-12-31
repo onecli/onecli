@@ -351,6 +351,10 @@ impl SummaryRequest<'_> {
 /// endpoint this app doesn't recognize).
 pub trait RequestSummarizer: Sync {
     fn summarize(&self, req: &SummaryRequest<'_>) -> Option<ApprovalSummary>;
+
+    /// Describe the target of a deletion from a permitted read. Check that
+    /// the answer names the requested id before adding any details.
+    fn describe_deletion(&self, _card: &mut ApprovalSummary, _id: &str, _current: &Value) {}
 }
 
 static GITHUB: github::GitHub = github::GitHub;
@@ -376,7 +380,7 @@ fn summarizer(provider: &str) -> Option<&'static dyn RequestSummarizer> {
         "github" | "github-app" => Some(&GITHUB),
         "microsoft-word" => Some(&ONEDRIVE),
         "gmail" => Some(&GMAIL),
-        "google-calendar" => Some(&GOOGLE_CALENDAR),
+        google_calendar::PROVIDER => Some(&GOOGLE_CALENDAR),
         "heyreach" => Some(&HEYREACH),
         "outlook-mail" => Some(&OUTLOOK_MAIL),
         "outlook-calendar" => Some(&OUTLOOK_CALENDAR),

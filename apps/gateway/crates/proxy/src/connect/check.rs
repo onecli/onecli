@@ -1401,7 +1401,7 @@ mod tests {
     /// refuses before the meter still answers as itself.
     #[tokio::test]
     async fn check_pg_answers_the_usage_meters_refusal_in_its_own_words() {
-        let Some(world) = world("gwchk-u-", None).await else {
+        let Some(world) = world("gwchk-usage-", None).await else {
             return;
         };
         let meter = TestMeter {
