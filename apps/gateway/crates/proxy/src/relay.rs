@@ -6,6 +6,7 @@
 //! second copy of a byte pump is how one of them ends up closing on a rule the
 //! other does not.
 
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -116,36 +117,71 @@ where
 {
     let mut buf = vec![0u8; BUFFER_SIZE];
     loop {
-        // Wait only for what is left of the pipe's idle budget. When this
-        // direction's wait runs out, the loop recomputes it: the other
-        // direction may have moved bytes meanwhile, in which case there is
-        // budget left; if not, the pipe is idle and this direction ends.
-        let remaining = idle.saturating_sub(activity.idle_for());
-        if remaining.is_zero() {
+        let Some(read) = unless_idle(reader.read(&mut buf), idle, activity).await else {
             return Ok(());
-        }
-        let n = match tokio::time::timeout(remaining, reader.read(&mut buf)).await {
-            Ok(Ok(0)) => break,
-            Ok(Ok(n)) => n,
-            Ok(Err(e)) => return Err(e),
-            Err(_elapsed) => continue,
         };
-        writer.write_all(&buf[..n]).await?;
-        // A TLS writer holds bytes it was given until flushed; without this the
-        // tail of a message waits for the peer's next write.
-        writer.flush().await?;
+        let n = read?;
+        if n == 0 {
+            break;
+        }
+        // Bytes that arrived late in a quiet spell get a whole `idle` to be
+        // written, not the little that was left of it.
+        activity.touch();
+
+        let write = async {
+            let mut rest = &buf[..n];
+            while !rest.is_empty() {
+                let taken = writer.write(rest).await?;
+                if taken == 0 {
+                    return Err(std::io::Error::from(std::io::ErrorKind::WriteZero));
+                }
+                // A peer that takes its bytes slowly is still using the pipe.
+                activity.touch();
+                rest = &rest[taken..];
+            }
+            // A TLS writer holds bytes it was given until flushed; without this the
+            // tail of a message waits for the peer's next write.
+            writer.flush().await
+        };
+        // A peer that stopped reading blocks the write for as long as it likes,
+        // so the write is bounded like the read.
+        let Some(written) = unless_idle(write, idle, activity).await else {
+            return Ok(());
+        };
+        written?;
         moved.fetch_add(n as u64, Ordering::Relaxed);
         activity.touch();
     }
     // EOF: pass the half-close on. Best effort: a peer that has already
     // gone away makes this fail, and that changes nothing about the outcome.
-    let _ = writer.shutdown().await;
+    let _ = unless_idle(writer.shutdown(), idle, activity).await;
     Ok(())
+}
+
+/// Wait for `step`, or `None` once the pipe has been idle for `idle`.
+///
+/// Each wait is only for what is left of the pipe's idle budget. When it runs
+/// out the budget is recomputed: the other direction may have moved bytes
+/// meanwhile, in which case `step` carries on where it was; if not, the pipe is
+/// idle.
+async fn unless_idle<F: Future>(step: F, idle: Duration, activity: &Activity) -> Option<F::Output> {
+    let mut step = std::pin::pin!(step);
+    loop {
+        let remaining = idle.saturating_sub(activity.idle_for());
+        if remaining.is_zero() {
+            return None;
+        }
+        if let Ok(output) = tokio::time::timeout(remaining, step.as_mut()).await {
+            return Some(output);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
     use tokio::io::duplex;
 
     const IDLE: Duration = Duration::from_secs(5);
@@ -304,5 +340,174 @@ mod tests {
         result.expect("relay ends cleanly");
         assert_eq!(meter.to_client(), 30);
         assert_eq!(meter.to_server(), 11);
+    }
+
+    /// Let a pipe whose server stopped reading run dry: `sent` bytes from the
+    /// client, then silence. Returns how long the relay took to give up.
+    async fn time_to_close_with_a_stuck_server(sent: usize) -> Duration {
+        let (mut client_near, mut client_far) = duplex(64 * 1024);
+        let (server_near, _server_never_reads) = duplex(16);
+        // Buffers like a TLS writer: a small message blocks in the flush, one
+        // bigger than the buffer already in the write.
+        let mut server_near = tokio::io::BufStream::new(server_near);
+        let meter = Meter::default();
+        client_far.write_all(&vec![b'x'; sent]).await.unwrap();
+
+        let started = Instant::now();
+        tokio::time::timeout(
+            IDLE * 10,
+            relay(&mut client_near, &mut server_near, IDLE, &meter),
+        )
+        .await
+        .expect("the relay gave up on the stuck server")
+        .expect("idle is a clean end");
+        started.elapsed()
+    }
+
+    /// A peer that stopped reading does not hold the pipe open past `idle`,
+    /// whether the bytes are stuck in the flush or in the write itself.
+    #[tokio::test(start_paused = true)]
+    async fn closes_when_a_write_is_stuck_for_the_whole_idle_time() {
+        for sent in [200, 40_000] {
+            let elapsed = time_to_close_with_a_stuck_server(sent).await;
+            assert!(
+                elapsed >= IDLE,
+                "{sent} bytes: closed after {elapsed:?}, before idle"
+            );
+            assert!(
+                elapsed < IDLE * 2,
+                "{sent} bytes: closed after {elapsed:?}, long after idle"
+            );
+        }
+    }
+
+    /// A message that arrives when the idle time is nearly over still gets
+    /// through to a peer that is slow to take it, even one with no room for
+    /// its first byte yet.
+    #[tokio::test(start_paused = true)]
+    async fn a_message_late_in_a_quiet_spell_still_reaches_a_slow_reader() {
+        let (mut client_near, mut client_far) = duplex(64 * 1024);
+        let (mut server_near, mut server_far) = duplex(16);
+        let meter = Meter::default();
+
+        let relayed = async { relay(&mut client_near, &mut server_near, IDLE, &meter).await };
+        let traffic = async {
+            // Fills the pipe to the server, so the late message has to wait.
+            client_far.write_all(&[b'x'; 16]).await.unwrap();
+            tokio::time::sleep(IDLE - Duration::from_millis(10)).await;
+            client_far.write_all(&[b'x'; 200]).await.unwrap();
+            tokio::time::sleep(IDLE / 2).await;
+            let mut buf = [0u8; 216];
+            server_far.read_exact(&mut buf).await.unwrap();
+            client_far.shutdown().await.unwrap();
+            server_far.shutdown().await.unwrap();
+        };
+        // Bounded: a relay that gives up early leaves the reader waiting.
+        let (result, ()) =
+            tokio::time::timeout(IDLE * 10, async { tokio::join!(relayed, traffic) })
+                .await
+                .expect("every byte arrived");
+        result.expect("relay ends cleanly");
+        assert_eq!(meter.to_server(), 216);
+    }
+
+    /// The other direction still moving bytes keeps a slow write waiting,
+    /// exactly as it keeps a quiet read waiting.
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_direction_keeps_a_stuck_write_alive() {
+        let (mut client_near, mut client_far) = duplex(64 * 1024);
+        let (mut server_near, mut server_far) = duplex(16);
+        let meter = Meter::default();
+
+        let relayed = async { relay(&mut client_near, &mut server_near, IDLE, &meter).await };
+        let traffic = async {
+            client_far.write_all(&[b'x'; 200]).await.unwrap();
+            // The server talks for 3 × idle before it reads anything.
+            for _ in 0..6 {
+                tokio::time::sleep(IDLE / 2).await;
+                server_far.write_all(b"chunk").await.unwrap();
+                let mut buf = [0u8; 5];
+                client_far.read_exact(&mut buf).await.unwrap();
+            }
+            let mut buf = [0u8; 200];
+            server_far.read_exact(&mut buf).await.unwrap();
+            client_far.shutdown().await.unwrap();
+            server_far.shutdown().await.unwrap();
+        };
+        // Bounded: a relay that gives up early leaves the reader waiting.
+        let (result, ()) =
+            tokio::time::timeout(IDLE * 10, async { tokio::join!(relayed, traffic) })
+                .await
+                .expect("every byte arrived");
+        result.expect("relay ends cleanly");
+        assert_eq!(meter.to_server(), 200);
+        assert_eq!(meter.to_client(), 30);
+    }
+
+    /// A peer that takes one message a little at a time is slow, not idle,
+    /// however many idle spells the whole message needs.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_reader_gets_the_whole_message() {
+        let (mut client_near, mut client_far) = duplex(64 * 1024);
+        let (mut server_near, mut server_far) = duplex(16);
+        let meter = Meter::default();
+
+        let relayed = async { relay(&mut client_near, &mut server_near, IDLE, &meter).await };
+        let traffic = async {
+            client_far.write_all(&[b'x'; 160]).await.unwrap();
+            // Ten reads, half an idle spell apart: five spells in all.
+            for _ in 0..10 {
+                tokio::time::sleep(IDLE / 2).await;
+                let mut buf = [0u8; 16];
+                server_far.read_exact(&mut buf).await.unwrap();
+            }
+            client_far.shutdown().await.unwrap();
+            server_far.shutdown().await.unwrap();
+        };
+        let (result, ()) =
+            tokio::time::timeout(IDLE * 10, async { tokio::join!(relayed, traffic) })
+                .await
+                .expect("every byte arrived");
+        result.expect("relay ends cleanly");
+        assert_eq!(meter.to_server(), 160);
+    }
+
+    /// A peer that never finishes its close (a TLS goodbye it does not read)
+    /// is given up on like any other silence.
+    #[tokio::test(start_paused = true)]
+    async fn closes_when_passing_the_half_close_on_is_stuck() {
+        struct NeverCloses;
+        impl AsyncWrite for NeverCloses {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Pending
+            }
+        }
+
+        let (mut client_near, mut client_far) = duplex(64);
+        let (server_reads, _server_silent) = duplex(64);
+        let mut server_near = tokio::io::join(server_reads, NeverCloses);
+        let meter = Meter::default();
+        client_far.shutdown().await.unwrap();
+
+        tokio::time::timeout(
+            IDLE * 10,
+            relay(&mut client_near, &mut server_near, IDLE, &meter),
+        )
+        .await
+        .expect("the relay gave up on the stuck close")
+        .expect("idle is a clean end");
     }
 }
