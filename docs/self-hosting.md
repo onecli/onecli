@@ -101,7 +101,9 @@ git pull && pnpm install && pnpm run setup --upgrade
 ```
 
 Both pull the images before they stop anything, so when a pull fails, the
-install you have keeps running.
+install you have keeps running. The one exception is an install from before
+3.2 whose database does not answer: the one-liner has to start it again to
+see whether it needs 3.1.0 first, so it fetches 3.1.0 after the stop.
 
 ### From a release before 3.2
 
