@@ -21,6 +21,20 @@ use db::PrincipalSet;
 
 use crate::{ForwardResponseBody, ProxyContext};
 
+/// The limit that lets nothing through: what a stored limit becomes when this
+/// build cannot read or apply it. No limit a person sets has this shape, and
+/// every build refuses it ([`RequestScope::allows_nothing`]).
+#[must_use]
+pub fn nothing_allowed() -> Value {
+    serde_json::json!({ "nothingAllowed": true })
+}
+
+/// Whether `policy` is [`nothing_allowed`].
+#[must_use]
+pub fn is_nothing_allowed(policy: Option<&Value>) -> bool {
+    policy.is_some_and(|p| p.get("nothingAllowed").is_some())
+}
+
 /// What a connection's credential may reach, per request.
 ///
 /// A connection can carry a JSON policy (the rule's conditions) saying which
@@ -34,6 +48,13 @@ pub trait RequestScope: Send + Sync {
         None
     }
 
+    /// Whether a limit stored on a connection of `provider` is one this build
+    /// can read and enforce. Default: never, so a limit left in the database
+    /// refuses in a build that has no limits, and is not ignored.
+    fn can_apply(&self, _provider: &str, _stored: &Value) -> bool {
+        false
+    }
+
     /// Two policies composed into one, while rules are folded. Default: the
     /// one that is present (the result is only ever read by [`attach`]).
     ///
@@ -42,9 +63,10 @@ pub trait RequestScope: Send + Sync {
         a.or(b).cloned()
     }
 
-    /// Whether a policy allows nothing at all. Default: never.
-    fn allows_nothing(&self, _policy: Option<&Value>) -> bool {
-        false
+    /// Whether a policy allows nothing at all. Default: only the limit that
+    /// could not be applied.
+    fn allows_nothing(&self, policy: Option<&Value>) -> bool {
+        is_nothing_allowed(policy)
     }
 
     /// The answer to a request whose policy allows nothing.
@@ -83,6 +105,22 @@ pub trait RequestScope: Send + Sync {
 
     /// Whether the per-request check needs the buffered request body.
     fn needs_body(&self, _policy: Option<&Value>, _host: &str, _method: &str, _path: &str) -> bool {
+        false
+    }
+
+    /// Whether the check of this request would read its body under some limit,
+    /// whatever the limit is now: a call that waits may meet a new one.
+    fn may_need_body(&self, _host: &str, _method: &str, _path: &str) -> bool {
+        false
+    }
+
+    /// Whether a request goes on from an earlier one and does not say what it
+    /// reaches, so [`check`] lets it through on the word of that earlier
+    /// check. Under another limit than that one's, it proves nothing.
+    /// Default: no request does.
+    ///
+    /// [`check`]: RequestScope::check
+    fn relies_on_an_earlier_check(&self, _host: &str, _path: &str) -> bool {
         false
     }
 
@@ -363,6 +401,8 @@ mod tests {
         assert!(!scope.mints_narrowed_token("github-app"));
         assert!(!scope.checks_each_request("dropbox"));
         assert!(!scope.needs_body(Some(&policy), "api.dropboxapi.com", "POST", "/2/files"));
+        assert!(!scope.may_need_body("api.dropboxapi.com", "POST", "/2/files"));
+        assert!(!scope.relies_on_an_earlier_check("api.dropboxapi.com", "/2/files"));
         let headers = hyper::HeaderMap::new();
         let request = ScopedRequest {
             host: "api.dropboxapi.com",

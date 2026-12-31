@@ -1,6 +1,5 @@
 import type { Prisma } from "@onecli/db";
 import { permissionWriteOf } from "../lib/permission-levels";
-import { getRuleActionGate } from "../providers";
 import { getServiceLinkHooks } from "../providers/hooks/service-link-hooks";
 import { inTx } from "./audit-service";
 import { ServiceError } from "./errors";
@@ -8,19 +7,17 @@ import {
   assertPermissionWrite,
   deleteServicePermissionsInTx,
   loadVaultPermissionRules,
-  permissionRowsOf,
+  readingOf,
   servicePermissionsFrom,
   toolsWithOwnRow,
-  writeAsks,
   writeServicePermissionsInTx,
 } from "./permission-service";
 import type {
-  PermissionRuleRow,
   PermissionService,
   PermissionWrite,
   ServicePermissions,
 } from "./permission-service";
-import { gatedActions, lockScope, publishDraftInTx } from "./policy-service";
+import { lockScope, publishDraftInTx } from "./policy-service";
 import type { PolicyScopeBase } from "./policy-service";
 import type { VaultScope } from "./tenant-scope";
 
@@ -109,33 +106,6 @@ export const writeOf = (permissions: ServicePermissions): PermissionWrite => {
   });
 };
 
-/**
- * What a write would read back as, through the reader the gateway mirrors.
- * The check for "nothing to change" compares these, never the raw rows.
- */
-const readingOf = (
-  service: PermissionService,
-  write: PermissionWrite,
-): ServicePermissions =>
-  servicePermissionsFrom(
-    service,
-    permissionRowsOf(service, write).map(
-      (row): PermissionRuleRow => ({
-        action: row.level === "never" ? "block" : "allow",
-        requireApproval: row.level === "ask",
-        targets: [
-          {
-            kind: "connection",
-            secretId: null,
-            appConnectionId: service.id,
-            appTools: row.tools,
-            method: row.method,
-          },
-        ],
-      }),
-    ),
-  );
-
 const sameReading = (a: ServicePermissions, b: ServicePermissions): boolean =>
   a.service === b.service &&
   a.otherReads === b.otherReads &&
@@ -214,12 +184,8 @@ export const allowToolsOnVault = (
     if (sameReading(permissions, readingOf(service, write))) {
       return { changed: false };
     }
-    if (writeAsks(write)) {
-      await getRuleActionGate().assertAllowed(
-        base(scope),
-        gatedActions({ requireApproval: true }),
-      );
-    }
+    // No plan gate: this only takes approvals away, so there is no new one
+    // to ask about (`assertLevelsAllowed`).
     await deleteServicePermissionsInTx(tx, scope.workspaceId, service);
     await writeServicePermissionsInTx(
       tx,

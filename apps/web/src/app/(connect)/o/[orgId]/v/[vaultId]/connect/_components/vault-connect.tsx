@@ -15,8 +15,23 @@ export interface VaultConnectProps {
 export const VaultConnect = ({ orgId, vaultId }: VaultConnectProps) => {
   const ask = readVaultLink(useSearchParams());
   if (ask.kind === "add_app")
-    return <AppLinkConnect orgId={orgId} vaultId={vaultId} appId={ask.app} />;
+    return (
+      <AppLinkConnect
+        orgId={orgId}
+        vaultId={vaultId}
+        appId={ask.app}
+        another={ask.another}
+        sessionId={ask.session}
+      />
+    );
   if (ask.kind === "add_host")
-    return <HostKeyConnect orgId={orgId} vaultId={vaultId} host={ask.host} />;
+    return (
+      <HostKeyConnect
+        orgId={orgId}
+        vaultId={vaultId}
+        host={ask.host}
+        sessionId={ask.session}
+      />
+    );
   return <ScreenNotFound />;
 };

@@ -1610,6 +1610,8 @@ describe.skipIf(!PROOF_URL)("agent session routes (real PostgreSQL)", () => {
         url: null,
         app: null,
         approveUrl: null,
+        accounts: [],
+        anotherUrl: null,
       });
       expect(gateway.checks).toEqual([
         {
@@ -1684,6 +1686,10 @@ describe.skipIf(!PROOF_URL)("agent session routes (real PostgreSQL)", () => {
         url: link,
         app: { id: "gmail", name: "Gmail" },
         approveUrl: null,
+        accounts: [],
+        anotherUrl: expect.stringMatching(
+          new RegExp(`/v/[^/?]+\\?add=gmail&another=1&session=${session.id}$`),
+        ),
       });
       expect(await ask({ service: "api.stripe.com:443" })).toHaveProperty(
         "status",

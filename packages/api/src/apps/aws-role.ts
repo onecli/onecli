@@ -1,4 +1,5 @@
 import { DEFAULT_AWS_REGION } from "./aws";
+import { ConnectInputError } from "./connect-input-error";
 import type { AppDefinition, OAuthExchangeResult } from "./types";
 
 const AWS_ROLE_ARN_PATTERN = /^arn:aws:iam::\d{12}:role\/.+$/;
@@ -12,24 +13,24 @@ const exchangeCredentials = async (
   const region = fields.region?.trim() || DEFAULT_AWS_REGION;
 
   if (!roleArn) {
-    throw new Error("Role ARN is required");
+    throw new ConnectInputError("Role ARN is required");
   }
   // Server-filled (`serverFields` below), never user input — an empty value
   // here means the org's external ID could not be resolved, not that a user
   // left a box blank. Assuming the role without it would drop the
   // confused-deputy protection the id exists for, so refuse instead.
   if (!externalId) {
-    throw new Error(
+    throw new ConnectInputError(
       "Could not resolve this organization's AWS external ID. Please try again.",
     );
   }
   if (!AWS_ROLE_ARN_PATTERN.test(roleArn)) {
-    throw new Error(
+    throw new ConnectInputError(
       "Invalid Role ARN format. Expected arn:aws:iam::<account-id>:role/<role-name>",
     );
   }
   if (!AWS_REGION_PATTERN.test(region)) {
-    throw new Error(
+    throw new ConnectInputError(
       "Invalid region format. Expected format like us-east-1, eu-west-2",
     );
   }
@@ -53,6 +54,7 @@ const exchangeCredentials = async (
       // nobody assume it: the external id does that, and is not here.
       roleArn,
       accountId,
+      accountName: accountId,
       tags: [region, accountId],
     },
   };

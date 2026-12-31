@@ -12,7 +12,8 @@ import { proofDatabaseUrl } from "../testing/pg-proof.js";
  *   - a second write of the same levels stores the same rows;
  *   - set alike again, the rows are the ones from before they were two;
  *   - "Always allow" on a tool leaves both levels as they were;
- *   - the plan gate is asked for a "Needs approval" in either level.
+ *   - the plan gate is asked for a "Needs approval" in either level;
+ *   - the rules read for one service are its own, and read the same.
  *
  * Env-gated like the other proof suites (POLICY_PROOF_DATABASE_URL).
  */
@@ -91,7 +92,7 @@ const toolRowCount = async () =>
 const put = async (connection: Connection, write: Write) => {
   const service = { table: "connection" as const, ...connection };
   permissions.assertPermissionWrite(service, write);
-  await permissions.assertLevelsAllowed(VAULT, write);
+  await permissions.assertLevelsAllowed(ORG, VAULT, service, write);
   await permissions.withVaultPolicyTx(VAULT, USER, async (tx) => {
     await permissions.deleteServicePermissionsInTx(tx, VAULT, service);
     await permissions.writeServicePermissionsInTx(
@@ -250,6 +251,31 @@ describe.skipIf(!PROOF_URL)(
       ).toEqual({ changed: false });
     });
 
+    it("reads one service's rules without the rest of the vault's", async () => {
+      const other = await connections.createConnection(
+        { workspaceId: VAULT },
+        "attio",
+        CREDS,
+        { userId: USER, label: "Second" },
+      );
+      await put(attio, { service: "allow", otherReads: "ask", tools: [] });
+      const service = { table: "connection" as const, ...attio };
+      const all = await permissions.loadVaultPermissionRules(ORG, VAULT);
+      const own = await permissions.loadVaultPermissionRules(
+        ORG,
+        VAULT,
+        db,
+        service,
+      );
+      const named = (rules: typeof all) =>
+        new Set(rules.flatMap((r) => r.targets.map((t) => t.appConnectionId)));
+      expect(named(all)).toEqual(new Set([attio.id, other.id]));
+      expect(named(own)).toEqual(new Set([attio.id]));
+      expect(permissions.servicePermissionsFrom(service, own)).toEqual(
+        permissions.servicePermissionsFrom(service, all),
+      );
+    });
+
     it("asks the plan gate for a Needs approval in either level", async () => {
       const asked: string[][] = [];
       (await import("../providers")).initRuleActionGate({
@@ -262,6 +288,10 @@ describe.skipIf(!PROOF_URL)(
       await put(attio, { service: "allow", otherReads: "ask", tools: [] });
       expect(asked).toHaveLength(1);
       await put(attio, { service: "never", otherWrites: "ask", tools: [] });
+      expect(asked).toHaveLength(2);
+      // The same again, and with one level less strict: nothing new asks.
+      await put(attio, { service: "never", otherWrites: "ask", tools: [] });
+      await put(attio, { service: "allow", otherWrites: "ask", tools: [] });
       expect(asked).toHaveLength(2);
     });
   },

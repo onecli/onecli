@@ -30,7 +30,9 @@ export const ActivityTableHeader = ({
   <TableHeader>
     <TableRow className="hover:bg-transparent">
       <TableHead className="w-20">Time</TableHead>
-      {showSession ? <TableHead className="w-36">Session</TableHead> : null}
+      {showSession ? (
+        <TableHead className="w-36 xl:w-44">Session</TableHead>
+      ) : null}
       {compact ? null : <TableHead className="w-24">Method</TableHead>}
       <TableHead className="min-w-48">Endpoint</TableHead>
       <TableHead className="w-16">Status</TableHead>

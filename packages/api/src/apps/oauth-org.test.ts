@@ -356,6 +356,7 @@ vi.mock("./registry", () => ({
 }));
 
 import { initCrypto } from "../providers";
+import { initProductEvents } from "../providers/hooks/product-events";
 import { initAccessCheck } from "../providers/access-check";
 import { initServiceLinkHooks } from "../providers/hooks/service-link-hooks";
 import { membershipAccessCheck } from "../testing/membership-access-check";
@@ -385,7 +386,22 @@ const auth: AuthContext = {
   organizationId: "org-1",
 };
 
+/** What the build is told: an organization's service is in no vault. */
+const told = {
+  vaultCreated: vi.fn(),
+  serviceConnected: vi.fn(),
+  serviceReconnected: vi.fn(),
+  serviceConnectFailed: vi.fn(),
+};
+const connectOf = (app: string) => ({
+  userId: "user-1",
+  vaultId: null,
+  service: { app },
+});
+
 beforeEach(() => {
+  vi.clearAllMocks();
+  initProductEvents(told);
   store.members = [
     { organizationId: "org-1", userId: "user-1", role: "owner" },
   ];
@@ -468,6 +484,56 @@ describe("orgConnect", () => {
     expect(store.connections[0]?.credentials).toBe(
       'enc:{"access_token":"refreshed"}',
     );
+  });
+
+  it("keeps one more unnamed key beside the first only when asked to", async () => {
+    const add = (access_token: string, another?: boolean) =>
+      orgConnect(
+        auth,
+        "keyapp",
+        "org-1",
+        { access_token },
+        { metadata: { name: "Key App" }, another },
+      );
+    const held = () => store.connections.map((c) => [c.label, c.credentials]);
+
+    await add("one");
+    await add("two", true);
+    expect(held()).toEqual([
+      ["Key App", 'enc:{"access_token":"one"}'],
+      ["Key App 2", 'enc:{"access_token":"two"}'],
+    ]);
+    await add("three");
+    expect(held()).toEqual([
+      ["Key App", 'enc:{"access_token":"three"}'],
+      ["Key App 2", 'enc:{"access_token":"two"}'],
+    ]);
+  });
+
+  it("keeps a key of a second workspace beside the first", async () => {
+    const add = (access_token: string, workspaceId: string) =>
+      orgConnect(
+        auth,
+        "keyapp",
+        "org-1",
+        { access_token },
+        {
+          metadata: {
+            email: "sam@acme.com",
+            workspaceId,
+            workspaceName: `Space ${workspaceId}`,
+          },
+          another: true,
+        },
+      );
+    await add("one", "w1");
+    await add("two", "w2");
+    await add("one again", "w1");
+    await add("two again", "w2");
+    expect(store.connections.map((c) => [c.label, c.credentials])).toEqual([
+      ["sam@acme.com", 'enc:{"access_token":"one again"}'],
+      ["sam@acme.com (Space w2)", 'enc:{"access_token":"two again"}'],
+    ]);
   });
 
   it("does not expose or reconnect another organization's connection ID", async () => {
@@ -946,6 +1012,14 @@ describe("tryHandleOrgCallback (shared-callback interceptor)", () => {
       "http://dashboard.example/app-connect/oauthapp?status=success",
     );
     expect(store.connections).toHaveLength(1);
+    // Told of the first, and not of the one signed in to again.
+    expect(told.serviceConnected).toHaveBeenCalledExactlyOnceWith(
+      connectOf("oauthapp"),
+      expect.any(Date),
+    );
+    expect(told.serviceReconnected).toHaveBeenCalledExactlyOnceWith(
+      connectOf("oauthapp"),
+    );
   });
 
   it("exchanges with the level signed into the state", async () => {
@@ -1046,8 +1120,32 @@ describe("tryHandleOrgCallback (shared-callback interceptor)", () => {
     const location = res?.headers.get("location") ?? "";
     expect(location).toContain("/app-connect/oauthapp?status=error");
     expect(location).toContain(encodeURIComponent("exchange refused"));
+    expect(told.serviceConnectFailed).toHaveBeenCalledExactlyOnceWith(
+      connectOf("oauthapp"),
+      { stage: "exchange", code: "exchange_failed" },
+    );
     expect(store.connections).toHaveLength(0);
     expect(store.orgFlushes).toEqual([]);
+  });
+
+  it("a failed sign-in hands the organization and the connection back, so a retry names them", async () => {
+    store.throwOnExchange = true;
+
+    const res = await tryHandleOrgCallback(
+      new Request(
+        `http://api.example/v1/apps/oauthapp/callback?error=access_denied&state=${encodeURIComponent(
+          orgState({ connectionId: "conn-1" }),
+        )}`,
+        { headers: { host: "api.example" } },
+      ),
+      "oauthapp",
+    );
+
+    const location = new URL(res?.headers.get("location") ?? "");
+    expect(location.searchParams.get("status")).toBe("error");
+    expect(location.searchParams.get("reason")).toBe("cancelled");
+    expect(location.searchParams.get("orgId")).toBe("org-1");
+    expect(location.searchParams.get("connectionId")).toBe("conn-1");
   });
 });
 

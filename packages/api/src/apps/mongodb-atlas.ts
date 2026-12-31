@@ -1,3 +1,4 @@
+import { ConnectInputError } from "./connect-input-error";
 import type { AppDefinition, OAuthExchangeResult } from "./types";
 import { exchangeClientCredentials } from "./oauth/client-credentials";
 
@@ -9,7 +10,7 @@ const exchangeCredentials = async (
   const { clientId, clientSecret } = fields;
 
   if (!clientId || !clientSecret) {
-    throw new Error("Client ID and Client Secret are required");
+    throw new ConnectInputError("Client ID and Client Secret are required");
   }
 
   const { credentials, accessToken } = await exchangeClientCredentials({

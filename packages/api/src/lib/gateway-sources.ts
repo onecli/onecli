@@ -6,7 +6,7 @@ import { logger } from "./logger";
 /**
  * The gateway's door for sources (`POST /internal/sources/*`): connect,
  * disconnect, status, entries and check. The gateway holds each
- * connection (the sealed token, the live link to a listener) and reads
+ * connection (the sealed token, its sign-in at the provider) and reads
  * the providers, so these ask it and never a provider directly.
  *
  * The api proves itself with `GATEWAY_INTERNAL_SECRET` and names the
@@ -18,7 +18,7 @@ import { logger } from "./logger";
  * redirect is never followed, as in `gateway-invalidate.ts`.
  */
 
-/** How long each call may hold its caller. A pairing waits on a listener. */
+/** How long each call may hold its caller. A connect signs in at the provider. */
 const TIMEOUT_MS = {
   connect: 30_000,
   disconnect: 10_000,
@@ -71,12 +71,6 @@ const errorOf = async (res: Response): Promise<ServiceError> => {
         "CONFLICT",
         "not_connected",
         "This secret manager is not connected to the vault.",
-      );
-    case "NOT_SUPPORTED":
-      return refusal(
-        "UNPROCESSABLE",
-        "not_supported",
-        "This secret manager cannot do that.",
       );
     case "CONNECTION_REJECTED":
       return refusal(
@@ -152,11 +146,7 @@ export const disconnectSource = async (scope: SourceScope): Promise<boolean> =>
   (await call("disconnect", scope, {}, z.object({ disconnected: z.boolean() })))
     .disconnected;
 
-export const SOURCE_PROBLEMS = [
-  "unavailable",
-  "listener_offline",
-  "rejected",
-] as const;
+export const SOURCE_PROBLEMS = ["unavailable", "rejected"] as const;
 
 export type SourceProblem = (typeof SOURCE_PROBLEMS)[number];
 
@@ -198,7 +188,10 @@ const entrySchema = z.object({
   ref: z.string().max(1024).nullable(),
 });
 
-/** The entries under `parent`, or those `search` finds. All of them. */
+/**
+ * The entries under `parent`, or the top level without one, whose name
+ * contains `search`. The gateway's cap is the one read here.
+ */
 export const sourceEntries = async (
   scope: SourceScope,
   query: { parent?: string; search?: string },
@@ -218,6 +211,7 @@ export const SOURCE_CHECK_RESULTS = [
   "not_header_safe",
   "invalid_ref",
   "not_connected",
+  "rejected",
   "unavailable",
   "rate_limited",
 ] as const;

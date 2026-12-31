@@ -101,7 +101,6 @@ fn source_failure(error: SourceError) -> Response {
         SourceError::InvalidParams => (StatusCode::BAD_REQUEST, "INVALID_BODY"),
         SourceError::UnknownProvider => (StatusCode::UNPROCESSABLE_ENTITY, "UNKNOWN_PROVIDER"),
         SourceError::Rejected => (StatusCode::UNPROCESSABLE_ENTITY, "CONNECTION_REJECTED"),
-        SourceError::NotSupported => (StatusCode::UNPROCESSABLE_ENTITY, "NOT_SUPPORTED"),
         SourceError::InvalidRef => (StatusCode::UNPROCESSABLE_ENTITY, "INVALID_REF"),
         SourceError::NotHeaderSafe => (StatusCode::UNPROCESSABLE_ENTITY, "NOT_HEADER_SAFE"),
         SourceError::NotConnected => (StatusCode::NOT_FOUND, "NOT_CONNECTED"),

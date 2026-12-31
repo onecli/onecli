@@ -332,10 +332,8 @@ impl PolicyEngine {
                     Arc::clone(&crypto),
                 )),
                 Arc::new(BitwardenSourceProvider::new(
-                    // Never dialed by a test that does not pair.
-                    BitwardenConfig {
-                        proxy_url: "ws://127.0.0.1:9".into(),
-                    },
+                    // Never dialed by a test that does not connect.
+                    BitwardenConfig::default(),
                     pool.clone(),
                     Arc::clone(&crypto),
                 )),

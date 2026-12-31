@@ -14,6 +14,14 @@ export const isNotFound = (error: unknown): boolean =>
   error instanceof V2ApiError && error.status === 404;
 
 /**
+ * A write refused because the organization's plan lacks what it adds, and
+ * not because of who asks: the API says so in a detail of the same `403`.
+ */
+export const isPlanRefusal = (error: unknown): boolean =>
+  error instanceof V2ApiError &&
+  error.details.some((detail) => detail.issue === "plan_required");
+
+/**
  * A refusal that asking again will not change: not signed in, not allowed,
  * no such thing. A `429` is a wait, never this.
  */

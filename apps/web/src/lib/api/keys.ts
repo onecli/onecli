@@ -113,6 +113,30 @@ export const queryKeysFor = (apiScope: ApiScope) => {
        *  (the page an app's connect returns to). */
       linkedVault: (vaultId: string) =>
         [...queryKeys.v2.root(), "linked-vault", vaultId] as const,
+      /** The agent session whose link opened a connect, with the
+       *  organization that holds it, for the page the connect ends on. Its
+       *  address may name no organization, so it is keyed by the link's
+       *  ids, and by the account that address names (null: it names none). */
+      connectSession: (
+        vaultId: string,
+        sessionId: string,
+        serviceId: string | null,
+      ) =>
+        [
+          ...queryKeys.v2.root(),
+          "connect-session",
+          vaultId,
+          sessionId,
+          serviceId,
+        ] as const,
+      /** The account such a page's address names, with no session asked. */
+      connectedAccount: (vaultId: string, serviceId: string | null) =>
+        [
+          ...queryKeys.v2.root(),
+          "connected-account",
+          vaultId,
+          serviceId,
+        ] as const,
       vaults: {
         root: (orgId?: string) =>
           [...queryKeys.v2.root(orgId), "vaults"] as const,
@@ -325,7 +349,9 @@ export const queryKeysFor = (apiScope: ApiScope) => {
       /** `/v2/agent-sessions`. The vault and the state are their own
        *  parts, so one vault's lists share a prefix. */
       agentSessions: {
-        root: () => [...queryKeys.v2.root(), "agent-sessions"] as const,
+        /** `orgId`: another organization's, as `v2.root` reads it. */
+        root: (orgId?: string) =>
+          [...queryKeys.v2.root(orgId), "agent-sessions"] as const,
         /** Every list, and no single session. */
         lists: () => [...queryKeys.v2.agentSessions.root(), "list"] as const,
         /** One vault's lists (null: every vault's), every state, search

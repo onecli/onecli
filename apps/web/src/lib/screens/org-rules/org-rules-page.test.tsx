@@ -32,9 +32,11 @@ const gate = vi.hoisted(() => ({
   guarded: [] as string[],
   // Made-up words: this also runs in the open-source build.
   words: {
-    tab: "tab-word",
+    locked: "locked-word",
     limitLocked: "limit-locked-word",
     limitKept: "limit-kept-word",
+    approvalLocked: "approval-locked-word",
+    approvalKept: "approval-kept-word",
     seeOptions: "options-word",
   },
 }));
@@ -101,12 +103,15 @@ const rule = (over: Partial<OrgRule> = {}): OrgRule => ({
   ...over,
 });
 
-const refusal = (status: number) =>
+const refusal = (
+  status: number,
+  details: { field: string; issue: string; message: string }[] = [],
+) =>
   new V2ApiError({
     status,
     code: status === 403 ? "forbidden" : "internal",
     message: "No.",
-    details: [],
+    details,
     requestId: "req-1",
   });
 
@@ -330,6 +335,40 @@ describe("Organization rules", () => {
     expect(keys.size).toBe(1);
   });
 
+  it("asks again under a new key once the rule changed, or the plan refused it", async () => {
+    // The API keeps a refusal under its key: sent again it would answer the
+    // same, and another rule under that key is a conflict.
+    show([]);
+    await userEvent.click(
+      await screen.findByRole("button", { name: "New rule" }),
+    );
+    const dialog = await screen.findByRole("dialog");
+    const name = within(dialog).getByLabelText("Name");
+    await userEvent.type(name, "Ask first");
+    await userEvent.type(
+      within(dialog).getByLabelText("Host"),
+      "api.example.com",
+    );
+    const create = within(dialog).getByRole("button", { name: "Create rule" });
+    rulesApi.create
+      .mockRejectedValueOnce(refusal(422))
+      .mockRejectedValueOnce(
+        refusal(403, [
+          { field: "plan", issue: "plan_required", message: "developer" },
+        ]),
+      )
+      .mockResolvedValueOnce(rule());
+    await userEvent.click(create);
+    await within(dialog).findByText("No.");
+    await userEvent.type(name, "!");
+    await userEvent.click(create);
+    await within(dialog).findByText(/plan does not include/);
+    await userEvent.click(create);
+    await waitFor(() => expect(rulesApi.create).toHaveBeenCalledTimes(3));
+    const keys = rulesApi.create.mock.calls.map((call) => call[1]);
+    expect(new Set(keys).size).toBe(3);
+  });
+
   it("names a rule's vaults in the table, and creates one for chosen vaults", async () => {
     show([rule({ identities: [{ type: "vault", id: "v2" }] })]);
     expect(await screen.findByText("Staging")).toBeTruthy();
@@ -422,6 +461,41 @@ describe("Organization rules", () => {
       within(dialog).getByRole("button", { name: gate.words.seeOptions }),
     );
     expect(gate.guarded).toEqual(["policy.rate_limit", "policy.rate_limit"]);
+  });
+
+  it("with approvals locked, Ask opens the upgrade and is not picked", async () => {
+    gate.locked = ["policy.manual_approval"];
+    show([]);
+    await userEvent.click(
+      await screen.findByRole("button", { name: "New rule" }),
+    );
+    const dialog = await screen.findByRole("dialog");
+    const ask = within(dialog).getByRole("radio", { name: "Ask" });
+    expect(ask).toHaveAccessibleDescription(gate.words.approvalLocked);
+    await userEvent.click(ask);
+    expect(gate.guarded).toEqual(["policy.manual_approval"]);
+    expect(ask).not.toBeChecked();
+    // What a new rule starts at.
+    expect(within(dialog).getByRole("radio", { name: "Never" })).toBeChecked();
+  });
+
+  it("with approvals locked, a rule saved as Ask can leave it and come back", async () => {
+    gate.locked = ["policy.manual_approval"];
+    show([rule({ action: "allow", requireApproval: true })]);
+    await userEvent.click(
+      await screen.findByRole("button", { name: "Actions for No deletes" }),
+    );
+    await userEvent.click(
+      await screen.findByRole("menuitem", { name: "Edit" }),
+    );
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText(gate.words.approvalKept)).toBeTruthy();
+    const ask = within(dialog).getByRole("radio", { name: "Ask" });
+    await userEvent.click(within(dialog).getByRole("radio", { name: "Never" }));
+    expect(ask).not.toBeChecked();
+    await userEvent.click(ask);
+    expect(ask).toBeChecked();
+    expect(gate.guarded).toEqual([]);
   });
 
   it("with limits locked, renames a limited rule without sending its limit", async () => {

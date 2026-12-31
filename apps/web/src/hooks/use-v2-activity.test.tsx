@@ -33,6 +33,7 @@ const row = (id: string, vaultId: string): ActivityRow => ({
   vaultId,
   sessionId: "a1",
   sessionName: "Bot",
+  sessionStartedBy: { person: "Ada Lovelace", identity: null, mcpApp: null },
   method: "GET",
   host: "api.github.com",
   path: "/user",

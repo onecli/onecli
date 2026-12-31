@@ -5,6 +5,10 @@ import { serviceNamesIn, sharedServiceIdsOfVaults } from "./service-service";
 import { escapeLike } from "../lib/like-escape";
 import { shownPerson } from "../lib/person-name";
 import { sessionNamesIn } from "./agent-session-live";
+import {
+  sessionLabelsIn,
+  type SessionStarterView,
+} from "./agent-session-service";
 import { activeMembershipWhere } from "./organization-service";
 import {
   assertVaultAccess,
@@ -183,6 +187,8 @@ export interface ActivityView {
   sessionId: string;
   /** `null` when the session is gone. */
   sessionName: string | null;
+  /** Who started the session. `null` when the session is gone. */
+  sessionStartedBy: SessionStarterView | null;
   method: string;
   host: string;
   path: string;
@@ -335,8 +341,8 @@ export const listActivity = async (
     const answererId = answererIdOf(approval, row.extraData);
     return { row, result, approval, answererId };
   });
-  const [nameOf, serviceNames, answerers] = await Promise.all([
-    sessionNamesIn(
+  const [sessions, serviceNames, answerers] = await Promise.all([
+    sessionLabelsIn(
       caller.organizationId,
       vaultIds,
       rows.map((row) => row.agentSessionId),
@@ -356,7 +362,8 @@ export const listActivity = async (
     createdAt: row.createdAt,
     vaultId: row.workspaceId,
     sessionId: row.agentSessionId,
-    sessionName: nameOf.get(row.agentSessionId) ?? null,
+    sessionName: sessions.get(row.agentSessionId)?.name ?? null,
+    sessionStartedBy: sessions.get(row.agentSessionId)?.startedBy ?? null,
     method: row.method,
     host: row.host,
     path: row.path,

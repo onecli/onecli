@@ -3,12 +3,12 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { getAppPermissionDefinitions } from "./index";
 
-// The MCP `read` tool promises a chat app that it changes nothing, so it
-// sends no GET to a host of an app where a GET can write or run code
-// (`getMayChangeData`). Those hosts are the gateway's to say: it adds an
-// app's credential on its own host rules. A host missing here is a GET that
-// `read` sends there. MUTATION-PROOF: add or remove a host on either side
-// and this fails.
+// The MCP `read` tool promises a chat app that it changes nothing, so on an
+// app where a GET can write or run code it sends none of the GETs that do
+// (`readThatActs`), and knows the app by these hosts. They are the
+// gateway's to say: it adds an app's credential on its own host rules. A
+// host missing here is one where `read` sends every GET. MUTATION-PROOF:
+// add or remove a host on either side and this fails.
 
 const GATEWAY_APPS = readFileSync(
   fileURLToPath(

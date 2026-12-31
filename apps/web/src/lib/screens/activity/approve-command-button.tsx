@@ -15,6 +15,7 @@ export interface ApproveCommandButtonProps {
   over: boolean;
   /** The shared answer mutation: one answer at a time. */
   decide: ReturnType<typeof useDecideV2Approval>;
+  className?: string;
 }
 
 /**
@@ -28,6 +29,7 @@ export const ApproveCommandButton = ({
   approval,
   over,
   decide,
+  className,
 }: ApproveCommandButtonProps) => {
   const busy =
     decide.isPending &&
@@ -37,6 +39,7 @@ export const ApproveCommandButton = ({
     <Button
       size="sm"
       variant={approval.commandOnly ? "default" : "outline"}
+      className={className}
       disabled={over || decide.isPending}
       loading={busy}
       onClick={() => decide.mutate({ approval, decision: "approve_command" })}

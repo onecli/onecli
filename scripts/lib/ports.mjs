@@ -20,7 +20,7 @@ export const portBusy = (port, host = "127.0.0.1") =>
 /**
  * Who holds a port — `"node (pid 41234)"` — so a conflict message can name
  * the culprit instead of shrugging. Returns null when lsof is unavailable or
- * says nothing (fine: the caller degrades to the bare port number).
+ * names no listener (fine: the caller degrades to the bare port number).
  */
 export const portOwner = (port) => {
   try {
@@ -29,10 +29,12 @@ export const portOwner = (port) => {
       ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN"],
       { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
     );
-    const row = out.trim().split("\n")[1];
+    // Only a listener's own line names the owner: BusyBox's lsof (Alpine)
+    // ignores these options and lists every open file.
+    const row = out.split("\n").find((line) => line.endsWith("(LISTEN)"));
     if (!row) return null;
     const [command, pid] = row.split(/\s+/);
-    return { command, pid, isDocker: /^(com\.docke|docker)/i.test(command) };
+    return { command, pid };
   } catch {
     return null;
   }

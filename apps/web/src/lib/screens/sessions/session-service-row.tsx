@@ -14,6 +14,7 @@ import { SharedChip } from "@/lib/screens/services/shared-chip";
 import {
   canBePicked,
   givesNothingLine,
+  givesNothingLink,
   notUsableLine,
   pickerLines,
   type PickableService,
@@ -111,7 +112,7 @@ export const SessionServiceRow = ({
             rel="noopener"
             className={cn(TEXT_LINK_CLASS, "font-medium")}
           >
-            Set its permission
+            {givesNothingLink(service.permissionSummary)}
             <span className="sr-only"> (opens in a new tab)</span>
           </Link>
         </p>

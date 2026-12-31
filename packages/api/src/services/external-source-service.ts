@@ -14,8 +14,8 @@ import type { AuthContext } from "../providers/types";
 import { ServiceError } from "./errors";
 import { keysUsingSources } from "./key-source-service";
 import {
+  canBrowse,
   isSourceProvider,
-  sourceCapabilities,
   type SourceProvider,
 } from "./source-providers";
 import { isValidSourceRef } from "../validations/source-ref";
@@ -141,12 +141,12 @@ export type SourceConnectInput =
       provider: Extract<SourceProvider, "onepassword">;
       serviceAccountToken: string;
     }
-  | { provider: Extract<SourceProvider, "bitwarden">; pairingCode: string };
+  | { provider: Extract<SourceProvider, "bitwarden">; accessToken: string };
 
 const connectParams = (input: SourceConnectInput): Record<string, string> =>
   input.provider === "onepassword"
     ? { serviceAccountToken: input.serviceAccountToken }
-    : { pairingCode: input.pairingCode };
+    : { accessToken: input.accessToken };
 
 /**
  * Who may connect `provider` to a vault, settled before anything is
@@ -266,10 +266,10 @@ const notSupported = (field: string, message: string) =>
   ]);
 
 /**
- * The entries of a source the caller manages: names, never values. A
- * browse provider lists the level under `parent`, and `search` keeps the
- * names that contain it (any case). A search provider needs `search` and
- * takes no `parent`. All of them, in the gateway's order.
+ * The entries of a source the caller manages: names, never values. It
+ * lists the level under `parent`, and `search` keeps the names that
+ * contain it (any case). In the gateway's order, which also does the
+ * search: it holds the whole level, and answers no more than its cap.
  */
 export const listSourceEntries = async (
   caller: AuthContext,
@@ -277,38 +277,13 @@ export const listSourceEntries = async (
   query: { parent?: string; search?: string },
 ): Promise<SourceEntry[]> => {
   const scope = await manageableSource(caller, sourceId);
-  const can = sourceCapabilities(scope.provider);
-  if (can.browse) {
-    const entries = await sourceEntries(
-      scope,
-      query.parent === undefined ? {} : { parent: query.parent },
-    );
-    if (query.search === undefined) return entries;
-    const word = query.search.toLowerCase();
-    return entries.filter((entry) => entry.name.toLowerCase().includes(word));
+  if (!canBrowse(scope.provider)) {
+    throw notSupported("source", "This secret manager cannot be browsed.");
   }
-  if (!can.search) {
-    throw notSupported(
-      "source",
-      "This secret manager cannot be browsed or searched.",
-    );
-  }
-  if (query.parent !== undefined) {
-    throw notSupported(
-      "parent",
-      "This secret manager is searched, not browsed.",
-    );
-  }
-  if (query.search === undefined) {
-    throw notSupported(
-      "search",
-      "This secret manager needs a website to search for.",
-    );
-  }
-  return sourceEntries(scope, { search: query.search });
+  return sourceEntries(scope, query);
 };
 
-/** The check results that say what is wrong with the reference itself. */
+/** The check results that asking again does not change. */
 type CheckRefusal = Exclude<
   SourceCheckResult,
   "found" | "unavailable" | "rate_limited"
@@ -316,24 +291,34 @@ type CheckRefusal = Exclude<
 
 const CHECK_REFUSALS: Record<
   CheckRefusal,
-  { code: "UNPROCESSABLE" | "CONFLICT"; message: string }
+  { code: "UNPROCESSABLE" | "CONFLICT"; issue: string; message: string }
 > = {
   not_found: {
     code: "UNPROCESSABLE",
+    issue: "not_found",
     message:
       "Nothing was found at that reference, or the secret manager did not allow reading it.",
   },
   not_header_safe: {
     code: "UNPROCESSABLE",
+    issue: "not_header_safe",
     message: "That value cannot be sent in a request header.",
   },
   invalid_ref: {
     code: "UNPROCESSABLE",
+    issue: "invalid_ref",
     message: "That reference is not valid for this secret manager.",
   },
   not_connected: {
     code: "CONFLICT",
+    issue: "not_connected",
     message: "This secret manager is not connected to the vault.",
+  },
+  rejected: {
+    code: "UNPROCESSABLE",
+    issue: "connection_rejected",
+    message:
+      "The secret manager refused the stored connection. Connect it again.",
   },
 };
 
@@ -368,6 +353,6 @@ export const checkVaultSourceRef = async (
   }
   const refusal = CHECK_REFUSALS[result];
   throw new ServiceError(refusal.code, refusal.message, [
-    { field: "ref", issue: result, message: refusal.message },
+    { field: "ref", issue: refusal.issue, message: refusal.message },
   ]);
 };

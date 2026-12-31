@@ -800,9 +800,31 @@ describe.skipIf(!PROOF_URL)(
         keyAccount: "123456789012",
         keyUser: "dana",
       });
+
+      // An app that is signed in to has no page for a key's permissions. For
+      // one whose keys are asked, whose key it is names the page, in the
+      // list's row as in its own read.
+      expect((await read(CONN)).keyPermissions).toBeNull();
       await db.appConnection.update({
         where: { id: CONN },
-        data: { metadata: { token: PLANTED } },
+        data: { provider: "aws" },
+      });
+      const keyPermissions = {
+        page: "https://console.aws.amazon.com/iam/home#/users/details/dana?section=permissions",
+        linkText: null,
+        change: null,
+      };
+      expect((await read(CONN)).keyPermissions).toEqual(keyPermissions);
+      const list = await (
+        await get(`/vaults/${VAULT}/services?kind=app`)
+      ).text();
+      expect(list).not.toContain(PLANTED);
+      expect(JSON.parse(list).data).toMatchObject([
+        { id: CONN, keyPermissions },
+      ]);
+      await db.appConnection.update({
+        where: { id: CONN },
+        data: { provider: "github", metadata: { token: PLANTED } },
       });
     });
 

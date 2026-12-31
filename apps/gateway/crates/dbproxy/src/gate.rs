@@ -428,6 +428,8 @@ impl Gate<'_> {
                         is_llm_host: false,
                         winning_connection_id: Some(&self.login.connection_id),
                         injected_secret_ids: &[],
+                        // No limit narrows a database login.
+                        limited: proxy::connect::HeldLimit::default(),
                     },
                 )
                 .await;

@@ -143,7 +143,13 @@ describe("ordinary credentials ambient scope", () => {
       target: { value: "secret" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Connect Navan" }));
-    await waitFor(() => expect(onSuccess).toHaveBeenCalledWith(undefined));
+    await waitFor(() =>
+      expect(onSuccess).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ connectionId: "ordinary" }),
+      ),
+    );
+    // Not one the save made, so none is named as new.
+    expect(onSuccess.mock.calls[0]?.[0]).not.toHaveProperty("connection");
     expect(fetchMock.mock.calls[0]?.[1]?.headers).toBeUndefined();
   });
 });

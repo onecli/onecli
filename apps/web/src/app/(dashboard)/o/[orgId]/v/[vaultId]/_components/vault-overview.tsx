@@ -32,6 +32,7 @@ import { VaultTile } from "@/lib/screens/vaults/vault-tile";
 import { McpAddressCard } from "./mcp-address-card";
 import { useOverviewNewest } from "./overview-reads";
 import { OVERVIEW_ACTIVITY_ROWS, OVERVIEW_DAYS } from "./overview-requests";
+import { OverviewRequestsSkeleton } from "./overview-requests-skeleton";
 import { RequestsBox } from "./requests-box";
 import { StartSessionCard } from "./start-session-card";
 import { TotalsStrip } from "./totals-strip";
@@ -138,45 +139,50 @@ export const VaultOverview = ({
           <VaultNumberTile label={OVERVIEW_NUMBERS[1]} number={sessions} />
           <VaultNumberTile label={OVERVIEW_NUMBERS[2]} number={today} />
         </TotalsStrip>
-        <WaitingBox vault={vaultId} session={null} />
-        <RequestsBox orgId={orgId} vaultId={vaultId} />
-        <section
-          aria-labelledby="vault-newest-activity"
-          className="flex flex-col gap-3"
+        <WaitingBox
+          vault={vaultId}
+          session={null}
+          skeleton={<OverviewRequestsSkeleton />}
         >
-          <div className="flex items-baseline justify-between gap-4">
-            <h2 id="vault-newest-activity" className="text-base font-medium">
-              Newest activity
-            </h2>
-            <Link
-              href={vaultActivityHref(orgId, vaultId)}
-              className={cn(TEXT_LINK_CLASS, "touch-reach")}
-            >
-              All activity
-            </Link>
-          </div>
-          {failedToShow(newest) ? (
-            <ScreenError
-              title="Could not load the newest activity"
-              requestId={requestIdOf(newest.error)}
-              onRetry={() => void newest.refetch()}
-              retrying={newest.isFetching}
-            />
-          ) : rows?.length === 0 ? (
-            <p className="bg-card text-muted-foreground rounded-lg border px-4 py-8 text-center text-sm">
-              No requests yet. When an agent uses this vault, its requests show
-              here.
-            </p>
-          ) : (
-            <ActivityTable
-              orgId={orgId}
-              rows={rows}
-              list={vaultId}
-              loadingRows={OVERVIEW_ACTIVITY_ROWS}
-            />
-          )}
-        </section>
-        <McpAddressCard mcpUrl={vault.mcpUrl} />
+          <RequestsBox orgId={orgId} vaultId={vaultId} />
+          <section
+            aria-labelledby="vault-newest-activity"
+            className="flex flex-col gap-3"
+          >
+            <div className="flex items-baseline justify-between gap-4">
+              <h2 id="vault-newest-activity" className="text-base font-medium">
+                Newest activity
+              </h2>
+              <Link
+                href={vaultActivityHref(orgId, vaultId)}
+                className={cn(TEXT_LINK_CLASS, "touch-reach")}
+              >
+                All activity
+              </Link>
+            </div>
+            {failedToShow(newest) ? (
+              <ScreenError
+                title="Could not load the newest activity"
+                requestId={requestIdOf(newest.error)}
+                onRetry={() => void newest.refetch()}
+                retrying={newest.isFetching}
+              />
+            ) : rows?.length === 0 ? (
+              <p className="bg-card text-muted-foreground rounded-lg border px-4 py-8 text-center text-sm">
+                No requests yet. When an agent uses this vault, its requests
+                show here.
+              </p>
+            ) : (
+              <ActivityTable
+                orgId={orgId}
+                rows={rows}
+                list={vaultId}
+                loadingRows={OVERVIEW_ACTIVITY_ROWS}
+              />
+            )}
+          </section>
+          <McpAddressCard mcpUrl={vault.mcpUrl} />
+        </WaitingBox>
       </div>
 
       <NewSessionDialog

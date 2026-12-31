@@ -18,8 +18,9 @@ export const liveSessionWhere = (now: Date): Prisma.AgentSessionWhereInput => ({
 
 /**
  * The names of the sessions with these ids that are on these vaults: what
- * Activity, usage and the held calls show for a session id. A session
- * deleted since, or one on another vault, is absent.
+ * usage and the held calls show for a session id. A session deleted since,
+ * or one on another vault, is absent. Activity also shows who started it:
+ * `sessionLabelsIn`.
  */
 export const sessionNamesIn = async (
   organizationId: string,

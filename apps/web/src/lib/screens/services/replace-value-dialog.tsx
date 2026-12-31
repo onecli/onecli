@@ -34,8 +34,6 @@ export interface ReplaceValueDialogProps<TInput> {
   /** The key's vault, to pick the value from a secret manager connected
    *  to it. Left out: the value can only be pasted. */
   vaultId?: string;
-  /** The key's host, for a picker that finds by website. */
-  host?: string;
   /** The refusal in words. A vault's key's, unless the screen has its own. */
   problemOf?: (error: unknown) => ServiceWriteProblem;
   open: boolean;
@@ -60,7 +58,6 @@ export const ReplaceValueDialog = <TInput,>({
   write,
   input,
   vaultId,
-  host = "",
   problemOf = replaceProblem,
   open,
   onOpenChange,
@@ -131,7 +128,6 @@ export const ReplaceValueDialog = <TInput,>({
             renderField={(field) => (
               <KeySourceField
                 vaultId={vaultId}
-                host={host}
                 picked={source}
                 onPickedChange={(next) => {
                   forget();

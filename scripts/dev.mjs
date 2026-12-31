@@ -13,11 +13,12 @@
 
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { constants as osConstants, homedir, platform } from "node:os";
+import { constants as osConstants, platform } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { normalizeDevArgs } from "./lib/args.mjs";
+import { withDevDefaults } from "./lib/dev-defaults.mjs";
 import {
   ownStoreSettings,
   profileApplies,
@@ -63,23 +64,6 @@ const lastLines = (r, n = 3) =>
     .filter((l) => l.trim())
     .slice(-n)
     .join("\n  ");
-
-// ── the built-in dev defaults ───────────────────────────────────────────────
-// What the committed `.env.dev` used to carry: the host-topology facts a
-// host-run stack needs and nobody would think to set. Applied ONLY when a key
-// is absent from both `.env` and the shell — a present-empty `KEY=` in `.env`
-// counts as set (that is how you disable one).
-const DEV_DEFAULTS = {
-  // better-auth refuses sign-in/sign-up POSTs from any origin it was not told
-  // about, and dev can't enumerate its origins anyway: the dev server proxies
-  // the whole stack under itself, and that origin may be an ad-hoc tunnel
-  // whose hostname exists for one run. So dev trusts every origin. DEV ONLY:
-  // the api ignores this flag outright when NODE_ENV=production.
-  DEV_TRUST_ANY_AUTH_ORIGIN: "1",
-  // Where the api reads the gateway's CA to serve to install flows. The
-  // gateway writes it on its first boot; the api re-reads it on demand.
-  GATEWAY_CA_PEM_FILE: join(homedir(), ".onecli", "gateway", "ca.pem"),
-};
 
 const ENV_HEADER = [
   "# OneCLI dev environment — ONE file, maintained by `pnpm dev`.",
@@ -316,7 +300,7 @@ const main = async () => {
     );
 
   // 2 · the environment the stack will actually see.
-  const mergedEnv = { ...DEV_DEFAULTS, ...resolveEnv(env) };
+  const mergedEnv = withDevDefaults(resolveEnv(env));
 
   // Pre-flight coherence: the public gateway build refuses a configured
   // shared store at boot, but only after turbo has painted five panes and the

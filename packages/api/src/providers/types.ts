@@ -196,6 +196,7 @@ export interface OAuthOrgHandlers {
       scopes?: string[];
       metadata?: Record<string, unknown>;
       label?: string;
+      another?: boolean;
     },
     connectionId?: string,
     fields?: Record<string, string>,

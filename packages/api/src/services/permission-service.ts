@@ -2,6 +2,18 @@ import { randomUUID } from "node:crypto";
 import { db } from "@onecli/db";
 import type { Prisma } from "@onecli/db";
 import { getAppPermissionDefinition } from "../apps/app-permissions";
+import { setAtProvider } from "../apps/missing-permissions";
+import {
+  missingPermissionTools,
+  ungrantedClasses,
+  ungrantedTools,
+  type MissingPermissionTools,
+} from "../apps/tool-grants";
+import {
+  TOOL_CLASSES,
+  toolClassesOf,
+  type ToolClass,
+} from "../apps/tool-classes";
 import { methodsOf } from "../apps/app-permissions/types";
 import { ServiceError } from "./errors";
 import {
@@ -59,13 +71,21 @@ export { PERMISSION_SOURCE };
 export { PERMISSION_LEVELS };
 export type { PermissionLevel, PermissionWrite };
 
-export const TOOL_CLASSES = ["read", "write"] as const;
-export type ToolClass = (typeof TOOL_CLASSES)[number];
-
 /** Which service a permission is read for. */
 export type PermissionService =
   | { table: "secret"; id: string }
-  | { table: "connection"; id: string; provider: string };
+  | {
+      table: "connection";
+      id: string;
+      provider: string;
+      /**
+       * What the connection was granted, as its provider reported it. With
+       * it a read says which tools the connection can use
+       * (`ToolPermission.granted`). Left out: every tool is, as for a write,
+       * which stores a level and asks no more.
+       */
+      scopes?: readonly string[];
+    };
 
 export interface PermissionRuleRow {
   action: string;
@@ -83,6 +103,15 @@ export interface PermissionRuleRow {
   }[];
 }
 
+/**
+ * The levels that can decide a tool with none of its own: `otherReads` for
+ * one that only reads by its method (GET, HEAD), `otherWrites` for one that
+ * never does, and `service`, the stricter of the two, for one sent both
+ * ways. Not the tool's class: a search can be a POST.
+ */
+export const TOOL_FALLBACKS = ["otherReads", "otherWrites", "service"] as const;
+export type ToolFallback = (typeof TOOL_FALLBACKS)[number];
+
 export interface ToolPermission {
   tool: string;
   /** Human label from the app's catalog, e.g. "Search messages". The tool id when the catalog has none. */
@@ -92,6 +121,16 @@ export interface ToolPermission {
   class: ToolClass;
   /** null: nothing set for this tool or its service yet. */
   level: PermissionLevel | null;
+  /**
+   * false: the tool needs a permission the connection does not hold, so the
+   * provider refuses it whatever its level (`ungrantedTools`). Its level is
+   * kept and comes back with the permission. Not false for a tool that is
+   * the same request as one the connection can use: its level still decides
+   * that request.
+   */
+  granted: boolean;
+  /** The level that decides the tool when it has none of its own. */
+  fallsTo: ToolFallback;
 }
 
 export interface ServicePermissions {
@@ -107,9 +146,25 @@ export interface ServicePermissions {
   /** Whether other reads and other writes can be set apart on this service. */
   otherSplit: boolean;
   tools: ToolPermission[];
+  /**
+   * The app's permissions that the connection does not hold: the app's own
+   * names for them. Empty for a plain key, and for a connection that holds
+   * them all or whose grant is not known. Each with the tools it would add.
+   */
+  notGranted: MissingPermissionTools[];
+  /** The classes the connection can do nothing of, for want of a permission
+   *  (`ungrantedClasses`). Empty for a key. */
+  ungranted: ToolClass[];
+  /**
+   * The app's sign-in asks for nothing: what a connection holds is set on
+   * the app at its provider (`setAtProvider`). What is not granted is then
+   * added there, and signing in again only reads it.
+   */
+  grantSetAtApp: boolean;
 }
 
-/** How many tools are at each level. A tool with no level is not counted. */
+/** How many tools are at each level. A tool with no level is not counted,
+ *  and neither is one the connection cannot use (`ToolPermission.granted`). */
 export interface LevelCounts {
   allow: number;
   ask: number;
@@ -127,6 +182,16 @@ export interface PermissionSummary extends LevelCounts {
   read: LevelCounts;
   /** The tools that write, by level. All zero for a key. */
   write: LevelCounts;
+  /** What the connection was given no permission for
+   *  (`ServicePermissions.ungranted`): agents cannot use it, whatever the
+   *  levels say. Empty for a key. */
+  ungranted: ToolClass[];
+  /**
+   * The app asks for a permission the connection does not hold
+   * (`ServicePermissions.notGranted` names them). Known from the list, so a
+   * screen can keep the note's place while the permissions load.
+   */
+  missingPermissions: boolean;
 }
 
 /** A rule's level. An action this code does not know reads as unset. */
@@ -139,20 +204,9 @@ export const levelOfRule = (rule: {
   return null;
 };
 
-/**
- * An app's tools with their class, in catalog order. A tool listed under
- * both classes is a write.
- */
-export const toolClassesOf = (provider: string): Map<string, ToolClass> => {
-  const classes = new Map<string, ToolClass>();
-  for (const group of getAppPermissionDefinition(provider)?.groups ?? []) {
-    for (const tool of group.tools) {
-      if (classes.get(tool.id) !== "write")
-        classes.set(tool.id, group.category);
-    }
-  }
-  return classes;
-};
+// The classes, and an app's tools with theirs: shared with the grant check.
+export { TOOL_CLASSES, toolClassesOf };
+export type { ToolClass };
 
 /** A tool's label and description from the app's catalog. Missing: the id and "". */
 export interface ToolLabel {
@@ -202,30 +256,31 @@ export const otherSplitOf = (service: PermissionService): boolean => {
   return definition.groups.some((group) => group.tools.length > 0);
 };
 
-type ToolReach = "read" | "write" | "both";
-
 /**
- * Which whole-app row a tool with no row of its own falls to, by the methods
- * it answers on. A tool with no method answers on any.
+ * Which whole-app level each tool with no row of its own falls to, by the
+ * methods it answers on. A tool with no method answers on any.
  */
-const toolReachOf = (provider: string): Map<string, ToolReach> => {
-  const reach = new Map<string, ToolReach>();
+const toolFallbacksOf = (provider: string): Map<string, ToolFallback> => {
+  const fallbacks = new Map<string, ToolFallback>();
   for (const group of getAppPermissionDefinition(provider)?.groups ?? []) {
     for (const tool of group.tools) {
       const methods = methodsOf(tool);
-      const own: ToolReach =
+      const own: ToolFallback =
         methods.length === 0
-          ? "both"
+          ? "service"
           : methods.every(isReadMethod)
-            ? "read"
+            ? "otherReads"
             : methods.some(isReadMethod)
-              ? "both"
-              : "write";
-      const seen = reach.get(tool.id);
-      reach.set(tool.id, seen === undefined || seen === own ? own : "both");
+              ? "service"
+              : "otherWrites";
+      const seen = fallbacks.get(tool.id);
+      fallbacks.set(
+        tool.id,
+        seen === undefined || seen === own ? own : "service",
+      );
     }
   }
-  return reach;
+  return fallbacks;
 };
 
 const targetsService = (
@@ -299,28 +354,29 @@ export const servicePermissionsFrom = (
     otherWrites: writes,
     otherSplit: otherSplitOf(service),
   };
-  if (service.table === "secret") return { ...levels, tools: [] };
+  if (service.table === "secret")
+    return {
+      ...levels,
+      tools: [],
+      notGranted: [],
+      ungranted: [],
+      grantSetAtApp: false,
+    };
   // Tools come from the app's catalog. A rule on a tool the catalog no
   // longer lists has no class to show, so it is left out.
   const tools: ToolPermission[] = [];
+  const ungranted = ungrantedTools(service.provider, service.scopes);
   const labels = toolLabelsOf(service.provider);
-  const reach = toolReachOf(service.provider);
+  const fallbacks = toolFallbacksOf(service.provider);
   for (const [tool, cls] of toolClassesOf(service.provider)) {
     // A tool's own row first, then the whole-service row its methods reach
-    // (first match, as the gateway reads them): other reads for a tool that
-    // only reads, other writes for one that never does, the stricter for a
-    // tool that does both. A never base with no tool rows is the switch
-    // off: never on every tool. A never base WITH tool rows is "the tools
-    // not listed: never".
-    const fallback =
-      reach.get(tool) === "read"
-        ? reads
-        : reach.get(tool) === "write"
-          ? writes
-          : serviceLevel;
+    // (first match, as the gateway reads them). A never base with no tool
+    // rows is the switch off: never on every tool. A never base WITH tool
+    // rows is "the tools not listed: never".
+    const fallsTo = fallbacks.get(tool) ?? "service";
     const level = toolLevels.has(tool)
       ? (toolLevels.get(tool) ?? null)
-      : fallback;
+      : levels[fallsTo];
     const label = labels.get(tool) ?? { name: tool, description: "" };
     tools.push({
       tool,
@@ -328,9 +384,17 @@ export const servicePermissionsFrom = (
       description: label.description,
       class: cls,
       level,
+      granted: !ungranted.has(tool),
+      fallsTo,
     });
   }
-  return { ...levels, tools };
+  return {
+    ...levels,
+    tools,
+    notGranted: missingPermissionTools(service.provider, service.scopes),
+    ungranted: ungrantedClasses(service.provider, service.scopes),
+    grantSetAtApp: setAtProvider(service.provider),
+  };
 };
 
 const noTools = (): LevelCounts => ({ allow: 0, ask: 0, never: 0 });
@@ -350,9 +414,11 @@ export const summarize = (
     ...noTools(),
     read: noTools(),
     write: noTools(),
+    ungranted: permissions.ungranted,
+    missingPermissions: permissions.notGranted.length > 0,
   };
   for (const tool of permissions.tools) {
-    if (!tool.level) continue;
+    if (!tool.level || !tool.granted) continue;
     summary[tool.level] += 1;
     summary[tool.class][tool.level] += 1;
   }
@@ -361,12 +427,14 @@ export const summarize = (
 
 /**
  * Every live permission rule on one vault, in priority order. Fenced to the
- * organization through the vault. No vault access record: none.
+ * organization through the vault. No vault access record: none. `only`: the
+ * rules on that one service, which is all its own reading needs.
  */
 export const loadVaultPermissionRules = async (
   organizationId: string,
   vaultId: string,
   client: Prisma.TransactionClient | typeof db = db,
+  only?: PermissionService,
 ): Promise<PermissionRuleRow[]> => {
   const link = await client.accessProfileVault.findFirst({
     where: { vaultId, organizationId },
@@ -395,6 +463,7 @@ export const loadVaultPermissionRules = async (
       generation: live._max.generation,
       enabled: true,
       identities: { some: { profileId: link.profileId } },
+      ...(only && targetsServiceWhere(only)),
     },
     orderBy: POLICY_RULE_ORDER,
     select: {
@@ -606,15 +675,71 @@ export const writeAsks = (write: PermissionWrite): boolean =>
   write.tools.some((t) => t.level === "ask");
 
 /**
- * The plan gate for a write that needs approval, as policy rules call it
- * (`policy-service` `gatedActions`). Run before
- * the lock: it reads the plan.
+ * What a write would read back as, through the reader the gateway mirrors.
+ * Two sets of permissions are compared by their readings, never by the raw
+ * rows: different rows can mean the same levels.
+ */
+export const readingOf = (
+  service: PermissionService,
+  write: PermissionWrite,
+): ServicePermissions =>
+  servicePermissionsFrom(
+    service,
+    permissionRowsOf(service, write).map((row) => ({
+      ...ruleColumns(row.level),
+      targets: [
+        {
+          kind: service.table,
+          secretId: service.table === "secret" ? service.id : null,
+          appConnectionId: service.table === "connection" ? service.id : null,
+          appTools: row.tools,
+          method: row.method,
+        },
+      ],
+    })),
+  );
+
+/**
+ * Whether `after` needs a person's approval anywhere `before` did not. A
+ * service that takes one level is compared by that one: its older rows can
+ * still hold two, and the next save makes them one.
+ */
+export const addsAsk = (
+  before: ServicePermissions,
+  after: ServicePermissions,
+): boolean => {
+  const added = (was: PermissionLevel | null, is: PermissionLevel | null) =>
+    is === "ask" && was !== "ask";
+  const others = after.otherSplit
+    ? added(before.otherReads, after.otherReads) ||
+      added(before.otherWrites, after.otherWrites)
+    : added(before.service, after.service);
+  if (others) return true;
+  const levels = new Map(before.tools.map((t) => [t.tool, t.level]));
+  return after.tools.some((t) => added(levels.get(t.tool) ?? null, t.level));
+};
+
+/**
+ * The gate for a write that makes something new need approval, as policy
+ * rules call it (`policy-service` `gatedActions`). What needs approval
+ * already is not asked about again, so a vault keeps what it has and can
+ * still change the rest where the gate would refuse a new one.
+ *
+ * Run before the lock: the gate reads the plan. Should another write take an
+ * approval away in between, this one puts back what its caller saw.
  */
 export const assertLevelsAllowed = async (
+  organizationId: string,
   vaultId: string,
+  service: PermissionService,
   write: PermissionWrite,
 ): Promise<void> => {
   if (!writeAsks(write)) return;
+  const before = servicePermissionsFrom(
+    service,
+    await loadVaultPermissionRules(organizationId, vaultId, db, service),
+  );
+  if (!addsAsk(before, readingOf(service, write))) return;
   await getRuleActionGate().assertAllowed(
     { workspaceId: vaultId },
     gatedActions({ requireApproval: true }),

@@ -4,7 +4,16 @@ import {
   KEY_USER_METADATA_KEY,
   WHOLE_KEY_ID_METADATA_KEY,
 } from "../lib/connection-display";
+import { allowedAwsServices } from "./aws-access";
+import {
+  AWS_GRANT_CHECKED,
+  AWS_SERVICE_PERMISSIONS,
+  AWS_TOOL_SCOPES,
+  awsGrantOf,
+  awsPermissionsPage,
+} from "./aws-grant";
 import { identifyAwsKey } from "./aws-identity";
+import { ConnectInputError } from "./connect-input-error";
 import type { AppDefinition, OAuthExchangeResult } from "./types";
 
 const AWS_ACCESS_KEY_PATTERN = /^[A-Z0-9]{16,128}$/;
@@ -18,6 +27,32 @@ const AWS_REGION_PATTERN = /^[a-z]{2}(-[a-z0-9]+){1,3}$/;
  */
 export const DEFAULT_AWS_REGION = "us-east-1";
 
+/** In every AWS connection's grant, whatever else is known of its key. */
+const AWS_GRANT = "AWS IAM Credentials";
+
+/**
+ * Asks AWS again what a stored key may do, for a connection whose key's
+ * permissions changed in AWS since it was given. Null when AWS does not
+ * say: it cannot be reached, the key is no longer good, or it may not read
+ * its own permissions.
+ */
+const readGrant = async (
+  credentials: Record<string, unknown>,
+): Promise<string[] | null> => {
+  const { accessKeyId, secretAccessKey, region } = credentials;
+  if (typeof accessKeyId !== "string" || typeof secretAccessKey !== "string")
+    return null;
+  const key = { accessKeyId, secretAccessKey };
+  const where = typeof region === "string" ? region : DEFAULT_AWS_REGION;
+  const who = await identifyAwsKey(key, where);
+  if (who.status !== "known") return null;
+  // A root key is allowed everything: nothing is missing, and nothing to ask.
+  if (who.userName === "root") return [AWS_GRANT];
+  if (!who.userArn) return null;
+  const services = await allowedAwsServices(key, where, who.userArn);
+  return services === null ? null : [AWS_GRANT, ...awsGrantOf(services)];
+};
+
 const exchangeCredentials = async (
   fields: Record<string, string>,
 ): Promise<OAuthExchangeResult> => {
@@ -28,15 +63,17 @@ const exchangeCredentials = async (
   const region = fields.region?.trim() || DEFAULT_AWS_REGION;
 
   if (!accessKeyId || !secretAccessKey) {
-    throw new Error("Access Key ID and Secret Access Key are required");
+    throw new ConnectInputError(
+      "Access Key ID and Secret Access Key are required",
+    );
   }
   if (!AWS_ACCESS_KEY_PATTERN.test(accessKeyId)) {
-    throw new Error(
+    throw new ConnectInputError(
       "Invalid Access Key ID format. Expected uppercase alphanumeric (e.g., AKIAIOSFODNN7EXAMPLE)",
     );
   }
   if (!AWS_REGION_PATTERN.test(region)) {
-    throw new Error(
+    throw new ConnectInputError(
       "Invalid region format. Expected format like us-east-1, eu-west-2",
     );
   }
@@ -60,6 +97,19 @@ const exchangeCredentials = async (
   const name =
     known?.description ?? (known?.userName ? `AWS · ${known.userName}` : "AWS");
 
+  // Which services the key's user is allowed, so the dashboard lists only
+  // the tools the key can use. Asked of an IAM user's key only: a root key
+  // is allowed everything. A key that may not read its own permissions, and
+  // an AWS that does not answer in time, keep nothing, and every tool is
+  // listed as before.
+  const services = known?.userArn
+    ? await allowedAwsServices(
+        { accessKeyId, secretAccessKey },
+        region,
+        known.userArn,
+      )
+    : null;
+
   return {
     credentials: {
       type: "aws_iam",
@@ -67,7 +117,7 @@ const exchangeCredentials = async (
       secretAccessKey,
       region,
     },
-    scopes: ["AWS IAM Credentials"],
+    scopes: [AWS_GRANT, ...awsGrantOf(services)],
     // Named as it is in AWS, unless the person names it here. The masked
     // key id is not its name: it tells two keys apart. The account and the
     // user say whose key it is. None of them is a secret.
@@ -121,6 +171,13 @@ export const aws: AppDefinition = {
       },
     ],
     exchangeCredentials,
+    grant: {
+      permissions: AWS_SERVICE_PERMISSIONS,
+      checked: AWS_GRANT_CHECKED,
+      read: readGrant,
+      toolScopes: AWS_TOOL_SCOPES,
+      page: awsPermissionsPage,
+    },
     fileImport: {
       label: "Import from credentials file",
       accept: ".json,application/json",

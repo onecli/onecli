@@ -402,7 +402,10 @@ describe.skipIf(!PROOF_URL)(
           private_key: privateKey,
           access_token: "ghs_fresh",
         },
-        { metadata: { username: "acme", installationId: "111" } },
+        {
+          metadata: { username: "acme", installationId: "111" },
+          appConfigId: undefined,
+        },
       );
       expect(
         await db.appConnection.count({

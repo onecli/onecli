@@ -47,6 +47,11 @@ const SENSITIVE_READS: Record<string, SensitiveRead[]> = {
       path: "/services/data/v66.0/tooling/executeAnonymous/?anonymousBody=System.debug(1)%3B",
       why: "runs Apex (Tooling API executeAnonymous)",
     },
+    {
+      host: "acme.my.salesforce.com",
+      path: "/services/data/v36.0/tooling/runTestsAsynchronous/?classids=01p000000000001",
+      why: "runs Apex tests (Tooling API, versions up to 36.0)",
+    },
   ],
   cloudflare: [
     {

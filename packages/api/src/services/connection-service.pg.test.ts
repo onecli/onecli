@@ -171,7 +171,7 @@ describe.skipIf(!url)("connection persistence on PostgreSQL", () => {
           scope,
           source.id,
           { ...grant, private_key: key, [field]: "999" },
-          { metadata: {} },
+          { metadata: {}, appConfigId: undefined },
         ),
       ).rejects.toMatchObject({ code: "CONFLICT" });
       expect(await read(source.id)).toEqual(source);
@@ -193,7 +193,7 @@ describe.skipIf(!url)("connection persistence on PostgreSQL", () => {
       scope,
       source.id,
       { ...grant, private_key: key, repositories: null },
-      { metadata: {} },
+      { metadata: {}, appConfigId: undefined },
     );
     await service.deleteConnection(scope, source.id);
     expect(await raw(copy.id)).toEqual({
@@ -334,6 +334,7 @@ describe.skipIf(!url)("connection persistence on PostgreSQL", () => {
           repositorySelection: "all",
           repos: ["acme/api", "acme/private"],
         },
+        appConfigId: undefined,
       },
     );
     expect(requests).toEqual([{ repositories: ["api"] }]);
@@ -370,7 +371,7 @@ describe.skipIf(!url)("connection persistence on PostgreSQL", () => {
         scope,
         source.id,
         { ...grant, private_key: key },
-        { metadata: { repositorySelection: "all" } },
+        { metadata: { repositorySelection: "all" }, appConfigId: undefined },
       ),
     ).rejects.toMatchObject({ code: "CONFLICT" });
     expect((await read(source.id)).label).toBe("concurrent rename");
@@ -388,7 +389,7 @@ describe.skipIf(!url)("connection persistence on PostgreSQL", () => {
         scope,
         source.id,
         { ...grant, private_key: key },
-        { metadata: {} },
+        { metadata: {}, appConfigId: undefined },
       ),
     ).rejects.toThrow();
     expect(await read(source.id)).toEqual(source);

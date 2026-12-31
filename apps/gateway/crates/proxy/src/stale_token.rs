@@ -57,6 +57,7 @@ const RECOVERED_TOKEN_TTL_SECS: u64 = 10 * 60;
 #[derive(Clone, Copy)]
 pub struct Recoverable<'a> {
     pub connection_id: &'a str,
+    pub account_version: i32,
     pub provider: &'a str,
     pub config: &'static apps::RefreshConfig,
 }
@@ -74,6 +75,7 @@ pub fn applies(rules: &ResolvedRules, injection_count: usize) -> Option<Recovera
     let config = refresh_config(provider)?;
     (!config.stale_token_error_codes.is_empty()).then_some(Recoverable {
         connection_id,
+        account_version: rules.winning_account_version,
         provider,
         config,
     })
@@ -164,6 +166,7 @@ pub async fn recover(
 ) -> Recovery {
     let Recoverable {
         connection_id,
+        account_version,
         provider,
         config,
     } = target;
@@ -184,6 +187,7 @@ pub async fn recover(
         engine,
         OAuthRefresh {
             connection_id,
+            account_version,
             provider,
             workspace_id,
             config,

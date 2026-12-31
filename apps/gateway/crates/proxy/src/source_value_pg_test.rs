@@ -16,8 +16,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use crypto::Secret;
 use external_source::{
-    Connected, ExternalSourceService, InvalidRef, SourceError, SourceProvider, SourceRef,
-    SourceStatus,
+    Connected, ExternalSourceService, InvalidRef, SourceEntry, SourceError, SourceProvider,
+    SourceRef, SourceStatus,
 };
 use sqlx::PgPool;
 
@@ -42,7 +42,7 @@ impl SourceProvider for FixedValue {
         external_source::onepassword::parse_ref(raw)
     }
     async fn connect(&self, _: &str, _: &serde_json::Value) -> Result<Connected, SourceError> {
-        Err(SourceError::NotSupported)
+        Err(SourceError::Rejected)
     }
     async fn status(&self, _: &str) -> SourceStatus {
         SourceStatus::CONNECTED
@@ -52,6 +52,9 @@ impl SourceProvider for FixedValue {
         Ok(Secret::new(self.0))
     }
     fn forget_value(&self, _: &str, _: &SourceRef) {}
+    async fn entries(&self, _: &str, _: Option<&str>) -> Result<Arc<[SourceEntry]>, SourceError> {
+        Err(SourceError::Unavailable)
+    }
 }
 
 async fn reset(pool: &PgPool, prefix: &str) {
@@ -189,7 +192,7 @@ impl SourceProvider for TogetherOnly {
         external_source::onepassword::parse_ref(raw)
     }
     async fn connect(&self, _: &str, _: &serde_json::Value) -> Result<Connected, SourceError> {
-        Err(SourceError::NotSupported)
+        Err(SourceError::Rejected)
     }
     async fn status(&self, _: &str) -> SourceStatus {
         SourceStatus::CONNECTED
@@ -202,6 +205,9 @@ impl SourceProvider for TogetherOnly {
         Ok(Secret::new(format!("v-{}", source_ref.as_str().len())))
     }
     fn forget_value(&self, _: &str, _: &SourceRef) {}
+    async fn entries(&self, _: &str, _: Option<&str>) -> Result<Arc<[SourceEntry]>, SourceError> {
+        Err(SourceError::Unavailable)
+    }
 }
 
 #[tokio::test]
@@ -322,7 +328,7 @@ impl SourceProvider for AllBut {
         external_source::onepassword::parse_ref(raw)
     }
     async fn connect(&self, _: &str, _: &serde_json::Value) -> Result<Connected, SourceError> {
-        Err(SourceError::NotSupported)
+        Err(SourceError::Rejected)
     }
     async fn status(&self, _: &str) -> SourceStatus {
         SourceStatus::CONNECTED
@@ -339,6 +345,9 @@ impl SourceProvider for AllBut {
         )))
     }
     fn forget_value(&self, _: &str, _: &SourceRef) {}
+    async fn entries(&self, _: &str, _: Option<&str>) -> Result<Arc<[SourceEntry]>, SourceError> {
+        Err(SourceError::Unavailable)
+    }
 }
 
 /// One key of the rules, as the tests read it: its id without the prefix,
@@ -501,7 +510,7 @@ impl SourceProvider for HangsOn {
         external_source::onepassword::parse_ref(raw)
     }
     async fn connect(&self, _: &str, _: &serde_json::Value) -> Result<Connected, SourceError> {
-        Err(SourceError::NotSupported)
+        Err(SourceError::Rejected)
     }
     async fn status(&self, _: &str) -> SourceStatus {
         SourceStatus::CONNECTED
@@ -515,6 +524,9 @@ impl SourceProvider for HangsOn {
         Ok(Secret::new(format!("sk-proj-key{}", index.unwrap_or('?'))))
     }
     fn forget_value(&self, _: &str, _: &SourceRef) {}
+    async fn entries(&self, _: &str, _: Option<&str>) -> Result<Arc<[SourceEntry]>, SourceError> {
+        Err(SourceError::Unavailable)
+    }
 }
 
 /// A session under `prefix` that lists `keys` LLM keys of type
@@ -860,6 +872,7 @@ async fn source_value_pg_a_release_reads_the_second_key_the_call_carries() {
             is_llm_host: false,
             winning_connection_id: None,
             injected_secret_ids: &carried,
+            limited: crate::connect::HeldLimit::default(),
         };
         assert_eq!(
             release_check(&world.engine, &held).await,
@@ -891,6 +904,9 @@ async fn source_value_pg_an_open_call_reads_the_second_key_it_carries() {
             is_llm_host: false,
             winning_connection_id: None,
             injected_secret_ids: vec![world.key(1)],
+            access_limit: None,
+            host: HOST.to_string(),
+            headers: hyper::HeaderMap::new(),
         };
         let store = cache::in_memory();
         // A request that named no key cached the answer first: the second
@@ -993,7 +1009,7 @@ impl SourceProvider for MeetsOn {
         external_source::onepassword::parse_ref(raw)
     }
     async fn connect(&self, _: &str, _: &serde_json::Value) -> Result<Connected, SourceError> {
-        Err(SourceError::NotSupported)
+        Err(SourceError::Rejected)
     }
     async fn status(&self, _: &str) -> SourceStatus {
         SourceStatus::CONNECTED
@@ -1011,6 +1027,9 @@ impl SourceProvider for MeetsOn {
         Ok(Secret::new(format!("sk-proj-key{}", index.unwrap_or('?'))))
     }
     fn forget_value(&self, _: &str, _: &SourceRef) {}
+    async fn entries(&self, _: &str, _: Option<&str>) -> Result<Arc<[SourceEntry]>, SourceError> {
+        Err(SourceError::Unavailable)
+    }
 }
 
 /// A flush while a request that names the third key is read again (the
@@ -1054,6 +1073,41 @@ async fn source_value_pg_a_flush_during_a_read_again_brings_nothing_back() {
         .any(|source| source.secret_id == key1));
     let cached = world.ask(&*store, &[]).await;
     assert_eq!(unread_marks(prefix, &cached)[1], ("key1".into(), true));
+    world.done().await;
+}
+
+/// A key given another account's value, and flushed, while a request
+/// resolves: the answer that request built, still the first account's, is
+/// stored after the flush and must not stay. The next request gets the
+/// second account's.
+#[tokio::test]
+async fn source_value_pg_an_answer_from_before_a_flush_is_not_kept() {
+    let source = Arc::new(MeetsOn {
+        on: "0",
+        meet: tokio::sync::Barrier::new(2),
+    });
+    let Some(world) = LlmWorld::new("gwsv-late-", "openai", 1, source.clone()).await else {
+        return;
+    };
+    let store = cache::in_memory();
+    let (first, ()) = tokio::join!(world.ask(&*store, &[]), async {
+        // The key's row is read and its value is on its way: replace it,
+        // flush, then let the request end.
+        source.meet.wait().await;
+        sqlx::query("UPDATE secrets SET current_version = 1 WHERE id = $1")
+            .bind(world.key(0))
+            .execute(&world.pool)
+            .await
+            .unwrap();
+        crate::connect::drop_connect_cache(&*store, &world.org, &world.vault).await;
+        source.meet.wait().await;
+    });
+    let version = |answer: &crate::connect::ConnectResponse| {
+        let service = answer.injection_rules[0].service.as_ref();
+        service.expect("a stored key's rule").version
+    };
+    assert_eq!(version(&first), 0, "resolved before the change");
+    assert_eq!(version(&world.ask(&*store, &[]).await), 1);
     world.done().await;
 }
 

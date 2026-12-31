@@ -1,9 +1,19 @@
+import type { AnyOf } from "./tool-scopes";
 import type { AppDefinition } from "./types";
 import {
+  GOOGLE_SCOPE,
   buildGoogleAuthUrl,
   exchangeGoogleCode,
   googleConfigFields,
 } from "./oauth/google";
+
+/** A kind of thing in Chat is read with either of its pair of permissions,
+ *  and changed with the one that is not read-only. */
+const view = (kind: string): AnyOf => [
+  `${GOOGLE_SCOPE}chat.${kind}`,
+  `${GOOGLE_SCOPE}chat.${kind}.readonly`,
+];
+const change = (kind: string): AnyOf => [`${GOOGLE_SCOPE}chat.${kind}`];
 
 export const googleChat: AppDefinition = {
   id: "google-chat",
@@ -75,6 +85,26 @@ export const googleChat: AppDefinition = {
         access: "read",
       },
     ],
+    // Spaces, messages and memberships are three pairs of permissions, and
+    // each tool needs its own pair's. `delete_space` needs a scope that is
+    // not asked for (`chat.delete`), so Google refuses it whatever was
+    // given. It follows the other writes, and is not hidden for good behind
+    // a button that cannot help.
+    toolScopes: {
+      read: view("spaces"),
+      write: change("spaces"),
+      tools: {
+        list_messages: view("messages"),
+        get_message: view("messages"),
+        create_message: change("messages"),
+        update_message: change("messages"),
+        delete_message: change("messages"),
+        list_members: view("memberships"),
+        get_member: view("memberships"),
+        create_member: change("memberships"),
+        delete_member: change("memberships"),
+      },
+    },
     buildAuthUrl: buildGoogleAuthUrl,
     exchangeCode: exchangeGoogleCode,
   },

@@ -109,8 +109,8 @@ export const ServiceFacts = ({
 }: ServiceFactsProps) => {
   const ownerPending =
     pending && service.app !== null && RECORDS_KEY_OWNER.has(service.app);
-  // An app's Configure: beside its secret, or beside its app when it has
-  // none to show.
+  // An app's own button: Configure beside its secret, or Reconnect beside
+  // its app when it signs in and has none to show.
   const configure =
     service.kind !== "app" ? null : signsIn === null ? (
       <Skeleton className="h-7 w-20 shrink-0" />

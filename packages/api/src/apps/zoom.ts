@@ -9,7 +9,9 @@ export const zoom: AppDefinition = {
   description: "Meetings, webinars, and cloud recordings.",
   connectionMethod: {
     type: "oauth",
-    defaultScopes: [
+    // No `scope` is sent on authorize: the Zoom app's own settings decide
+    // what a connection holds.
+    expectedScopes: [
       "user:read:user",
       "meeting:read:list_meetings",
       "meeting:read:meeting",
@@ -28,23 +30,109 @@ export const zoom: AppDefinition = {
       },
       {
         scope: "meeting:read:list_meetings",
-        name: "Meetings",
-        description: "List and view meeting details",
+        name: "List meetings",
+        description: "List a user's meetings",
+        access: "read",
+      },
+      {
+        scope: "meeting:read:meeting",
+        name: "Meeting details",
+        description: "View the details of a meeting",
         access: "read",
       },
       {
         scope: "meeting:write:meeting",
-        name: "Meetings",
-        description: "Create, update, and delete meetings",
+        name: "Create meetings",
+        description: "Create meetings",
+        access: "write",
+      },
+      {
+        scope: "meeting:update:meeting",
+        name: "Update meetings",
+        description: "Change existing meetings",
+        access: "write",
+      },
+      {
+        scope: "meeting:delete:meeting",
+        name: "Delete meetings",
+        description: "Delete meetings",
         access: "write",
       },
       {
         scope: "cloud_recording:read:list_user_recordings",
         name: "Recordings",
-        description: "List and access cloud recordings",
+        description: "List cloud recordings",
+        access: "read",
+      },
+      {
+        scope: "cloud_recording:read:list_recording_files",
+        name: "Recording files",
+        description: "View the recording files of a meeting",
         access: "read",
       },
     ],
+    // Zoom gives each call a permission of its own: listing meetings does
+    // not read one, and creating one does not update or delete it. The
+    // account-wide (`:admin`) and master-account (`:master`) forms and the
+    // older whole-area scopes do the same call, for an app set up with those.
+    toolScopes: {
+      tools: {
+        list_meetings: [
+          "meeting:read:list_meetings",
+          "meeting:read:list_meetings:admin",
+          "meeting:read",
+          "meeting:read:admin",
+        ],
+        get_meeting: [
+          "meeting:read:meeting",
+          "meeting:read:meeting:admin",
+          "meeting:read",
+          "meeting:read:admin",
+        ],
+        get_user: [
+          "user:read:user",
+          "user:read:user:admin",
+          "user:read",
+          "user:read:admin",
+          "user:write",
+          "user:write:admin",
+          "user_profile",
+          "user_info:read",
+        ],
+        list_recordings: [
+          "cloud_recording:read:list_user_recordings",
+          "cloud_recording:read:list_user_recordings:admin",
+          "cloud_recording:read:list_user_recordings:master",
+          "recording:read",
+          "recording:read:admin",
+        ],
+        get_recording_files: [
+          "cloud_recording:read:list_recording_files",
+          "cloud_recording:read:list_recording_files:admin",
+          "cloud_recording:read:list_recording_files:master",
+          "recording:read",
+          "phone_recording:read:admin",
+        ],
+        create_meeting: [
+          "meeting:write:meeting",
+          "meeting:write:meeting:admin",
+          "meeting:write",
+          "meeting:write:admin",
+        ],
+        update_meeting: [
+          "meeting:update:meeting",
+          "meeting:update:meeting:admin",
+          "meeting:write",
+          "meeting:write:admin",
+        ],
+        delete_meeting: [
+          "meeting:delete:meeting",
+          "meeting:delete:meeting:admin",
+          "meeting:write",
+          "meeting:write:admin",
+        ],
+      },
+    },
     buildAuthUrl: ({ appCredentials, redirectUri, state }) => {
       if (!appCredentials.clientId) {
         throw new Error("Zoom OAuth client ID not configured");

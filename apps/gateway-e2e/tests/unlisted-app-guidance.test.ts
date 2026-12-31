@@ -157,6 +157,8 @@ describe("a connected app the session does not list", () => {
       const link = new URL(body.url ?? "");
       expect(link.pathname).toBe(`/v/${cx.ids.vault}`);
       expect(link.searchParams.get("add")).toBe("resend");
+      // The page it opens can then offer the app to the session that asked.
+      expect(link.searchParams.get("session")).toBe(cx.ids.session);
       expect(body.message).toContain("A person can add it here");
     },
   );

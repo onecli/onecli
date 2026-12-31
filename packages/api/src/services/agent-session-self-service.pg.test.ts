@@ -272,6 +272,66 @@ describe.skipIf(!PROOF_URL)(
       });
     });
 
+    describe("the accounts of one app", () => {
+      const account = (
+        id: string,
+        provider: string,
+        workspaceId: string,
+        minutesAgo: number,
+        over: { status?: string; deletedAt?: Date } = {},
+      ) =>
+        db.appConnection.create({
+          data: {
+            id: `${P}${id}`,
+            provider,
+            label: id,
+            credentials: STORED_VALUE,
+            status: "connected",
+            scope: "workspace",
+            workspaceId,
+            connectedAt: new Date(NOW.getTime() - minutesAgo * 60_000),
+            ...over,
+          },
+        });
+
+      it("are the session's own, newest first, and nothing else", async () => {
+        await account("work", "gmail", VAULT, 9);
+        await account("home", "gmail", VAULT, 8, { status: "expired" });
+        await account("drive", "google-drive", VAULT, 7);
+        // Gmail that is not this session's: a sibling vault's, another
+        // organization's, a removed one, and one it was not given.
+        await account("sibling", "gmail", VAULT_2, 6);
+        await account("foreign", "gmail", OTHER_VAULT, 5);
+        const principal = await sessionWith("all");
+        await account("late", "gmail", VAULT, 4);
+        expect(await self.listAgentSessionAccounts(principal, "gmail")).toEqual(
+          [
+            { id: `${P}home`, name: "home", state: "needs_reconnecting" },
+            { id: `${P}work`, name: "work", state: "working" },
+          ],
+        );
+        await db.appConnection.update({
+          where: { id: `${P}home` },
+          data: { deletedAt: NOW },
+        });
+        expect(
+          (await self.listAgentSessionAccounts(principal, "gmail")).map(
+            ({ id }) => id,
+          ),
+        ).toEqual([`${P}work`]);
+      });
+
+      it("are none for an app the session has no account of", async () => {
+        const principal = await sessionWith("all");
+        expect(await self.listAgentSessionAccounts(principal, "gmail")).toEqual(
+          [],
+        );
+        expect(
+          await self.listAgentSessionAccounts(await sessionWith([]), "attio"),
+        ).toEqual([]);
+      });
+    });
+
     describe("a page of the list", () => {
       it("pages to the end, newest first, each service once", async () => {
         const principal = await sessionWith("all");

@@ -3,8 +3,8 @@ import {
   describeScopes,
   lacksScope,
   missingPermissions,
-  setPartialGrantParams,
 } from "./missing-permissions";
+import { setPartialGrantParams, ungrantedClasses } from "./tool-grants";
 
 const G = "https://www.googleapis.com/auth/";
 const IDENTITY = ["openid", `${G}userinfo.email`, `${G}userinfo.profile`];
@@ -129,6 +129,36 @@ describe("missingPermissions", () => {
     expect(missingPermissions("stripe", ["x"])).toEqual([]);
   });
 
+  // A key is not given permissions when it connects: they are read from
+  // AWS, when the key may read them.
+  it("flags the AWS services a key is not allowed, once AWS was asked", () => {
+    expect(
+      names("aws", ["AWS IAM Credentials", "aws:checked", "aws:s3"]),
+    ).toEqual([
+      "Lambda",
+      "EC2",
+      "CloudWatch Logs",
+      "IAM",
+      "DynamoDB",
+      "SES",
+      "Secrets Manager",
+      "CloudFormation",
+    ]);
+  });
+
+  it("concludes nothing for an AWS key whose permissions were not read", () => {
+    // Every connection made before the check, and every key that may not
+    // read its own permissions.
+    expect(names("aws", ["AWS IAM Credentials"])).toEqual([]);
+    // Services without the mark that AWS was asked say nothing.
+    expect(names("aws", ["AWS IAM Credentials", "aws:s3"])).toEqual([]);
+    expect(names("aws", [])).toEqual([]);
+    // The role app is not asked.
+    expect(names("aws-role", ["AWS STS AssumeRole", "aws:checked"])).toEqual(
+      [],
+    );
+  });
+
   it("returns only public, app-defined fields", () => {
     const [first] = missingPermissions("google-drive", [`${G}drive.file`]);
     expect(Object.keys(first ?? {}).sort()).toEqual(
@@ -190,6 +220,55 @@ describe("setPartialGrantParams", () => {
       connectionId: "conn-1",
       orgId: "org-1",
     });
+  });
+
+  // monday.com's sign-in asks for nothing, so only a permission a tool
+  // waits on is reported. What else the grant lacks is named apart, so the
+  // page does not show it as allowed.
+  it("names what else is not held, for an app whose sign-in asks for nothing", () => {
+    const p = new URLSearchParams();
+    setPartialGrantParams(p, "monday", ["boards:read"], {
+      connectionId: "conn-1",
+      scope: { workspaceId: "ws-1" },
+    });
+    const missing = (p.get("missing") ?? "").split(" ");
+    const unheld = (p.get("unheld") ?? "").split(" ");
+    expect(missing).not.toContain("boards:read");
+    expect(unheld).not.toContain("boards:read");
+    expect(unheld.length).toBeGreaterThan(0);
+    expect(unheld.filter((scope) => missing.includes(scope))).toEqual([]);
+    // Together they are everything the grant lacks.
+    expect([...missing, ...unheld].sort()).toEqual(
+      missingPermissions("monday", ["boards:read"])
+        .map((permission) => permission.scope)
+        .sort(),
+    );
+  });
+
+  // `meeting:read` is Zoom's older name: the app does not describe it, and
+  // reading meetings works by it.
+  it.each([
+    ["monday", ["account:read"], "1"],
+    ["zoom", ["user:read", "meeting:read"], null],
+    ["monday", ["boards:read"], null],
+  ])(
+    "%s with %j: says so only when no tool works",
+    (provider, granted, said) => {
+      const p = new URLSearchParams();
+      setPartialGrantParams(p, provider, granted, {
+        connectionId: "conn-1",
+        scope: { workspaceId: "ws-1" },
+      });
+      expect(p.get("missing")).not.toBeNull();
+      expect(p.get("nothing")).toBe(said);
+      expect(ungrantedClasses(provider, granted)).toHaveLength(said ? 2 : 0);
+    },
+  );
+
+  it("names nothing more where every missing permission is reported", () => {
+    expect(
+      params([`${G}drive.file`], { workspaceId: "ws-1" }),
+    ).not.toHaveProperty("unheld");
   });
 
   it("adds nothing for a full grant", () => {

@@ -99,6 +99,7 @@ async fn released(
         is_llm_host: false,
         winning_connection_id: None,
         injected_secret_ids: &carried,
+        limited: crate::connect::HeldLimit::default(),
     };
     release_check(engine, &held).await
 }

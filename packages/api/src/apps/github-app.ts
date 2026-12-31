@@ -2,6 +2,7 @@ import { createSign } from "crypto";
 import { pkceChallenge, pkceVerifier } from "./oauth/pkce";
 import { buildCapability } from "../lib/build-capabilities";
 import type { OAuthStatePayload } from "../lib/oauth-state";
+import { NO_PERMISSION } from "./tool-scopes";
 import type {
   AppDefinition,
   OAuthContinuation,
@@ -412,62 +413,96 @@ export const githubApp: AppDefinition = {
     "Fine-grained, org-approved access to repositories and resources.",
   connectionMethod: {
     type: "oauth",
+    // Nothing is asked for when connecting: the permissions are set on the
+    // app's registration at GitHub, and an installation holds what its
+    // account approved. A customer's own app can be registered with fewer
+    // or lower ones, and an installation keeps the old ones until its
+    // account approves a change. A full grant is every permission below,
+    // written as the exchange stores GitHub's answer (`name:level`).
+    expectedScopes: [
+      "contents:write",
+      "pull_requests:write",
+      "issues:write",
+      "actions:write",
+      "checks:write",
+      "statuses:write",
+      "discussions:write",
+      "repository_projects:write",
+      "metadata:read",
+    ],
     permissions: [
       {
-        scope: "contents",
+        scope: "contents:write",
         name: "Repository contents",
         description: "Code, commits, and branches",
         access: "write",
       },
       {
-        scope: "pull_requests",
+        scope: "pull_requests:write",
         name: "Pull requests",
         description: "Create, review, and merge PRs",
         access: "write",
       },
       {
-        scope: "issues",
+        scope: "issues:write",
         name: "Issues",
         description: "Create and manage issues",
         access: "write",
       },
       {
-        scope: "actions",
+        scope: "actions:write",
         name: "Actions",
         description: "View runs and trigger workflow dispatches",
         access: "write",
       },
       {
-        scope: "checks",
+        scope: "checks:write",
         name: "Checks",
         description: "Read CI results, create check runs",
         access: "write",
       },
       {
-        scope: "statuses",
+        scope: "statuses:write",
         name: "Commit statuses",
         description: "Read and set status checks on commits",
         access: "write",
       },
       {
-        scope: "discussions",
+        scope: "discussions:write",
         name: "Discussions",
         description: "Read and participate in discussions",
         access: "write",
       },
       {
-        scope: "repository_projects",
+        scope: "repository_projects:write",
         name: "Projects",
         description: "Manage project boards",
         access: "write",
       },
       {
-        scope: "metadata",
+        scope: "metadata:read",
         name: "Metadata",
         description: "Repository metadata (always granted)",
         access: "read",
       },
     ],
+    // Git over HTTPS is the contents permission, and a comment or an edit
+    // of an issue works with the issues or the pull requests one. Reads need
+    // nothing, since a public repository is read without the permission.
+    // GraphQL and a release upload have no permission of their own in
+    // GitHub's reference, so they stay by class.
+    toolScopes: {
+      read: NO_PERMISSION,
+      tools: {
+        git_push: ["contents:write"],
+        delete_branch: ["contents:write"],
+        create_pull: ["pull_requests:write"],
+        update_pull: ["pull_requests:write"],
+        create_issue: ["issues:write"],
+        create_comment: ["issues:write", "pull_requests:write"],
+        update_issue: ["issues:write", "pull_requests:write"],
+      },
+    },
     buildAuthUrl: ({ appCredentials, state }) => {
       const url = new URL(
         `https://github.com/apps/${appCredentials.appSlug}/installations/select_target`,

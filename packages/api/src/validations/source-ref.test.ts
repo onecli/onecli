@@ -83,7 +83,7 @@ describe("source references, the gateway's vectors", () => {
   const labelOf = (label: unknown) => {
     const parsed = sourceInputSchema.safeParse({
       provider: "bitwarden",
-      ref: "bw://item-1/password",
+      ref: "bw://0f8c2a1e-6b1d-4a6e-9f3c-1d2e3f4a5b6c",
       label,
     });
     return parsed.success ? { kept: parsed.data.label } : "refused";

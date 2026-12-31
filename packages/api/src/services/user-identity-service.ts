@@ -47,7 +47,7 @@ export type SessionAttributes = Record<string, unknown>;
 /** What one sync wrote, or "conflict": the decider refused the identity. */
 export type SessionUserSync =
   | {
-      user: { id: string; email: string; name: string | null };
+      user: { id: string; email: string; name: string | null; createdAt: Date };
       /** The person had no row when this sync began. */
       firstSignIn: boolean;
       /** This sync's write made the row. */
@@ -63,7 +63,12 @@ const readUserRow = (email: string) =>
 
 type UserRow = NonNullable<Awaited<ReturnType<typeof readUserRow>>>;
 
-const writtenUserSelect = { id: true, email: true, name: true } as const;
+const writtenUserSelect = {
+  id: true,
+  email: true,
+  name: true,
+  createdAt: true,
+} as const;
 
 const isUniqueClash = (err: unknown): boolean =>
   err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002";

@@ -80,6 +80,82 @@ describe("oauth callback origin comes from the signed state", () => {
       },
     );
 
+  // "Try again" in the window starts at the authorize leg, which must be told
+  // the vault and the connection. Only the callback still knows them, so a
+  // failure after the state is accepted hands them back. Without them the
+  // retry named no vault and the API answered 401. (The database is not
+  // mocked here, so the vault lookup is the failure.)
+  it("hands a failed reconnect its vault and connection back, and says a refused sign-in was cancelled", async () => {
+    delete process.env.APP_URL;
+
+    const res = await app.request(
+      `/v1/apps/signedapp/callback?error=access_denied&state=${encodeURIComponent(
+        stateWithout({
+          origin: SIGNED_ORIGIN,
+          workspaceId: "v1",
+          connectionId: "c1",
+        }),
+      )}`,
+      { headers: { host: "api.example.com" } },
+    );
+
+    expect(res.status).toBe(302);
+    const location = new URL(res.headers.get("location") ?? "");
+    expect(location.origin + location.pathname).toBe(
+      `${SIGNED_ORIGIN}/app-connect/signedapp`,
+    );
+    expect(location.searchParams.get("status")).toBe("error");
+    expect(location.searchParams.get("reason")).toBe("cancelled");
+    expect(location.searchParams.get("vaultId")).toBe("v1");
+    expect(location.searchParams.get("connectionId")).toBe("c1");
+  });
+
+  // Trello answers in the address's fragment, a refusal too. The page that
+  // reads it comes back here, with only the cookie to say whose connect it is.
+  it("takes a refusal from the fragment page as any other provider's", async () => {
+    delete process.env.APP_URL;
+    const state = signOAuthState({
+      provider: "fragmentapp",
+      nonce: generateNonce(),
+      origin: SIGNED_ORIGIN,
+      workspaceId: "v1",
+      connectionId: "c1",
+    });
+    const res = await app.request(
+      "/v1/apps/fragmentapp/callback?error=access_denied",
+      { headers: { host: "api.example.com", cookie: `oauth_state=${state}` } },
+    );
+    expect(res.status).toBe(302);
+    const location = new URL(res.headers.get("location") ?? "");
+    expect(location.origin + location.pathname).toBe(
+      `${SIGNED_ORIGIN}/app-connect/fragmentapp`,
+    );
+    expect(location.searchParams.get("reason")).toBe("cancelled");
+    expect(location.searchParams.get("vaultId")).toBe("v1");
+    expect(location.searchParams.get("connectionId")).toBe("c1");
+  });
+
+  it("hands nothing back from a state made for another app", async () => {
+    delete process.env.APP_URL;
+
+    const res = await app.request(
+      `/v1/apps/signedapp/callback?state=${encodeURIComponent(
+        signOAuthState({
+          provider: "otherapp",
+          nonce: generateNonce(),
+          workspaceId: "v1",
+          connectionId: "c1",
+        }),
+      )}`,
+      { headers: { host: "api.example.com" } },
+    );
+
+    const location = new URL(res.headers.get("location") ?? "");
+    expect(location.searchParams.get("status")).toBe("error");
+    expect(location.searchParams.get("vaultId")).toBeNull();
+    expect(location.searchParams.get("connectionId")).toBeNull();
+  });
+
   // The security property. Without the change the forged header wins, because
   // the destination is re-derived from the request that carries it.
   it("ignores a forged X-Forwarded-Host when the state carries an origin", async () => {
@@ -141,32 +217,23 @@ describe("oauth callback origin comes from the signed state", () => {
     );
   });
 
-  // The fragment-bridge page embeds this origin inside a <script> block
-  // (JSON.stringify does not neutralize "</script>"), so it is the worst place
-  // to trust a header. The state reaches it via the `oauth_state` cookie that
-  // /authorize set on this exact path, which is why it can be trusted at all.
-  it("uses the signed origin on the fragment-bridge page, taking the state from the cookie", async () => {
+  // The page is a script, the worst place for anything a request says. It
+  // goes back to its own address, so it needs no origin at all.
+  it("writes no origin into the fragment page", async () => {
     delete process.env.APP_URL;
-
-    const state = signOAuthState({
-      provider: "fragmentapp",
-      nonce: generateNonce(),
-      origin: SIGNED_ORIGIN,
-    });
 
     const res = await app.request("/v1/apps/fragmentapp/callback", {
       headers: {
         host: "api.example.com",
         "x-forwarded-host": FORGED_HOST,
         "x-forwarded-proto": "https",
-        cookie: `oauth_state=${state}`,
       },
     });
 
     expect(res.status).toBe(200);
     const html = await res.text();
-    expect(html).toContain(`${SIGNED_ORIGIN}/app-connect/fragmentapp`);
-    expect(html).not.toContain(FORGED_HOST);
+    expect(html).toContain("window.location.pathname");
+    expect(html).not.toContain("example.com");
   });
 
   // A state for a different provider is about to be rejected as invalid, so it

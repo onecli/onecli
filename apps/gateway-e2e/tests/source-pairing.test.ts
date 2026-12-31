@@ -23,8 +23,9 @@ import { PEPPER } from "../src/session.js";
  *
  * 1Password is the provider driven here because its vendor surface is the
  * gateway's own internal HTTP hop (`INTERNAL_API_URL`), which a stub can
- * answer. Bitwarden needs a live relay and a paired desktop app; its session
- * lifecycle is covered by the gateway's `vault` crate Postgres tests.
+ * answer. Bitwarden's is Bitwarden's own servers, and what they answer is
+ * sealed with a key from the access token; its session lifecycle is covered by
+ * the `external-source` crate's tests, against a stub that seals as they do.
  */
 
 const OP_REF = "op://E2E/Item/credential";
