@@ -34,6 +34,7 @@ export interface CatalogTool {
    * the git tools. On an LFS batch request the gateway classifies the
    * buffered body fail-closed and matches the tool only on its kind. */
   lfsOps?: "download" | "upload";
+  excludedQueryParams?: string[];
 }
 
 /** provider → tool id → endpoints. */
@@ -61,6 +62,9 @@ export const buildCatalogJson = (
           methods: tool.methods ?? (tool.method ? [tool.method] : []),
           ...(tool.graphqlOps ? { graphqlOps: tool.graphqlOps } : {}),
           ...(tool.lfsOps ? { lfsOps: tool.lfsOps } : {}),
+          ...(tool.excludedQueryParams
+            ? { excludedQueryParams: tool.excludedQueryParams }
+            : {}),
         };
       }
     }

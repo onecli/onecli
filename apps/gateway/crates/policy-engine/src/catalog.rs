@@ -47,6 +47,8 @@ struct CatalogTool {
     /// a body that provably asks to download; every doubtful body
     /// classifies as `"upload"`. On the tool's other paths it does nothing.
     lfs_ops: Option<String>,
+    #[serde(default)]
+    excluded_query_params: Vec<String>,
 }
 
 impl CatalogTool {
@@ -325,6 +327,20 @@ pub(super) fn matched_tool<'t>(
         };
         let host_ok = tool.hosts.iter().any(|h| host_matches(request_host, h));
         if !host_ok && !host_via_mirror {
+            return false;
+        }
+        if !tool.excluded_query_params.is_empty()
+            && request_path.split_once('?').is_some_and(|(_, query)| {
+                query.split('&').any(|pair| {
+                    let name = pair.split_once('=').map_or(pair, |(name, _)| name);
+                    let name = name.replace('+', " ");
+                    let name = percent_encoding::percent_decode_str(&name).decode_utf8_lossy();
+                    tool.excluded_query_params
+                        .iter()
+                        .any(|excluded| name == excluded.as_str())
+                })
+            })
+        {
             return false;
         }
         // GraphQL-discriminated tool: the body's classified operation kind
@@ -608,6 +624,7 @@ mod tests {
             methods: vec![],
             graphql_ops: None,
             lfs_ops: None,
+            excluded_query_params: vec![],
         };
         let map = |pairs: &[(&str, CatalogTool)]| -> HashMap<String, CatalogTool> {
             pairs
@@ -621,6 +638,7 @@ mod tests {
                             methods: v.methods.clone(),
                             graphql_ops: v.graphql_ops.clone(),
                             lfs_ops: v.lfs_ops.clone(),
+                            excluded_query_params: v.excluded_query_params.clone(),
                         },
                     )
                 })
@@ -812,6 +830,68 @@ mod tests {
             &None,
             PolicyAction::Allow,
         )
+    }
+
+    #[test]
+    fn axiom_reads_are_separate_from_dataset_and_query_writes() {
+        let edge = "eu-central-1.aws.edge.axiom.co";
+        let core = "api.axiom.co";
+
+        assert!(matches(
+            "axiom",
+            &["get_dataset"],
+            core,
+            "GET",
+            "/v2/datasets/logs"
+        ));
+        assert!(!matches(
+            "axiom",
+            &["get_dataset"],
+            core,
+            "GET",
+            "/v2/datasets/logs/fields"
+        ));
+        assert!(!matches(
+            "axiom",
+            &["get_dataset"],
+            core,
+            "DELETE",
+            "/v2/datasets/logs"
+        ));
+        assert!(matches(
+            "axiom",
+            &["delete_dataset"],
+            core,
+            "DELETE",
+            "/v2/datasets/logs"
+        ));
+        assert!(matches(
+            "axiom",
+            &["ingest_events"],
+            edge,
+            "POST",
+            "/v1/ingest/logs"
+        ));
+
+        for (path, allowed) in [
+            ("/v1/query/_apl?format=tabular", true),
+            ("/v1/query/_apl?format=tabular&saveAsKind=query", false),
+            ("/v1/query/_apl?%73aveAsKind=query", false),
+            ("/v1/ingest/logs", false),
+        ] {
+            assert_eq!(
+                matches("axiom", &["query_events"], edge, "POST", path),
+                allowed,
+                "{path}"
+            );
+        }
+        assert!(!matches(
+            "axiom",
+            &["query_events"],
+            core,
+            "POST",
+            "/v1/query/_apl"
+        ));
     }
 
     fn matches_with_body(

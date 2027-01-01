@@ -35,6 +35,7 @@ const SAYS_NOTHING = [
   "affinity",
   "apollo-io",
   "aws-role",
+  "axiom",
   "circleback",
   "clay",
   "context-dev",

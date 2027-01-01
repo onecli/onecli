@@ -73,6 +73,7 @@ import { salesforce } from "./salesforce";
 import { pylon } from "./pylon";
 import { pagerduty } from "./pagerduty";
 import { coralogix } from "./coralogix";
+import { axiom } from "./axiom";
 import { onyx } from "./onyx";
 import { twilio } from "./twilio";
 import { dripify } from "./dripify";
@@ -153,6 +154,7 @@ const staticApps: AppDefinition[] = [
   pylon,
   pagerduty,
   coralogix,
+  axiom,
   onyx,
   twilio,
   dripify,

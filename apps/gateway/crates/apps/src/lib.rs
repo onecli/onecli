@@ -2720,6 +2720,22 @@ static APP_PROVIDERS: &[AppProvider] = &[
         finalizer: None,
         body_transform: None,
     },
+    AppProvider {
+        provider: "axiom",
+        display_name: "Axiom",
+        host_rules: &[
+            bearer_host("api.axiom.co"),
+            bearer_host("us-east-1.aws.edge.axiom.co"),
+            bearer_host("eu-central-1.aws.edge.axiom.co"),
+        ],
+        refresh: None,
+        metadata_headers: &[],
+        credential_headers: &[],
+        credential_params: &[],
+        host_rewrite: None,
+        finalizer: None,
+        body_transform: None,
+    },
     // Onyx Cloud with an API key or Personal Access Token as a Bearer
     // (docs.onyx.app, Overview & Auth). cloud.onyx.app serves the web app as
     // well, so injection is scoped to the REST API (`/api/`) and the hosted
@@ -7195,6 +7211,34 @@ Some("https://test.salesforce.com/services/oauth2/token")
         }
         let none = serde_json::json!({"access_token": "tok"});
         assert_eq!(rewrite_host("pagerduty", &none, "api.pagerduty.com"), None);
+    }
+
+    #[test]
+    fn axiom_injects_bearer_only_on_documented_api_hosts() {
+        for host in [
+            "api.axiom.co",
+            "us-east-1.aws.edge.axiom.co",
+            "eu-central-1.aws.edge.axiom.co",
+        ] {
+            assert_eq!(provider_for_host(host), Some(("axiom", "Axiom")));
+            assert_eq!(
+                build_app_injections("axiom", host, "test-token"),
+                vec![Injection::SetHeader {
+                    name: "authorization".to_string(),
+                    value: "Bearer test-token".to_string().into(),
+                }],
+            );
+        }
+
+        for host in [
+            "cloud.axiom.co",
+            "app.axiom.co",
+            "axiom.co",
+            "api.axiom.co.example",
+        ] {
+            assert!(provider_for_host(host).is_none(), "{host}");
+            assert!(build_app_injections("axiom", host, "test-token").is_empty());
+        }
     }
 
     // ── Coralogix ──────────────────────────────────────────────────────
