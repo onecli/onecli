@@ -1355,6 +1355,114 @@
       ]
     }
   },
+  "axiom": {
+    "create_dataset": {
+      "hosts": [
+        "api.axiom.co"
+      ],
+      "paths": [
+        "/v2/datasets"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "delete_dataset": {
+      "hosts": [
+        "api.axiom.co"
+      ],
+      "paths": [
+        "/v2/datasets/*/"
+      ],
+      "methods": [
+        "DELETE"
+      ]
+    },
+    "get_dataset": {
+      "hosts": [
+        "api.axiom.co"
+      ],
+      "paths": [
+        "/v2/datasets/*/"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "ingest_events": {
+      "hosts": [
+        "us-east-1.aws.edge.axiom.co",
+        "eu-central-1.aws.edge.axiom.co"
+      ],
+      "paths": [
+        "/v1/ingest/*/"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "list_dataset_fields": {
+      "hosts": [
+        "api.axiom.co"
+      ],
+      "paths": [
+        "/v2/datasets/*/fields",
+        "/v2/datasets/*/fields/*/"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "list_datasets": {
+      "hosts": [
+        "api.axiom.co"
+      ],
+      "paths": [
+        "/v2/datasets"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "query_batch": {
+      "hosts": [
+        "us-east-1.aws.edge.axiom.co",
+        "eu-central-1.aws.edge.axiom.co"
+      ],
+      "paths": [
+        "/v1/query/batch"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "query_events": {
+      "hosts": [
+        "us-east-1.aws.edge.axiom.co",
+        "eu-central-1.aws.edge.axiom.co"
+      ],
+      "paths": [
+        "/v1/query/_apl"
+      ],
+      "methods": [
+        "POST"
+      ],
+      "excludedQueryParams": [
+        "saveAsKind"
+      ]
+    },
+    "update_dataset": {
+      "hosts": [
+        "api.axiom.co"
+      ],
+      "paths": [
+        "/v2/datasets/*/"
+      ],
+      "methods": [
+        "PUT"
+      ]
+    }
+  },
   "bitbucket": {
     "approve_pull_request": {
       "hosts": [

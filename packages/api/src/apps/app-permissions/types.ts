@@ -52,6 +52,8 @@ export interface AppTool {
    * batch. On the tool's other paths the field does nothing.
    */
   lfsOps?: "download" | "upload";
+  /** Query parameter names that keep a request outside this tool. */
+  excludedQueryParams?: string[];
 }
 
 export interface AppToolGroup {

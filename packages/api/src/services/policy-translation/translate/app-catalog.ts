@@ -64,6 +64,12 @@ export const appTargetMatches = (
     if (!tool) return false;
     if (!hostPatternsOf(tool).some((h) => hostMatches(request.host, h)))
       return false;
+    const queryStart = request.path.indexOf("?");
+    if (tool.excludedQueryParams && queryStart !== -1) {
+      const query = new URLSearchParams(request.path.slice(queryStart + 1));
+      if (tool.excludedQueryParams.some((name) => query.has(name)))
+        return false;
+    }
     if (tool.graphqlOps) {
       // A URL query string fails closed to "mutation": some GraphQL servers
       // honor `?query=` URL operations and the path matcher strips query
