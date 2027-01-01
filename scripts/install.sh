@@ -99,6 +99,75 @@ detect_bind_host() {
   echo ""
 }
 
+# A loopback bind the caller already chose. Detection never returns one of
+# these on Linux: macOS and WSL do, and an explicit ONECLI_BIND_HOST can.
+bind_is_loopback() {
+  # `LOCALHOST` is the same bind, and every 127.0.0.0/8 address is loopback.
+  # tr is POSIX; the match stays on the folded form.
+  _b=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+  case "$_b" in
+    ::1 | "[::1]" | localhost) return 0 ;;
+  esac
+  printf '%s' "$_b" | grep -Eq '^127(\.[[:digit:]]{1,3}){3}$'
+}
+
+# The rootful bridge. Rootless pasta/slirp4netns has no such interface.
+has_docker0() {
+  command -v ip >/dev/null 2>&1 || return 1
+  ip -4 addr show docker0 2>/dev/null | grep -q 'inet '
+}
+
+# docker on PATH decides by itself. An empty `docker info` is not rootless,
+# and it must not fall through to podman: tests stub docker, and a rootful
+# engine must not inherit another runtime's answer.
+# Same rule as dockerInfoIsRootless in scripts/setup/rootless-bind.mjs.
+# A `rootless: false` line denies rootlessness even when its parenthetical
+# names rootlesskit ("... (rootlesskit was not found)"), and a bare
+# `rootlesskit` counts only when no negation follows it.
+engine_info_is_rootless() {
+  printf '%s\n' "$1" | grep -Eqi 'rootless:[[:space:]]*false' && return 1
+  printf '%s\n' "$1" | grep -Eqi 'name=rootless([^[:alnum:]_]|$)|rootless:[[:space:]]*true' && return 0
+  printf '%s\n' "$1" | grep -Ei 'rootlesskit' | grep -Eqvi 'rootlesskit([^[:alnum:]_]*(was[[:space:]]+)?not[[:space:]]+(found|installed))'
+}
+
+engine_is_rootless() {
+  if command -v docker >/dev/null 2>&1; then
+    _info=$(docker info 2>/dev/null) || true
+    engine_info_is_rootless "$_info"
+    return
+  fi
+  if command -v podman >/dev/null 2>&1; then
+    _r=$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null || true)
+    [ "$_r" = "true" ]
+    return
+  fi
+  return 1
+}
+
+on_rootless_linux() {
+  [ "$(uname -s)" = "Linux" ] || return 1
+  [ -f /proc/sys/fs/binfmt_misc/WSLInterop ] && return 1
+  has_docker0 && return 1
+  engine_is_rootless
+}
+
+# Same sentences as scripts/setup/rootless-bind.mjs. Keep the two copies
+# identical: the test reads both.
+# ROOTLESS_UNBOUND_HINT_BEGIN
+rootless_unbound_hint() {
+  on_rootless_linux || return 0
+  printf '%s\n' 'Rootless Linux with no docker0 bridge: a loopback bind is unreachable from a sibling container, and OneCLI will not choose 0.0.0.0. See docs/self-hosting.md (Rootless containers).'
+}
+# ROOTLESS_UNBOUND_HINT_END
+
+# ROOTLESS_LOOPBACK_WARNING_BEGIN
+rootless_loopback_warning() {
+  bind_is_loopback "$1" || return 0
+  on_rootless_linux || return 0
+  printf '%s\n' 'Warning: ONECLI_BIND_HOST is a loopback address on rootless Linux with no docker0 bridge. A sibling container cannot open loopback on the host, so gateway port 10255, dashboard port 10254 and api port 10256 stay unreachable from it. OneCLI will not change the bind to 0.0.0.0. Keep this bind and start the client with pasta --map-host-loopback, or choose a bind address yourself. See docs/self-hosting.md (Rootless containers).'
+}
+# ROOTLESS_LOOPBACK_WARNING_END
+
 # Whether something listens on TCP port $1: yes when any tool here names a
 # listener. No one tool is enough. macOS has only lsof for this. On Linux,
 # lsof without root shows only your own processes, and BusyBox's lsof (Alpine)
@@ -648,10 +717,19 @@ main() {
     echo "Please set ONECLI_BIND_HOST and try again:" >&2
     echo "  export ONECLI_BIND_HOST=<your-ip>" >&2
     echo "  curl -fsSL https://onecli.sh/install | sh" >&2
+    _hint=$(rootless_unbound_hint)
+    if [ -n "$_hint" ]; then
+      echo "" >&2
+      echo "$_hint" >&2
+    fi
     exit 1
   fi
   export ONECLI_BIND_HOST
   echo "  Bind host: $ONECLI_BIND_HOST"
+  _rootless_warn=$(rootless_loopback_warning "$ONECLI_BIND_HOST")
+  if [ -n "$_rootless_warn" ]; then
+    echo "$_rootless_warn" >&2
+  fi
 
   # ── Resolve version → compose flavor ──
 
@@ -828,6 +906,13 @@ main() {
   echo "  To update: curl -fsSL https://onecli.sh/install | sh"
   echo ""
 }
+
+# Hidden verification hook: print the rootless-loopback warning, or nothing.
+# Tests stub ip/docker/podman on PATH. No Docker daemon required.
+if [ "$1" = "--print-rootless-warning" ]; then
+  rootless_loopback_warning "${ONECLI_BIND_HOST:-}"
+  exit 0
+fi
 
 # Hidden verification hook: print which compose file a version resolves to.
 if [ "$1" = "--print-compose-url" ]; then

@@ -10,6 +10,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import { EnvFile } from "../lib/env-file.mjs";
+import { SetupError } from "./errors.mjs";
+import { ROOTLESS_UNBOUND_HINT } from "./rootless-bind.mjs";
 import {
   externalUrlProblem,
   provisionEnv,
@@ -461,4 +463,81 @@ test("upgrading an IPv6 install never writes an address the api refuses", async 
   assert.equal(bare.env.get("ONECLI_AGENT_PROXY_ADDRESS"), undefined);
   assert.equal(readFileSync(join(bare.dir, ".env"), "utf8"), before);
   rmSync(bare.dir, { recursive: true, force: true });
+});
+
+const ROOTLESS = {
+  platform: "linux",
+  wsl: false,
+  hasDocker0: false,
+  rootless: true,
+};
+
+test("a loopback bind on rootless Linux warns and stays loopback", async () => {
+  const seen = [];
+  const { dir, env } = makeEnv();
+  await provisionEnv(env, {
+    bind: "127.0.0.1",
+    rootlessFacts: ROOTLESS,
+    warnRootless: (text) => seen.push(text),
+  });
+  assert.equal(env.get("ONECLI_BIND_HOST"), "127.0.0.1");
+  assert.equal(seen.length, 1);
+  assert.match(seen[0], /will not change the bind to 0\.0\.0\.0/);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("rootless facts do not warn, and do not rewrite, a bind the operator set", async () => {
+  for (const bind of ["0.0.0.0", "192.168.1.20"]) {
+    const seen = [];
+    const { dir, env } = makeEnv();
+    await provisionEnv(env, {
+      bind,
+      rootlessFacts: ROOTLESS,
+      warnRootless: (text) => seen.push(text),
+    });
+    assert.equal(env.get("ONECLI_BIND_HOST"), bind);
+    assert.deepEqual(seen, []);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("an empty detection on rootless Linux throws and writes no bind", async () => {
+  const { dir, env } = makeEnv();
+  const before = readFileSync(join(dir, ".env"), "utf8");
+  await assert.rejects(
+    () =>
+      provisionEnv(env, {
+        detectedBind: "",
+        rootlessFacts: ROOTLESS,
+      }),
+    (err) => {
+      assert.ok(err instanceof SetupError);
+      assert.match(err.message, /Could not safely determine a bind address/);
+      assert.ok(err.hints.includes(ROOTLESS_UNBOUND_HINT));
+      assert.match(err.hints.join("\n"), /will not choose 0\.0\.0\.0/);
+      return true;
+    },
+  );
+  assert.equal(env.get("ONECLI_BIND_HOST"), undefined);
+  assert.equal(readFileSync(join(dir, ".env"), "utf8"), before);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("a second run keeps a loopback bind already in the file and warns again", async () => {
+  const seen = [];
+  const { dir, env } = makeEnv(["ONECLI_BIND_HOST=127.0.0.1"]);
+  const warnRootless = (text) => seen.push(text);
+  await provisionEnv(env, { rootlessFacts: ROOTLESS, warnRootless });
+  assert.equal(env.get("ONECLI_BIND_HOST"), "127.0.0.1");
+  assert.equal(seen.length, 1);
+  await provisionEnv(env, {
+    bind: "0.0.0.0",
+    rootlessFacts: ROOTLESS,
+    warnRootless,
+  });
+  assert.equal(env.get("ONECLI_BIND_HOST"), "127.0.0.1");
+  assert.equal(seen.length, 2);
+  assert.match(readFileSync(join(dir, ".env"), "utf8"), /^ONECLI_BIND_HOST=127\.0\.0\.1$/m);
+  assert.doesNotMatch(readFileSync(join(dir, ".env"), "utf8"), /0\.0\.0\.0/);
+  rmSync(dir, { recursive: true, force: true });
 });
