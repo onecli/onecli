@@ -1404,6 +1404,21 @@ static APP_PROVIDERS: &[AppProvider] = &[
         body_transform: None,
     },
     AppProvider {
+        provider: "ticktick",
+        display_name: "TickTick",
+        host_rules: &[HostRule {
+            path_prefix: Some("/open/v1/"),
+            ..bearer_host("api.ticktick.com")
+        }],
+        refresh: None,
+        metadata_headers: &[],
+        credential_headers: &[],
+        credential_params: &[],
+        host_rewrite: None,
+        finalizer: None,
+        body_transform: None,
+    },
+    AppProvider {
         provider: "todoist",
         display_name: "Todoist",
         host_rules: &[HostRule {
@@ -4885,6 +4900,40 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn ticktick_injects_bearer_only_on_open_api_v1() {
+        assert_eq!(
+            provider_for_host_and_path("api.ticktick.com", "/open/v1/project"),
+            Some(("ticktick", "TickTick"))
+        );
+        assert_eq!(
+            build_app_injection_rules("ticktick", "api.ticktick.com", "test-token"),
+            vec![(
+                "/open/v1/*".to_string(),
+                vec![Injection::SetHeader {
+                    name: "authorization".to_string(),
+                    value: "Bearer test-token".to_string().into(),
+                }],
+            )],
+        );
+
+        for path in ["/open/v10/project", "/oauth/token", "/api/v2/task"] {
+            assert!(!provider_matches_host_and_path(
+                "ticktick",
+                "api.ticktick.com",
+                path
+            ));
+        }
+        for host in [
+            "ticktick.com",
+            "developer.ticktick.com",
+            "api.ticktick.com.example",
+        ] {
+            assert!(build_app_injection_rules("ticktick", host, "test-token").is_empty());
+        }
+        assert!(refresh_config("ticktick").is_none());
     }
 
     // ── Todoist ───────────────────────────────────────────────────────

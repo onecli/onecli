@@ -12113,6 +12113,129 @@
       ]
     }
   },
+  "ticktick": {
+    "complete_task": {
+      "hosts": [
+        "api.ticktick.com"
+      ],
+      "paths": [
+        "/open/v1/project/*/task/*/complete"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "create_project": {
+      "hosts": [
+        "api.ticktick.com"
+      ],
+      "paths": [
+        "/open/v1/project"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "create_task": {
+      "hosts": [
+        "api.ticktick.com"
+      ],
+      "paths": [
+        "/open/v1/task"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "delete_project": {
+      "hosts": [
+        "api.ticktick.com"
+      ],
+      "paths": [
+        "/open/v1/project/*/"
+      ],
+      "methods": [
+        "DELETE"
+      ]
+    },
+    "delete_task": {
+      "hosts": [
+        "api.ticktick.com"
+      ],
+      "paths": [
+        "/open/v1/project/*/task/*/"
+      ],
+      "methods": [
+        "DELETE"
+      ]
+    },
+    "get_project": {
+      "hosts": [
+        "api.ticktick.com"
+      ],
+      "paths": [
+        "/open/v1/project/*/"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "get_project_data": {
+      "hosts": [
+        "api.ticktick.com"
+      ],
+      "paths": [
+        "/open/v1/project/*/data"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "get_task": {
+      "hosts": [
+        "api.ticktick.com"
+      ],
+      "paths": [
+        "/open/v1/project/*/task/*/"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "list_projects": {
+      "hosts": [
+        "api.ticktick.com"
+      ],
+      "paths": [
+        "/open/v1/project"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "update_project": {
+      "hosts": [
+        "api.ticktick.com"
+      ],
+      "paths": [
+        "/open/v1/project/*/"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "update_task": {
+      "hosts": [
+        "api.ticktick.com"
+      ],
+      "paths": [
+        "/open/v1/task/*/"
+      ],
+      "methods": [
+        "POST"
+      ]
+    }
+  },
   "timeless": {
     "cancel_bot": {
       "hosts": [

@@ -30,6 +30,7 @@ import { mongodbAtlas } from "./mongodb-atlas";
 import { notion } from "./notion";
 import { resend } from "./resend";
 import { todoist } from "./todoist";
+import { ticktick } from "./ticktick";
 import { vertexAi } from "./vertex-ai";
 import { youtube } from "./youtube";
 import { cloudflare } from "./cloudflare";
@@ -112,6 +113,7 @@ const staticApps: AppDefinition[] = [
   youtube,
   vertexAi,
   todoist,
+  ticktick,
   cloudflare,
   flyio,
   dropbox,

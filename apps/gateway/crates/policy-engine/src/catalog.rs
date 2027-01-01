@@ -814,6 +814,39 @@ mod tests {
         )
     }
 
+    #[test]
+    fn ticktick_catalog_separates_reads_updates_completion_and_deletion() {
+        let host = "api.ticktick.com";
+        for (tool, method, path) in [
+            ("get_project_data", "GET", "/open/v1/project/p/data"),
+            ("get_task", "GET", "/open/v1/project/p/task/t"),
+            ("create_task", "POST", "/open/v1/task"),
+            ("update_task", "POST", "/open/v1/task/t"),
+            (
+                "complete_task",
+                "POST",
+                "/open/v1/project/p/task/t/complete",
+            ),
+            ("delete_task", "DELETE", "/open/v1/project/p/task/t"),
+            ("delete_project", "DELETE", "/open/v1/project/p"),
+        ] {
+            assert!(matches("ticktick", &[tool], host, method, path), "{tool}");
+        }
+        for (tool, method, path) in [
+            ("get_project", "GET", "/open/v1/project/p/data"),
+            ("get_task", "DELETE", "/open/v1/project/p/task/t"),
+            (
+                "update_project",
+                "POST",
+                "/open/v1/project/p/task/t/complete",
+            ),
+            ("update_task", "POST", "/open/v1/task/t/complete"),
+            ("delete_project", "DELETE", "/open/v1/project/p/task/t"),
+        ] {
+            assert!(!matches("ticktick", &[tool], host, method, path), "{tool}");
+        }
+    }
+
     fn matches_with_body(
         provider: &str,
         tools: &[&str],
