@@ -1906,6 +1906,240 @@
       ]
     }
   },
+  "clickup": {
+    "create_doc": {
+      "hosts": [
+        "api.clickup.com"
+      ],
+      "paths": [
+        "/api/v3/workspaces/*/docs"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "create_doc_page": {
+      "hosts": [
+        "api.clickup.com"
+      ],
+      "paths": [
+        "/api/v3/workspaces/*/docs/*/pages"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "create_folder": {
+      "hosts": [
+        "api.clickup.com"
+      ],
+      "paths": [
+        "/api/v2/space/*/folder"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "create_list": {
+      "hosts": [
+        "api.clickup.com"
+      ],
+      "paths": [
+        "/api/v2/folder/*/list",
+        "/api/v2/space/*/list"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "create_task": {
+      "hosts": [
+        "api.clickup.com"
+      ],
+      "paths": [
+        "/api/v2/list/*/task"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "create_task_comment": {
+      "hosts": [
+        "api.clickup.com"
+      ],
+      "paths": [
+        "/api/v2/task/*/comment"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "delete_task": {
+      "hosts": [
+        "api.clickup.com"
+      ],
+      "paths": [
+        "/api/v2/task/*/"
+      ],
+      "methods": [
+        "DELETE"
+      ]
+    },
+    "get_doc_page": {
+      "hosts": [
+        "api.clickup.com"
+      ],
+      "paths": [
+        "/api/v3/workspaces/*/docs/*/pages/*/"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "get_doc_pages": {
+      "hosts": [
+        "api.clickup.com"
+      ],
+      "paths": [
+        "/api/v3/workspaces/*/docs/*/pages"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "get_task": {
+      "hosts": [
+        "api.clickup.com"
+      ],
+      "paths": [
+        "/api/v2/task/*/"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "get_user": {
+      "hosts": [
+        "api.clickup.com"
+      ],
+      "paths": [
+        "/api/v2/user"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "list_docs": {
+      "hosts": [
+        "api.clickup.com"
+      ],
+      "paths": [
+        "/api/v3/workspaces/*/docs"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "list_folder_lists": {
+      "hosts": [
+        "api.clickup.com"
+      ],
+      "paths": [
+        "/api/v2/folder/*/list"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "list_folders": {
+      "hosts": [
+        "api.clickup.com"
+      ],
+      "paths": [
+        "/api/v2/space/*/folder"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "list_space_lists": {
+      "hosts": [
+        "api.clickup.com"
+      ],
+      "paths": [
+        "/api/v2/space/*/list"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "list_spaces": {
+      "hosts": [
+        "api.clickup.com"
+      ],
+      "paths": [
+        "/api/v2/team/*/space"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "list_task_comments": {
+      "hosts": [
+        "api.clickup.com"
+      ],
+      "paths": [
+        "/api/v2/task/*/comment"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "list_tasks": {
+      "hosts": [
+        "api.clickup.com"
+      ],
+      "paths": [
+        "/api/v2/list/*/task"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "list_teams": {
+      "hosts": [
+        "api.clickup.com"
+      ],
+      "paths": [
+        "/api/v2/team"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "update_doc_page": {
+      "hosts": [
+        "api.clickup.com"
+      ],
+      "paths": [
+        "/api/v3/workspaces/*/docs/*/pages/*/"
+      ],
+      "methods": [
+        "PUT"
+      ]
+    },
+    "update_task": {
+      "hosts": [
+        "api.clickup.com"
+      ],
+      "paths": [
+        "/api/v2/task/*/"
+      ],
+      "methods": [
+        "PUT"
+      ]
+    }
+  },
   "cloudflare": {
     "create_dns_record": {
       "hosts": [

@@ -253,6 +253,13 @@ const SENSITIVE_READS: Record<string, SensitiveRead[]> = {
       why: "lists monitors, each with its webhook signing secret",
     },
   ],
+  clickup: [
+    {
+      host: "api.clickup.com",
+      path: "/api/v2/team/1/webhook",
+      why: "returns webhooks, including their HMAC signing secrets",
+    },
+  ],
 };
 
 /** Catalogs left unmarked with no SENSITIVE_READS case, each with the
