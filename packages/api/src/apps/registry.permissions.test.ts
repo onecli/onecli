@@ -34,6 +34,7 @@ const SAYS_NOTHING = [
   // Given a key, or account details, and not asked what they may do.
   "affinity",
   "apollo-io",
+  "apono",
   "aws-role",
   "circleback",
   "clay",

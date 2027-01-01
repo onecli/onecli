@@ -263,6 +263,8 @@ const HELD = new Set([
   // Query-protocol services run any Action, deletes included, as a GET.
   "aws",
   "aws-role",
+  // Apono is a privileged-access surface; keep unlisted reads held.
+  "apono",
   // Its read wildcard (`read_all`, GET on /v1/* and /v2/*) already covers
   // every Stripe GET, so the catch-all only decides a request the catalog
   // never claimed. Holding it keeps that a deliberate choice for an API
