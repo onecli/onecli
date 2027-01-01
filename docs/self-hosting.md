@@ -55,7 +55,9 @@ Authentication failed`. To start over, run `docker compose down -v` first
 Open **http://localhost:10254** (on Linux, the address `ONECLI_BIND_HOST`
 sets; without one, compose publishes on 127.0.0.1), create your account,
 then make a vault, add the services an agent should use, and start an
-agent session for it. (Keep
+agent session for it. On rootless Podman or Docker, a sibling container
+cannot open that loopback address. See
+[Rootless containers](#rootless-containers). (Keep
 `SECRET_ENCRYPTION_KEY` safe — it encrypts your stored secrets.)
 
 ## Kubernetes (Helm)
@@ -343,14 +345,15 @@ shapes a URL.
 
 ### Scenarios
 
-| Scenario                                              | What to set                                                                                                                                           |
-| ----------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Laptop / trying it out                                | Nothing                                                                                                                                               |
-| Isolated VM reached via a tunnel (`ssh -L`, SSM, IAP) | Nothing — localhost is the correct advertised address; forward ports 10254, 10255 and 10256                                                           |
-| Permanent machine on a LAN                            | `ONECLI_EXTERNAL_URL=http://192.168.1.20:10254` and `ONECLI_BIND_HOST=0.0.0.0` (or run the wizard, which asks both questions)                         |
-| Public domain behind a TLS proxy                      | `ONECLI_EXTERNAL_URL=https://onecli.example.com` — bind stays local, the proxy connects from the same host                                            |
-| Split hosts (app + api domains)                       | `ONECLI_EXTERNAL_URL=https://app.example.com` plus the `API_URL=https://api.example.com` override                                                     |
-| Reachable at two addresses (IP + DNS name)            | Add the second one to `ONECLI_TRUSTED_ORIGINS` (comma-separated) — it is what lets a browser on that address sign in and call the API and the gateway |
+| Scenario                                              | What to set                                                                                                                                                                                                              |
+| ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Laptop / trying it out                                | Nothing                                                                                                                                                                                                                  |
+| Agent in a sibling rootless container                 | Keep `ONECLI_BIND_HOST=127.0.0.1` and start the client with `pasta:--map-host-loopback,169.254.1.2`. See [Rootless containers](#rootless-containers). Do not switch the bind to `0.0.0.0` unless a firewall is in front. |
+| Isolated VM reached via a tunnel (`ssh -L`, SSM, IAP) | Nothing — localhost is the correct advertised address; forward ports 10254, 10255 and 10256                                                                                                                              |
+| Permanent machine on a LAN                            | `ONECLI_EXTERNAL_URL=http://192.168.1.20:10254` and `ONECLI_BIND_HOST=0.0.0.0` (or run the wizard, which asks both questions)                                                                                            |
+| Public domain behind a TLS proxy                      | `ONECLI_EXTERNAL_URL=https://onecli.example.com` — bind stays local, the proxy connects from the same host                                                                                                               |
+| Split hosts (app + api domains)                       | `ONECLI_EXTERNAL_URL=https://app.example.com` plus the `API_URL=https://api.example.com` override                                                                                                                        |
+| Reachable at two addresses (IP + DNS name)            | Add the second one to `ONECLI_TRUSTED_ORIGINS` (comma-separated) — it is what lets a browser on that address sign in and call the API and the gateway                                                                    |
 
 Legacy names keep working forever: `APP_URL` is a read-alias of the canonical
 URL (it never derives the api/gateway origins — set those explicitly with
@@ -378,6 +381,49 @@ On a bare-metal Linux VM the ports bind to the docker bridge address instead
 of loopback (so containers on the host can reach the gateway proxy) — the
 install's success output and `~/.onecli/.env` record the exact address to
 target in `-L`.
+
+### Rootless containers
+
+Rootless Podman and rootless Docker have no `docker0` bridge. Ports bound
+to `127.0.0.1` answer on the host and through a tunnel. They do not answer
+from a sibling container. That runtime forwards the container's gateway
+address to the host's other interfaces, not to the host's loopback, so
+`curl http://host.containers.internal:10255/` inside the container is
+connection refused while the same port on the host is open.
+
+The installers leave the bind alone. They never set `ONECLI_BIND_HOST` to
+`0.0.0.0` to paper over this. When the host is rootless Linux with no
+`docker0` address and the bind is loopback, `pnpm run setup` and
+`scripts/install.sh` print a warning and keep the bind. When they cannot
+see a safe bind, they stop and ask you to set `ONECLI_BIND_HOST` yourself.
+
+Keep the gateway on loopback and teach the client container to reach it.
+Podman passes `--map-guest-addr 169.254.1.2` so `host.containers.internal`
+is that address, and it passes `--no-map-gw`, so the address reaches the
+host but not a service bound only to loopback. Map that address onto the
+host's loopback (the address is the one in `man podman-run`; if you changed
+`--map-guest-addr`, pass your address instead):
+
+```sh
+podman run --rm --network=pasta:--map-host-loopback,169.254.1.2 alpine \
+  wget -qO- --timeout=3 http://host.containers.internal:10255/
+```
+
+The api listens on port 10256 and publishes on the same `ONECLI_BIND_HOST`
+as the dashboard (10254) and the gateway (10255). That port is the admin
+API. Keep it on loopback with the other two. A bind that opens those ports
+on the LAN opens the admin API as well.
+
+Rootless Docker has the same loopback limit and no `--network=pasta:` flag.
+`docker run --network=pasta:...` is a Podman option, not a Docker one. Keep
+the bind on loopback, or set `ONECLI_BIND_HOST` yourself. OneCLI will not
+switch it to `0.0.0.0`.
+
+Publishing the ports on a network is a separate choice, and you type it.
+`ONECLI_BIND_HOST=192.168.1.20` is reachable from the container and from
+every other host on that LAN. `ONECLI_BIND_HOST=0.0.0.0` is reachable from
+anywhere the host's firewall allows, so put a firewall or a proxy in front
+before you use it. Neither value is written unless you set it.
 
 ### Reverse proxy (proxy mode)
 

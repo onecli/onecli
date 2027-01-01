@@ -7,6 +7,13 @@ name: onecli
 # SECRET_ENCRYPTION_KEY, GATEWAY_INTERNAL_SECRET, CREDENTIAL_PEPPER_SECRET and
 # BETTER_AUTH_SECRET in a `.env` beside this file (generate each with:
 # head -c 32 /dev/urandom | base64).
+#
+# Published ports default to 127.0.0.1. Nothing rewrites that default to
+# 0.0.0.0. On rootless Podman or Docker there is no docker0 bridge, and a
+# sibling container cannot open the host's loopback, so gateway port 10255,
+# dashboard port 10254 and api port 10256 stay unreachable from it. Keep
+# 10256 on loopback with the others: it is the admin API. Rootless Docker
+# has no --network=pasta: flag. See docs/self-hosting.md (Rootless containers).
 
 services:
   postgres:

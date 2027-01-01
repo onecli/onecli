@@ -285,6 +285,7 @@ export const runWizard = async (opts) => {
     ...opts,
     externalUrl,
     bind: bindChoice,
+    probeRootless: true,
   });
   env.upsert("ONECLI_SETUP_MODE", mode, {
     comment:

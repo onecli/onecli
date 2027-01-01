@@ -23,6 +23,11 @@ import {
   plainHost,
   WILDCARD_HOSTS,
 } from "./hosts.mjs";
+import {
+  probeRootlessFacts,
+  rootlessLoopbackWarning,
+  rootlessUnboundHint,
+} from "./rootless-bind.mjs";
 import { log } from "./ui.mjs";
 
 /**
@@ -204,12 +209,24 @@ export const provisionEnv = async (envFile, opts) => {
 
   const existingBind = envFile.get("ONECLI_BIND_HOST");
   if (!existingBind) {
-    const bind = opts.bind || detectBindHost();
-    if (!bind)
+    // detectedBind lets a test force "nothing found" without reading this
+    // machine's docker0. Production never sets it.
+    const bind =
+      opts.bind ||
+      (Object.prototype.hasOwnProperty.call(opts, "detectedBind")
+        ? opts.detectedBind
+        : detectBindHost());
+    if (!bind) {
+      const hints = [
+        "Re-run with an explicit address: pnpm run setup --bind=<your-ip>",
+      ];
+      const extra = rootlessUnboundHint(rootlessFacts(opts));
+      if (extra) hints.push(extra);
       throw new SetupError(
         "Could not safely determine a bind address for OneCLI.",
-        ["Re-run with an explicit address: pnpm run setup --bind=<your-ip>"],
+        hints,
       );
+    }
     envFile.upsert("ONECLI_BIND_HOST", bind, {
       comment:
         "Where published ports bind (listen-only; it never shapes a URL). Never 0.0.0.0 by default.",
@@ -306,4 +323,23 @@ export const provisionEnv = async (envFile, opts) => {
         );
     }
   }
+
+  // Loopback on rootless Linux is a reachable install for host clients and
+  // a silent miss for sibling containers. Say so. The bind value above is
+  // already final: this does not replace it with 0.0.0.0.
+  if (opts.probeRootless || opts.rootlessFacts) {
+    const text = rootlessLoopbackWarning({
+      ...rootlessFacts(opts),
+      bind,
+    });
+    if (text) (opts.warnRootless ?? log.warn)(text);
+  }
+};
+
+// Facts the caller injected, else a live probe when this run asked for one.
+// Callers that pass neither (the unit tests) do not touch the machine.
+const rootlessFacts = (opts) => {
+  if (opts.rootlessFacts) return opts.rootlessFacts;
+  if (opts.probeRootless) return probeRootlessFacts();
+  return null;
 };

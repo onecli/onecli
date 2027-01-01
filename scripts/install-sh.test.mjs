@@ -12,6 +12,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
   mkdirSync,
 } from "node:fs";
@@ -19,6 +20,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import assert from "node:assert/strict";
+
+import { ROOTLESS_LOOPBACK_WARNING } from "./setup/rootless-bind.mjs";
 
 const SCRIPT = new URL("./install.sh", import.meta.url).pathname;
 
@@ -969,4 +972,150 @@ test("an encryption key already in the .env is kept, and the volume not read", (
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.key, "kept");
   assert.ok(!r.volumeRead);
+});
+
+const stubRootlessTools = ({ docker = false, podman = false }) => {
+  const bin = mkdtempSync(join(tmpdir(), "onecli-rootless-stub-"));
+  const write = (name, body) =>
+    writeFileSync(join(bin, name), body, { mode: 0o755 });
+  // PATH is this directory alone, so the stubs cannot fall through to the
+  // host's docker or podman. The shell tools are whatever `command -v` finds.
+  const tool = (name) =>
+    execFileSync("sh", ["-c", `command -v ${name}`], { encoding: "utf8" }).trim();
+  symlinkSync(tool("sh"), join(bin, "sh"));
+  symlinkSync(tool("grep"), join(bin, "grep"));
+  symlinkSync(tool("tr"), join(bin, "tr"));
+  write("uname", "#!/bin/sh\necho Linux\n");
+  write(
+    "ip",
+    `#!/bin/sh
+if [ "$SHOW_DOCKER0" = 1 ]; then
+  echo "    inet 172.17.0.1/16 scope global docker0"
+  exit 0
+fi
+exit 1
+`,
+  );
+  if (docker)
+    write(
+      "docker",
+      `#!/bin/sh
+case "$*" in
+  info) printf '%s\\n' "$DOCKER_INFO"; exit 0 ;;
+esac
+exit 0
+`,
+    );
+  if (podman)
+    write(
+      "podman",
+      `#!/bin/sh
+printf '%s\\n' "$PODMAN_ROOTLESS"
+exit 0
+`,
+    );
+  return bin;
+};
+
+const rootlessWarning = (env, tools) => {
+  const bin = stubRootlessTools(tools);
+  const r = run(["--print-rootless-warning"], { PATH: bin, ...env });
+  rmSync(r.home, { recursive: true, force: true });
+  rmSync(bin, { recursive: true, force: true });
+  return r;
+};
+
+test("install.sh warns for loopback on rootless Linux and keeps the sentence", () => {
+  const r = rootlessWarning(
+    {
+      ONECLI_BIND_HOST: "127.0.0.1",
+      DOCKER_INFO: "Security Options:\n name=rootless",
+    },
+    { docker: true },
+  );
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.trim(), ROOTLESS_LOOPBACK_WARNING);
+});
+
+test("install.sh stays quiet unless the bind is loopback on rootless Linux without docker0", () => {
+  const quiet = [
+    rootlessWarning(
+      {
+        ONECLI_BIND_HOST: "172.17.0.1",
+        DOCKER_INFO: "name=rootless",
+      },
+      { docker: true },
+    ),
+    rootlessWarning(
+      {
+        ONECLI_BIND_HOST: "0.0.0.0",
+        DOCKER_INFO: "name=rootless",
+      },
+      { docker: true },
+    ),
+    rootlessWarning(
+      {
+        ONECLI_BIND_HOST: "127.0.0.1",
+        DOCKER_INFO: "rootless: false",
+      },
+      { docker: true },
+    ),
+    rootlessWarning(
+      {
+        ONECLI_BIND_HOST: "127.0.0.1",
+        DOCKER_INFO: "name=rootless",
+        SHOW_DOCKER0: "1",
+      },
+      { docker: true },
+    ),
+    rootlessWarning(
+      {
+        ONECLI_BIND_HOST: "127.0.0.1",
+        DOCKER_INFO: "seccomp",
+        PODMAN_ROOTLESS: "true",
+      },
+      { docker: true, podman: true },
+    ),
+  ];
+  for (const r of quiet) {
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout, "");
+  }
+});
+
+test("install.sh uses podman when docker is absent", () => {
+  const r = rootlessWarning(
+    { ONECLI_BIND_HOST: "localhost", PODMAN_ROOTLESS: "true" },
+    { podman: true },
+  );
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.trim(), ROOTLESS_LOOPBACK_WARNING);
+});
+
+test("install.sh folds LOCALHOST and ignores a rootlesskit denial", () => {
+  const loud = rootlessWarning(
+    { ONECLI_BIND_HOST: "LOCALHOST", DOCKER_INFO: "name=rootless" },
+    { docker: true },
+  );
+  assert.equal(loud.status, 0, loud.stderr);
+  assert.equal(loud.stdout.trim(), ROOTLESS_LOOPBACK_WARNING);
+  const quiet = rootlessWarning(
+    {
+      ONECLI_BIND_HOST: "127.0.0.1",
+      DOCKER_INFO: "rootless: false (rootlesskit not found)",
+    },
+    { docker: true },
+  );
+  assert.equal(quiet.status, 0, quiet.stderr);
+  assert.equal(quiet.stdout, "");
+});
+
+test("the rootless stub does not hardcode host tool paths", () => {
+  const src = readFileSync(new URL("./install-sh.test.mjs", import.meta.url), "utf8");
+  const start = src.indexOf("const stubRootlessTools");
+  const end = src.indexOf("const rootlessWarning");
+  const stub = src.slice(start, end);
+  assert.ok(stub.includes("command -v"));
+  assert.equal(stub.includes("/usr/bin/sh"), false);
+  assert.equal(stub.includes("/usr/bin/grep"), false);
 });
