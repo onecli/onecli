@@ -19,6 +19,8 @@ pub use github::{github_target, GitHubTarget, GITHUB_APP_PROVIDER, GITHUB_PROVID
 pub enum AuthStrategy {
     /// `Authorization: Bearer {token}`
     Bearer,
+    /// `Authorization: Bot {token}` — Discord bot tokens.
+    DiscordBot,
     /// `Authorization: Basic base64("x-access-token:{token}")`
     BasicXAccessToken,
     /// `Authorization: Basic base64("x-token-auth:{token}")` — Bitbucket
@@ -835,6 +837,24 @@ static APP_PROVIDERS: &[AppProvider] = &[
             credential_host_field: Some("instance_host"),
         }],
         refresh: Some(&SALESFORCE_REFRESH),
+        metadata_headers: &[],
+        credential_headers: &[],
+        credential_params: &[],
+        host_rewrite: None,
+        finalizer: None,
+        body_transform: None,
+    },
+    AppProvider {
+        provider: "discord",
+        display_name: "Discord",
+        host_rules: &[HostRule {
+            pattern: HostPattern::Exact("discord.com"),
+            path_prefix: Some("/api/"),
+            strategy: AuthStrategy::DiscordBot,
+            intercept: false,
+            credential_host_field: None,
+        }],
+        refresh: None,
         metadata_headers: &[],
         credential_headers: &[],
         credential_params: &[],
@@ -3260,6 +3280,10 @@ pub fn build_app_injections(provider: &str, hostname: &str, token: &str) -> Vec<
             name: "authorization".to_string(),
             value: format!("Bearer {token}").into(),
         }],
+        AuthStrategy::DiscordBot => vec![Injection::SetHeader {
+            name: "authorization".to_string(),
+            value: format!("Bot {token}").into(),
+        }],
         AuthStrategy::BasicXAccessToken => {
             let b64 = base64::engine::general_purpose::STANDARD;
             let encoded = b64.encode(format!("x-access-token:{token}"));
@@ -3317,6 +3341,10 @@ pub fn build_app_injection_rules(
                 AuthStrategy::Bearer => vec![Injection::SetHeader {
                     name: "authorization".to_string(),
                     value: format!("Bearer {token}").into(),
+                }],
+                AuthStrategy::DiscordBot => vec![Injection::SetHeader {
+                    name: "authorization".to_string(),
+                    value: format!("Bot {token}").into(),
                 }],
                 AuthStrategy::BasicXAccessToken => {
                     let b64 = base64::engine::general_purpose::STANDARD;
@@ -4278,6 +4306,37 @@ mod tests {
             github_app_pinned_repositories(&json!({ "repositories": ["o/a", " o/b "] })),
             PinnedRepos::Pinned(vec!["o/a".into(), "o/b".into()])
         );
+    }
+
+    #[test]
+    fn discord_bot_auth_is_scoped_to_its_exact_host_and_api_path() {
+        let injections = build_app_injection_rules("discord", "discord.com", "bot-token");
+        assert_eq!(injections.len(), 1);
+        assert_eq!(injections[0].0, "/api/*");
+        assert_eq!(
+            injections[0].1,
+            vec![Injection::SetHeader {
+                name: "authorization".to_string(),
+                value: "Bot bot-token".to_string().into(),
+            }]
+        );
+        assert_eq!(
+            provider_for_host_and_path("discord.com", "/api/v10/users/@me"),
+            Some(("discord", "Discord"))
+        );
+        for path in ["/settings", "/channels/123", "/api-other/users/@me"] {
+            assert!(!provider_matches_host_and_path(
+                "discord",
+                "discord.com",
+                path
+            ));
+        }
+        for host in ["www.discord.com", "api.discord.com", "discord.com.evil"] {
+            assert!(
+                build_app_injection_rules("discord", host, "bot-token").is_empty(),
+                "{host}"
+            );
+        }
     }
 
     #[test]

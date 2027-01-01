@@ -3283,6 +3283,141 @@
       ]
     }
   },
+  "discord": {
+    "add_reaction": {
+      "hosts": [
+        "discord.com"
+      ],
+      "paths": [
+        "/api/v10/channels/*/messages/*/reactions/*/@me"
+      ],
+      "methods": [
+        "PUT"
+      ]
+    },
+    "create_thread": {
+      "hosts": [
+        "discord.com"
+      ],
+      "paths": [
+        "/api/v10/channels/*/threads",
+        "/api/v10/channels/*/messages/*/threads"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "delete_message": {
+      "hosts": [
+        "discord.com"
+      ],
+      "paths": [
+        "/api/v10/channels/*/messages/*/"
+      ],
+      "methods": [
+        "DELETE"
+      ]
+    },
+    "edit_message": {
+      "hosts": [
+        "discord.com"
+      ],
+      "paths": [
+        "/api/v10/channels/*/messages/*/"
+      ],
+      "methods": [
+        "PATCH"
+      ]
+    },
+    "get_channel": {
+      "hosts": [
+        "discord.com"
+      ],
+      "paths": [
+        "/api/v10/channels/*/"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "get_current_user": {
+      "hosts": [
+        "discord.com"
+      ],
+      "paths": [
+        "/api/v10/users/@me"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "get_guild": {
+      "hosts": [
+        "discord.com"
+      ],
+      "paths": [
+        "/api/v10/guilds/*/"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "get_message": {
+      "hosts": [
+        "discord.com"
+      ],
+      "paths": [
+        "/api/v10/channels/*/messages/*/"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "list_guild_channels": {
+      "hosts": [
+        "discord.com"
+      ],
+      "paths": [
+        "/api/v10/guilds/*/channels"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "list_guilds": {
+      "hosts": [
+        "discord.com"
+      ],
+      "paths": [
+        "/api/v10/users/@me/guilds"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "list_messages": {
+      "hosts": [
+        "discord.com"
+      ],
+      "paths": [
+        "/api/v10/channels/*/messages"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "send_message": {
+      "hosts": [
+        "discord.com"
+      ],
+      "paths": [
+        "/api/v10/channels/*/messages"
+      ],
+      "methods": [
+        "POST"
+      ]
+    }
+  },
   "docker": {
     "create_repository": {
       "hosts": [
