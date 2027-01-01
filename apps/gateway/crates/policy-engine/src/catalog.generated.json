@@ -511,6 +511,41 @@
       ]
     }
   },
+  "apono": {
+    "list_access_requests": {
+      "hosts": [
+        "api.apono.io"
+      ],
+      "paths": [
+        "/api/user/v4/access-requests"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "list_available_bundles": {
+      "hosts": [
+        "api.apono.io"
+      ],
+      "paths": [
+        "/api/user/v1/available-access/bundles"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "list_available_entitlements": {
+      "hosts": [
+        "api.apono.io"
+      ],
+      "paths": [
+        "/api/user/v1/available-access/entitlements"
+      ],
+      "methods": [
+        "GET"
+      ]
+    }
+  },
   "attio": {
     "create_comment": {
       "hosts": [

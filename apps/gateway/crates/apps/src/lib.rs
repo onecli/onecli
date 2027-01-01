@@ -2772,6 +2772,26 @@ static APP_PROVIDERS: &[AppProvider] = &[
         finalizer: None,
         body_transform: None,
     },
+    // Apono's personal API token is a Bearer credential. `/api/user/` routes
+    // require an end-user token, and only this exact API host and prefix carry it.
+    AppProvider {
+        provider: "apono",
+        display_name: "Apono",
+        host_rules: &[HostRule {
+            pattern: HostPattern::Exact("api.apono.io"),
+            path_prefix: Some("/api/"),
+            strategy: AuthStrategy::Bearer,
+            intercept: false,
+            credential_host_field: None,
+        }],
+        refresh: None,
+        metadata_headers: &[],
+        credential_headers: &[],
+        credential_params: &[],
+        host_rewrite: None,
+        finalizer: None,
+        body_transform: None,
+    },
     // Context.dev (docs.context.dev, Authentication) with one API key as a
     // Bearer: every path of the REST API host and of the reader and search
     // shortcuts (r. and s.context.dev, URL shortcuts), and only the MCP
@@ -7687,6 +7707,46 @@ Some("https://test.salesforce.com/services/oauth2/token")
             "api.fireflies.ai",
             "/mcp"
         ));
+    }
+
+    // ── Apono ───────────────────────────────────────────────────────────
+    #[test]
+    fn apono_bearer_is_scoped_to_its_exact_api_host_and_prefix() {
+        assert!(refresh_config("apono").is_none());
+        assert_eq!(providers_for_host("api.apono.io"), vec!["apono"]);
+        assert_eq!(
+            build_app_injection_rules("apono", "api.apono.io", "apono-token"),
+            vec![(
+                "/api/*".to_string(),
+                vec![Injection::SetHeader {
+                    name: "authorization".to_string(),
+                    value: "Bearer apono-token".to_string().into(),
+                }]
+            )]
+        );
+        for path in [
+            "/api/user/v1/available-access/bundles",
+            "/api/user/v1/available-access/entitlements",
+            "/api/user/v4/access-requests",
+        ] {
+            assert!(
+                provider_matches_host_and_path("apono", "api.apono.io", path),
+                "{path}"
+            );
+        }
+        for path in ["/", "/v1/available-access/bundles", "/api-other/users"] {
+            assert!(
+                !provider_matches_host_and_path("apono", "api.apono.io", path),
+                "{path}"
+            );
+        }
+        for host in ["apono.io", "www.apono.io", "api.apono.io.evil"] {
+            assert!(providers_for_host(host).is_empty(), "{host}");
+            assert!(
+                build_app_injection_rules("apono", host, "apono-token").is_empty(),
+                "{host}"
+            );
+        }
     }
 
     // ── Context.dev ────────────────────────────────────────────────────

@@ -56,6 +56,7 @@ import { hubspot } from "./hubspot";
 import { linear } from "./linear";
 import { attio } from "./attio";
 import { apolloIo } from "./apollo-io";
+import { apono } from "./apono";
 import { posthog } from "./posthog";
 import { clay } from "./clay";
 import { x } from "./x";
@@ -137,6 +138,7 @@ const staticApps: AppDefinition[] = [
   linear,
   attio,
   apolloIo,
+  apono,
   posthog,
   clay,
   x,
