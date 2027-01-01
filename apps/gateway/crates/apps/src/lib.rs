@@ -1422,6 +1422,24 @@ static APP_PROVIDERS: &[AppProvider] = &[
         body_transform: None,
     },
     AppProvider {
+        provider: "clickup",
+        display_name: "ClickUp",
+        host_rules: &[HostRule {
+            pattern: HostPattern::Exact("api.clickup.com"),
+            path_prefix: Some("/api/"),
+            strategy: AuthStrategy::Bearer,
+            intercept: false,
+            credential_host_field: None,
+        }],
+        refresh: None,
+        metadata_headers: &[],
+        credential_headers: &[],
+        credential_params: &[],
+        host_rewrite: None,
+        finalizer: None,
+        body_transform: None,
+    },
+    AppProvider {
         provider: "resend",
         display_name: "Resend",
         host_rules: &[HostRule {
@@ -4917,6 +4935,59 @@ mod tests {
     fn todoist_refresh_uses_form_body_format() {
         let config = refresh_config("todoist").expect("todoist should have refresh config");
         assert!(matches!(config.body_format, TokenBodyFormat::Form));
+    }
+
+    // ── ClickUp ───────────────────────────────────────────────────────
+
+    #[test]
+    fn providers_for_clickup_host() {
+        assert_eq!(providers_for_host("api.clickup.com"), vec!["clickup"]);
+        assert!(providers_for_host("sub.api.clickup.com").is_empty());
+    }
+
+    #[test]
+    fn provider_for_host_clickup() {
+        let result = provider_for_host("api.clickup.com");
+        assert_eq!(result, Some(("clickup", "ClickUp")));
+    }
+
+    #[test]
+    fn clickup_api_uses_bearer() {
+        let injections = build_app_injections("clickup", "api.clickup.com", "test_token_abc");
+        assert_eq!(injections.len(), 1);
+        assert_eq!(
+            injections[0],
+            Injection::SetHeader {
+                name: "authorization".to_string(),
+                value: "Bearer test_token_abc".to_string().into(),
+            }
+        );
+    }
+
+    #[test]
+    fn clickup_injection_rule_is_scoped_to_api_paths() {
+        let rules = build_app_injection_rules("clickup", "api.clickup.com", "test_token_abc");
+        assert_eq!(
+            rules,
+            vec![(
+                "/api/*".to_string(),
+                vec![Injection::SetHeader {
+                    name: "authorization".to_string(),
+                    value: "Bearer test_token_abc".to_string().into(),
+                }]
+            )]
+        );
+        assert_eq!(
+            provider_for_host_and_path("api.clickup.com", "/api/v2/user"),
+            Some(("clickup", "ClickUp"))
+        );
+        for path in ["/v2/user", "/apix/v2/user"] {
+            assert_eq!(provider_for_host_and_path("api.clickup.com", path), None);
+        }
+        assert!(
+            build_app_injection_rules("clickup", "sub.api.clickup.com", "test_token_abc")
+                .is_empty()
+        );
     }
 
     // ── Stripe ────────────────────────────────────────────────────────

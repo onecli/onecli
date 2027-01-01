@@ -54,6 +54,7 @@ import { sentry } from "./sentry";
 import { granola } from "./granola";
 import { hubspot } from "./hubspot";
 import { linear } from "./linear";
+import { clickup } from "./clickup";
 import { attio } from "./attio";
 import { apolloIo } from "./apollo-io";
 import { posthog } from "./posthog";
@@ -135,6 +136,7 @@ const staticApps: AppDefinition[] = [
   hubspot,
   granola,
   linear,
+  clickup,
   attio,
   apolloIo,
   posthog,

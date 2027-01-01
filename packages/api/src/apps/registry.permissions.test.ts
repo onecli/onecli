@@ -31,6 +31,7 @@ const SAYS_NOTHING = [
   // Signed in to, and neither asks for scopes nor names what it expects.
   "notion",
   "supabase",
+  "clickup",
   // Given a key, or account details, and not asked what they may do.
   "affinity",
   "apollo-io",
