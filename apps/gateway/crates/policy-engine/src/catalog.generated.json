@@ -7203,6 +7203,143 @@
       ]
     }
   },
+  "mailtrap": {
+    "delete_sandbox_message": {
+      "hosts": [
+        "mailtrap.io"
+      ],
+      "paths": [
+        "/api/sandboxes/*/messages/*/"
+      ],
+      "methods": [
+        "DELETE"
+      ]
+    },
+    "list_accounts": {
+      "hosts": [
+        "mailtrap.io"
+      ],
+      "paths": [
+        "/api/accounts"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "list_sandbox_messages": {
+      "hosts": [
+        "mailtrap.io"
+      ],
+      "paths": [
+        "/api/sandboxes/*/messages",
+        "/api/accounts/*/inboxes/*/messages"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "read_email_logs": {
+      "hosts": [
+        "mailtrap.io"
+      ],
+      "paths": [
+        "/api/email_logs",
+        "/api/email_logs/*/"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "read_sandbox_attachments": {
+      "hosts": [
+        "mailtrap.io"
+      ],
+      "paths": [
+        "/api/sandboxes/*/messages/*/attachments",
+        "/api/sandboxes/*/messages/*/attachments/*/",
+        "/api/accounts/*/inboxes/*/messages/*/attachments",
+        "/api/accounts/*/inboxes/*/messages/*/attachments/*/"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "read_sandbox_messages": {
+      "hosts": [
+        "mailtrap.io"
+      ],
+      "paths": [
+        "/api/sandboxes/*/messages/*/",
+        "/api/accounts/*/inboxes/*/messages/*/",
+        "/api/sandboxes/*/messages/*/body.txt",
+        "/api/sandboxes/*/messages/*/body.raw",
+        "/api/sandboxes/*/messages/*/body.htmlsource",
+        "/api/sandboxes/*/messages/*/body.html",
+        "/api/sandboxes/*/messages/*/body.eml",
+        "/api/sandboxes/*/messages/*/mail_headers",
+        "/api/sandboxes/*/messages/*/spam_report",
+        "/api/sandboxes/*/messages/*/analyze",
+        "/api/accounts/*/inboxes/*/messages/*/body.txt",
+        "/api/accounts/*/inboxes/*/messages/*/body.raw",
+        "/api/accounts/*/inboxes/*/messages/*/body.htmlsource",
+        "/api/accounts/*/inboxes/*/messages/*/body.html",
+        "/api/accounts/*/inboxes/*/messages/*/body.eml",
+        "/api/accounts/*/inboxes/*/messages/*/mail_headers",
+        "/api/accounts/*/inboxes/*/messages/*/spam_report",
+        "/api/accounts/*/inboxes/*/messages/*/analyze"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "send_bulk_email": {
+      "hosts": [
+        "bulk.api.mailtrap.io"
+      ],
+      "paths": [
+        "/api/send",
+        "/api/batch"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "send_sandbox_email": {
+      "hosts": [
+        "sandbox.api.mailtrap.io"
+      ],
+      "paths": [
+        "/api/send/*/",
+        "/api/batch/*/"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "send_transactional_email": {
+      "hosts": [
+        "send.api.mailtrap.io"
+      ],
+      "paths": [
+        "/api/send",
+        "/api/batch"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "update_sandbox_message": {
+      "hosts": [
+        "mailtrap.io"
+      ],
+      "paths": [
+        "/api/sandboxes/*/messages/*/"
+      ],
+      "methods": [
+        "PATCH"
+      ]
+    }
+  },
   "microsoft-onenote": {
     "create_notebook": {
       "hosts": [
