@@ -3,6 +3,7 @@ import type { AppDefinition } from "./types";
 // and every definition it pulls in — must stay free of Node builtins (OAuth
 // handlers that need them load them lazily via `await import("node:...")`).
 import { confluence } from "./confluence";
+import { discord } from "./discord";
 import { docker } from "./docker";
 import { github } from "./github";
 import { githubApp } from "./github-app";
@@ -108,6 +109,7 @@ const staticApps: AppDefinition[] = [
   notion,
   jira,
   confluence,
+  discord,
   docker,
   youtube,
   vertexAi,

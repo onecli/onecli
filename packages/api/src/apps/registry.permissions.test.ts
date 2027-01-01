@@ -40,6 +40,7 @@ const SAYS_NOTHING = [
   "context-dev",
   "coralogix",
   "datadog",
+  "discord",
   "docker",
   "dripify",
   "fireflies",
