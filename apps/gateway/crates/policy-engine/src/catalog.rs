@@ -814,6 +814,66 @@ mod tests {
         )
     }
 
+    #[test]
+    fn mailtrap_catalog_keeps_sandbox_and_live_sends_separate() {
+        let tools = [
+            "send_sandbox_email",
+            "send_transactional_email",
+            "send_bulk_email",
+        ];
+        for (host, send_path, batch_path, expected_tool) in [
+            (
+                "sandbox.api.mailtrap.io",
+                "/api/send/42",
+                "/api/batch/42",
+                tools[0],
+            ),
+            ("send.api.mailtrap.io", "/api/send", "/api/batch", tools[1]),
+            ("bulk.api.mailtrap.io", "/api/send", "/api/batch", tools[2]),
+        ] {
+            for tool in tools {
+                for path in [send_path, batch_path] {
+                    assert_eq!(
+                        matches("mailtrap", &[tool], host, "POST", path),
+                        tool == expected_tool,
+                        "{tool}: {host}{path}"
+                    );
+                    assert!(!matches("mailtrap", &[tool], host, "GET", path));
+                }
+            }
+        }
+        assert!(!matches(
+            "mailtrap",
+            &tools,
+            "mailtrap.io",
+            "POST",
+            "/api/send"
+        ));
+        assert!(!matches(
+            "mailtrap",
+            &tools,
+            "sandbox.api.mailtrap.io",
+            "POST",
+            "/api/send/42/other",
+        ));
+
+        let read = ["read_sandbox_messages"];
+        assert!(matches(
+            "mailtrap",
+            &read,
+            "mailtrap.io",
+            "GET",
+            "/api/sandboxes/42/messages/7/body.txt",
+        ));
+        assert!(!matches(
+            "mailtrap",
+            &read,
+            "mailtrap.io",
+            "POST",
+            "/api/sandboxes/42/messages/7/forward",
+        ));
+    }
+
     fn matches_with_body(
         provider: &str,
         tools: &[&str],

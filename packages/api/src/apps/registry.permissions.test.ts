@@ -47,6 +47,7 @@ const SAYS_NOTHING = [
   "granola",
   "heyreach",
   "jfrog-artifactory",
+  "mailtrap",
   "mongodb-atlas",
   "postgres",
   "posthog",

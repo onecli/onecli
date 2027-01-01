@@ -29,6 +29,7 @@ import { googleTasks } from "./google-tasks";
 import { mongodbAtlas } from "./mongodb-atlas";
 import { notion } from "./notion";
 import { resend } from "./resend";
+import { mailtrap } from "./mailtrap";
 import { todoist } from "./todoist";
 import { vertexAi } from "./vertex-ai";
 import { youtube } from "./youtube";
@@ -93,6 +94,7 @@ const staticApps: AppDefinition[] = [
   googleChat,
   googleContacts,
   resend,
+  mailtrap,
   googleAdmin,
   googleAnalytics,
   googleClassroom,

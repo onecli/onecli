@@ -1422,6 +1422,27 @@ static APP_PROVIDERS: &[AppProvider] = &[
         body_transform: None,
     },
     AppProvider {
+        provider: "mailtrap",
+        display_name: "Mailtrap",
+        host_rules: &[
+            // The apex also hosts the website. Bearer injection is API-only.
+            HostRule {
+                path_prefix: Some("/api/"),
+                ..bearer_host("mailtrap.io")
+            },
+            bearer_host("sandbox.api.mailtrap.io"),
+            bearer_host("send.api.mailtrap.io"),
+            bearer_host("bulk.api.mailtrap.io"),
+        ],
+        refresh: None,
+        metadata_headers: &[],
+        credential_headers: &[],
+        credential_params: &[],
+        host_rewrite: None,
+        finalizer: None,
+        body_transform: None,
+    },
+    AppProvider {
         provider: "resend",
         display_name: "Resend",
         host_rules: &[HostRule {
@@ -5005,6 +5026,48 @@ mod tests {
                 value: "Bearer vca_test123".to_string().into(),
             }
         );
+    }
+
+    #[test]
+    fn mailtrap_uses_bearer_on_its_four_api_hosts() {
+        for (host, api_path, rule_pattern) in [
+            ("mailtrap.io", "/api/accounts", "/api/*"),
+            ("sandbox.api.mailtrap.io", "/api/send/42", "*"),
+            ("send.api.mailtrap.io", "/api/send", "*"),
+            ("bulk.api.mailtrap.io", "/api/batch", "*"),
+        ] {
+            assert_eq!(
+                provider_for_host_and_path(host, api_path),
+                Some(("mailtrap", "Mailtrap"))
+            );
+            assert_eq!(
+                build_app_injection_rules("mailtrap", host, "test-token"),
+                vec![(
+                    rule_pattern.to_string(),
+                    vec![Injection::SetHeader {
+                        name: "authorization".to_string(),
+                        value: "Bearer test-token".to_string().into(),
+                    }],
+                )],
+            );
+        }
+        assert!(!provider_matches_host_and_path(
+            "mailtrap",
+            "mailtrap.io",
+            "/settings"
+        ));
+        assert!(!provider_matches_host_and_path(
+            "mailtrap",
+            "mailtrap.io",
+            "/api-other"
+        ));
+        for host in [
+            "www.mailtrap.io",
+            "sandbox.smtp.mailtrap.io",
+            "send.api.mailtrap.io.example",
+        ] {
+            assert!(build_app_injection_rules("mailtrap", host, "test-token").is_empty());
+        }
     }
 
     // ── Resend ────────────────────────────────────────────────────────
