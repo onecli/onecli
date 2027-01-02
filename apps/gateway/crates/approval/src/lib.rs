@@ -688,6 +688,18 @@ fn cleanup_expired(store: &InMemoryApprovalStore, now: u64) {
         .drop_expired(now);
 }
 
+/// Drop the notification channels nobody is subscribed to, so the map does
+/// not grow with every workspace and organization that was ever polled.
+///
+/// A channel with a subscriber stays, whatever is pending: dropping its
+/// sender closes the receiver, which a waiting poll reads as a new approval,
+/// so the poll would answer early with nothing.
+fn prune_idle_notifiers(store: &InMemoryApprovalStore) {
+    store
+        .new_notify
+        .retain(|_, sender| sender.receiver_count() > 0);
+}
+
 /// Background task that cleans up expired approvals every 30 seconds.
 /// Dropping decision senders unblocks held requests as expired, not declined.
 /// In-memory only — the Redis backend expires keys via their TTLs.
@@ -700,14 +712,7 @@ fn start_cleanup_task(store: Arc<InMemoryApprovalStore>) {
             cleanup_expired(&store, now);
             store.passes.retain(|_, pass| !pass.expired(now));
 
-            // Prune notification channels for workspaces with no pending approvals.
-            // Prevents unbounded growth of the new_notify map over time.
-            store.new_notify.retain(|workspace_id, _| {
-                store
-                    .pending
-                    .iter()
-                    .any(|e| e.workspace_id == *workspace_id)
-            });
+            prune_idle_notifiers(&store);
         }
     });
 }
@@ -1355,6 +1360,45 @@ mod tests {
         let store = new_store().await;
         let new_approval = store.subscribe_new(TEST_ORG, "acc-1").await;
         assert!(!new_approval.wait(Duration::from_millis(100)).await);
+    }
+
+    /// The cleanup runs every 30 seconds, and a poll waits up to 30: it must
+    /// not wake the polls that wait, for a workspace or for an organization.
+    /// Pinned on the prune step itself, without a timer.
+    #[tokio::test]
+    async fn cleanup_leaves_a_waiting_subscription_alone() {
+        let store = InMemoryApprovalStore::new();
+        let new_approval = store.subscribe_new(TEST_ORG, "acc-1").await;
+        let new_for_org = store.subscribe_new_for_org(TEST_ORG).await;
+        let still_heard = store.subscribe_new(TEST_ORG, "acc-1").await;
+
+        prune_idle_notifiers(&store);
+
+        assert!(!new_approval.wait(Duration::ZERO).await);
+        assert!(!new_for_org.wait(Duration::ZERO).await);
+        // An approval stored after the cleanup still reaches a subscription
+        // opened before it.
+        store.store(&make_approval("a1", "acc-1")).await.unwrap();
+        assert!(still_heard.wait(Duration::ZERO).await);
+    }
+
+    /// What bounds the map: a channel nobody is subscribed to goes, whether
+    /// or not its workspace has approvals pending.
+    #[tokio::test]
+    async fn cleanup_drops_the_channels_nobody_waits_on() {
+        let store = InMemoryApprovalStore::new();
+        drop(store.subscribe_new(TEST_ORG, "acc-1").await);
+        drop(store.subscribe_new_for_org(TEST_ORG).await);
+        store.store(&make_approval("a1", "acc-1")).await.unwrap();
+        let waiting = store.subscribe_new(TEST_ORG, "acc-2").await;
+
+        prune_idle_notifiers(&store);
+
+        assert_eq!(store.new_notify.len(), 1);
+        assert!(store.new_notify.contains_key(&format!("{TEST_ORG}:acc-2")));
+        drop(waiting);
+        prune_idle_notifiers(&store);
+        assert!(store.new_notify.is_empty());
     }
 
     #[tokio::test]
