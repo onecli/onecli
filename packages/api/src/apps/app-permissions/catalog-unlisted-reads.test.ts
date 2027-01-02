@@ -263,6 +263,9 @@ const HELD = new Set([
   // Query-protocol services run any Action, deletes included, as a GET.
   "aws",
   "aws-role",
+  // App Store Connect exposes provisioning/certificate/team endpoints whose
+  // GET responses have not been audited for secret masking.
+  "app-store-connect",
   // Its read wildcard (`read_all`, GET on /v1/* and /v2/*) already covers
   // every Stripe GET, so the catch-all only decides a request the catalog
   // never claimed. Holding it keeps that a deliberate choice for an API
