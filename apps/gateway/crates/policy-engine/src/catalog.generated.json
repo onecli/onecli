@@ -511,6 +511,162 @@
       ]
     }
   },
+  "app-store-connect": {
+    "create_app_store_version": {
+      "hosts": [
+        "api.appstoreconnect.apple.com"
+      ],
+      "paths": [
+        "/v1/appStoreVersions"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "create_beta_tester": {
+      "hosts": [
+        "api.appstoreconnect.apple.com"
+      ],
+      "paths": [
+        "/v1/betaTesters"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "delete_beta_tester": {
+      "hosts": [
+        "api.appstoreconnect.apple.com"
+      ],
+      "paths": [
+        "/v1/betaTesters/*/"
+      ],
+      "methods": [
+        "DELETE"
+      ]
+    },
+    "get_app": {
+      "hosts": [
+        "api.appstoreconnect.apple.com"
+      ],
+      "paths": [
+        "/v1/apps/*/"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "get_app_store_version": {
+      "hosts": [
+        "api.appstoreconnect.apple.com"
+      ],
+      "paths": [
+        "/v1/appStoreVersions/*/"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "get_build": {
+      "hosts": [
+        "api.appstoreconnect.apple.com"
+      ],
+      "paths": [
+        "/v1/builds/*/"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "list_app_store_versions": {
+      "hosts": [
+        "api.appstoreconnect.apple.com"
+      ],
+      "paths": [
+        "/v1/apps/*/appStoreVersions"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "list_apps": {
+      "hosts": [
+        "api.appstoreconnect.apple.com"
+      ],
+      "paths": [
+        "/v1/apps"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "list_beta_groups": {
+      "hosts": [
+        "api.appstoreconnect.apple.com"
+      ],
+      "paths": [
+        "/v1/betaGroups"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "list_beta_testers": {
+      "hosts": [
+        "api.appstoreconnect.apple.com"
+      ],
+      "paths": [
+        "/v1/betaTesters"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "list_builds": {
+      "hosts": [
+        "api.appstoreconnect.apple.com"
+      ],
+      "paths": [
+        "/v1/builds"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "submit_app_store_version": {
+      "hosts": [
+        "api.appstoreconnect.apple.com"
+      ],
+      "paths": [
+        "/v1/appStoreVersionSubmissions"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "update_app_store_version": {
+      "hosts": [
+        "api.appstoreconnect.apple.com"
+      ],
+      "paths": [
+        "/v1/appStoreVersions/*/"
+      ],
+      "methods": [
+        "PATCH"
+      ]
+    },
+    "update_beta_group": {
+      "hosts": [
+        "api.appstoreconnect.apple.com"
+      ],
+      "paths": [
+        "/v1/betaGroups/*/"
+      ],
+      "methods": [
+        "PATCH"
+      ]
+    }
+  },
   "attio": {
     "create_comment": {
       "hosts": [

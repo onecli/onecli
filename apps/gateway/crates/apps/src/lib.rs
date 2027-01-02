@@ -2851,6 +2851,24 @@ static APP_PROVIDERS: &[AppProvider] = &[
         body_transform: None,
     },
     AppProvider {
+        provider: "app-store-connect",
+        display_name: "App Store Connect",
+        host_rules: &[HostRule {
+            pattern: HostPattern::Exact("api.appstoreconnect.apple.com"),
+            path_prefix: None,
+            strategy: AuthStrategy::Bearer,
+            intercept: false,
+            credential_host_field: None,
+        }],
+        refresh: None,
+        metadata_headers: &[],
+        credential_headers: &[],
+        credential_params: &[],
+        host_rewrite: None,
+        finalizer: None,
+        body_transform: None,
+    },
+    AppProvider {
         provider: "zendesk",
         display_name: "Zendesk",
         // Every account answers on its own `<subdomain>.zendesk.com`, so the
@@ -4124,6 +4142,78 @@ fn github_mint_refusal_is_permanent(status: reqwest::StatusCode, message: &str) 
     }
 }
 
+/// Apple accepts ES256 JWTs up to 20 minutes (`exp - iat <= 1200`).
+/// Signing for 18 minutes while returning a 15-minute `expires_at` gives a
+/// 3-minute proactive refresh buffer because `connect.rs` refreshes only when
+/// `exp < now`.
+const ES256_JWT_IAT_SKEW_SECS: i64 = 30;
+const ES256_JWT_EXP_SECS: i64 = 1080;
+const ES256_JWT_REFRESH_TTL_SECS: i64 = 900;
+
+/// Mint an ES256 JWT from a PKCS#8 P-256 PEM private key (e.g. Apple `.p8`).
+///
+/// Rejects SEC1 EC keys (`BEGIN EC PRIVATE KEY`) and malformed/non-EC keys
+/// with [`CredentialRevoked`] so the connection asks the user to reconnect
+/// instead of retrying forever.
+pub fn mint_es256_jwt(
+    private_key_pem: &str,
+    issuer_id: &str,
+    key_id: &str,
+    audience: &str,
+) -> anyhow::Result<(String, i64)> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock before UNIX epoch")
+        .as_secs() as i64;
+    mint_es256_jwt_at(private_key_pem, issuer_id, key_id, audience, now)
+}
+
+fn mint_es256_jwt_at(
+    private_key_pem: &str,
+    issuer_id: &str,
+    key_id: &str,
+    audience: &str,
+    now: i64,
+) -> anyhow::Result<(String, i64)> {
+    let trimmed = private_key_pem.trim();
+    if trimmed.contains("BEGIN EC PRIVATE KEY") {
+        return Err(anyhow::Error::new(CredentialRevoked {
+            detail: "SEC1 EC private keys are not supported; supply a PKCS#8 .p8 key (BEGIN PRIVATE KEY)".to_string(),
+        }));
+    }
+    let key = jsonwebtoken::EncodingKey::from_ec_pem(trimmed.as_bytes()).map_err(|_| {
+        anyhow::Error::new(CredentialRevoked {
+            detail: "invalid ES256 PKCS#8 private key".to_string(),
+        })
+    })?;
+
+    #[derive(serde::Serialize)]
+    struct Claims<'a> {
+        iss: &'a str,
+        iat: i64,
+        exp: i64,
+        aud: &'a str,
+    }
+
+    let claims = Claims {
+        iss: issuer_id,
+        iat: now - ES256_JWT_IAT_SKEW_SECS,
+        exp: now + ES256_JWT_EXP_SECS,
+        aud: audience,
+    };
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
+    header.kid = Some(key_id.to_string());
+    header.typ = Some("JWT".to_string());
+
+    let jwt = jsonwebtoken::encode(&header, &claims, &key).map_err(|_| {
+        anyhow::Error::new(CredentialRevoked {
+            detail: "ES256 JWT signing failed".to_string(),
+        })
+    })?;
+
+    Ok((jwt, now + ES256_JWT_REFRESH_TTL_SECS))
+}
+
 /// Attempt to refresh credentials for a known credential type.
 /// Returns `None` if the type is not recognized (falls through to standard OAuth refresh).
 /// A refusal the user must fix carries [`CredentialRevoked`].
@@ -4133,6 +4223,30 @@ pub async fn try_refresh_credentials(
     _access_limit: Option<&serde_json::Value>,
 ) -> Option<anyhow::Result<(String, i64)>> {
     match cred_type {
+        "es256_jwt" => {
+            let pk = creds
+                .get("private_key")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty());
+            let iss = creds
+                .get("issuer_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty());
+            let kid = creds
+                .get("key_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty());
+            let aud = creds
+                .get("aud")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty());
+            let (Some(pk), Some(iss), Some(kid), Some(aud)) = (pk, iss, kid, aud) else {
+                return Some(Err(anyhow::anyhow!(
+                    "es256_jwt credentials incomplete, cannot refresh"
+                )));
+            };
+            Some(mint_es256_jwt(pk, iss, kid, aud))
+        }
         "github_app" => {
             let pk = creds.get("private_key").and_then(|v| v.as_str());
             let aid = creds.get("app_id").and_then(|v| v.as_str());
@@ -8664,5 +8778,150 @@ Some("https://test.salesforce.com/services/oauth2/token")
             .await
             .expect_err("refused");
         assert!(!is_revoked(&err), "{err}");
+    }
+
+    // ── App Store Connect / ES256 JWT ─────────────────────────────────
+
+    // Synthetic test-only P-256 keypair generated for this unit test.
+    const TEST_ES256_PKCS8_PEM: &str = "\
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgtYugwJkWvd+uLxO9
+vZaRRDWsUkDuYJX0ij1Y6y3eMkmhRANCAAQ0IxBxGexeEa8RNh63GoM5fO8acgr2
+P4Ksqdm4deM+X98J1Q5+fGvFmdot14vMaPqcn/C5j3njjrByRwyOLBvL
+-----END PRIVATE KEY-----";
+
+    const TEST_ES256_SEC1_PEM: &str = "\
+-----BEGIN EC PRIVATE KEY-----
+MHcCAQEEILWLoMCZFr3fri8Tvb2WkUQ1rFJA7mCV9Io9WOst3jJJoAoGCCqGSM49
+AwEHoUQDQgAENCMQcRnsXhGvETYetxqDOXzvGnIK9j+CrKnZuHXjPl/fCdUOfnxr
+xZnaLdeLzGj6nJ/wuY95446wckcMjiwbyw==
+-----END EC PRIVATE KEY-----";
+
+    const TEST_ES256_SPKI_PEM: &str = "\
+-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAENCMQcRnsXhGvETYetxqDOXzvGnIK
+9j+CrKnZuHXjPl/fCdUOfnxrxZnaLdeLzGj6nJ/wuY95446wckcMjiwbyw==
+-----END PUBLIC KEY-----";
+
+    #[test]
+    fn app_store_connect_provider_uses_exact_host_and_bearer() {
+        assert_eq!(
+            providers_for_host("api.appstoreconnect.apple.com"),
+            vec!["app-store-connect"]
+        );
+        assert_eq!(
+            provider_for_host("api.appstoreconnect.apple.com"),
+            Some(("app-store-connect", "App Store Connect"))
+        );
+        assert!(refresh_config("app-store-connect").is_none());
+        assert_eq!(
+            build_app_injections(
+                "app-store-connect",
+                "api.appstoreconnect.apple.com",
+                "jwt-tok"
+            ),
+            vec![Injection::SetHeader {
+                name: "authorization".to_string(),
+                value: "Bearer jwt-tok".to_string().into(),
+            }]
+        );
+        for host in [
+            "appstoreconnect.apple.com",
+            "api.appstoreconnect.apple.com.evil",
+            "sub.api.appstoreconnect.apple.com",
+        ] {
+            assert!(providers_for_host(host).is_empty(), "{host}");
+        }
+    }
+
+    #[test]
+    fn mint_es256_jwt_signs_valid_token_with_proactive_refresh_buffer() {
+        let now = 1_767_225_600_i64;
+        let (jwt, expires_at) = mint_es256_jwt_at(
+            TEST_ES256_PKCS8_PEM,
+            "69a6de70-0000-47e3-e053-5b8c7c11a4d1",
+            "KEY1234567",
+            "appstoreconnect-v1",
+            now,
+        )
+        .expect("minted");
+
+        assert_eq!(expires_at, now + 900);
+
+        let header = jsonwebtoken::decode_header(&jwt).expect("header");
+        assert_eq!(header.alg, jsonwebtoken::Algorithm::ES256);
+        assert_eq!(header.kid.as_deref(), Some("KEY1234567"));
+        assert_eq!(header.typ.as_deref(), Some("JWT"));
+
+        let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::ES256);
+        validation.validate_exp = false;
+        validation.set_audience(&["appstoreconnect-v1"]);
+        validation.set_required_spec_claims(&["iss", "exp", "aud"]);
+
+        let decoded = jsonwebtoken::decode::<serde_json::Value>(
+            &jwt,
+            &jsonwebtoken::DecodingKey::from_ec_pem(TEST_ES256_SPKI_PEM.as_bytes())
+                .expect("public key"),
+            &validation,
+        )
+        .expect("valid signature");
+
+        assert_eq!(
+            decoded.claims["iss"].as_str(),
+            Some("69a6de70-0000-47e3-e053-5b8c7c11a4d1")
+        );
+        assert_eq!(decoded.claims["aud"].as_str(), Some("appstoreconnect-v1"));
+        assert_eq!(decoded.claims["iat"].as_i64(), Some(now - 30));
+        assert_eq!(decoded.claims["exp"].as_i64(), Some(now + 1080));
+        assert_eq!(decoded.claims["exp"].as_i64().unwrap() - expires_at, 180);
+    }
+
+    #[test]
+    fn mint_es256_jwt_rejects_sec1_and_invalid_pems_as_revoked() {
+        let sec1_err = mint_es256_jwt(TEST_ES256_SEC1_PEM, "iss", "kid", "appstoreconnect-v1")
+            .expect_err("SEC1 must fail");
+        assert!(is_revoked(&sec1_err), "{sec1_err}");
+        assert!(sec1_err.to_string().contains("SEC1"), "{sec1_err}");
+
+        let bad_err = mint_es256_jwt("not-a-valid-pem", "iss", "kid", "appstoreconnect-v1")
+            .expect_err("invalid PEM must fail");
+        assert!(is_revoked(&bad_err), "{bad_err}");
+        assert!(
+            !bad_err.to_string().contains("not-a-valid-pem"),
+            "{bad_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn try_refresh_credentials_handles_es256_jwt() {
+        let creds = serde_json::json!({
+            "type": "es256_jwt",
+            "issuer_id": "69a6de70-0000-47e3-e053-5b8c7c11a4d1",
+            "key_id": "KEY1234567",
+            "aud": "appstoreconnect-v1",
+            "private_key": TEST_ES256_PKCS8_PEM,
+        });
+        let (jwt, expires_at) = try_refresh_credentials("es256_jwt", &creds, None)
+            .await
+            .expect("recognized cred_type")
+            .expect("refreshed");
+        assert!(jwt.split('.').count() == 3);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        assert!((now + 895..=now + 905).contains(&expires_at));
+
+        let missing = serde_json::json!({
+            "type": "es256_jwt",
+            "issuer_id": "iss",
+            "key_id": "",
+            "aud": "appstoreconnect-v1",
+            "private_key": TEST_ES256_PKCS8_PEM,
+        });
+        assert!(try_refresh_credentials("es256_jwt", &missing, None)
+            .await
+            .expect("recognized cred_type")
+            .is_err());
     }
 }
