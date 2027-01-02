@@ -138,6 +138,8 @@ fn config(token_url: &'static str) -> &'static apps::RefreshConfig {
         client_auth: apps::ClientCredentialMethod::Body,
         max_lifetime_secs: None,
         stale_token_error_codes: &[],
+        user_agent: None,
+        disable_redirects: false,
     }))
 }
 

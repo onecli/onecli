@@ -92,6 +92,7 @@ import { webflowPermissions } from "./webflow";
 import { tavilyPermissions } from "./tavily";
 import { zendeskPermissions } from "./zendesk";
 import { contextDevPermissions } from "./context-dev";
+import { basecampPermissions } from "./basecamp";
 
 const permissionRegistry = new Map<string, AppPermissionDefinition>();
 
@@ -186,3 +187,4 @@ register(webflowPermissions);
 register(tavilyPermissions);
 register(zendeskPermissions);
 register(contextDevPermissions);
+register(basecampPermissions);
