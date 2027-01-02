@@ -3729,7 +3729,14 @@ impl PolicyEngineExt for PolicyEngine {
         // Inject credential-driven headers (e.g., DD-API-KEY from credentials.apiKey)
         if let Some(ref creds) = creds {
             for ch in apps::credential_headers(&conn.provider) {
-                if let Some(value) = creds.get(ch.credential_field).and_then(|v| v.as_str()) {
+                let value = creds
+                    .get(ch.credential_field)
+                    .and_then(|v| v.as_str())
+                    .filter(|value| !value.trim().is_empty())
+                    .or_else(|| {
+                        apps::credential_header_default(&conn.provider, ch.credential_field)
+                    });
+                if let Some(value) = value {
                     for rule in &mut rules {
                         rule.injections.push(Injection::SetHeader {
                             name: ch.header_name.to_string(),

@@ -198,6 +198,11 @@ pub struct RefreshConfig {
     /// that opts in must carry its whole credential in one `Authorization:
     /// Bearer` header (`proxy::stale_token` resends with only that replaced).
     pub stale_token_error_codes: &'static [&'static str],
+    /// `User-Agent` sent on the refresh request. `None` leaves the header unset.
+    pub user_agent: Option<&'static str>,
+    /// Refuse redirects on the token POST. A bounce would send the refresh
+    /// token and client secret to whatever host answered.
+    pub disable_redirects: bool,
 }
 
 impl RefreshConfig {
@@ -325,6 +330,8 @@ static ATLASSIAN_REFRESH: RefreshConfig = RefreshConfig {
     client_auth: ClientCredentialMethod::Body,
     max_lifetime_secs: None,
     stale_token_error_codes: &[],
+    user_agent: None,
+    disable_redirects: false,
 };
 
 /// Refresh config for Todoist OAuth API.
@@ -340,6 +347,30 @@ static TODOIST_REFRESH: RefreshConfig = RefreshConfig {
     client_auth: ClientCredentialMethod::Body,
     max_lifetime_secs: None,
     stale_token_error_codes: &[],
+    user_agent: None,
+    disable_redirects: false,
+};
+
+/// User-Agent 37signals requires. A request without one is a 400.
+const BASECAMP_USER_AGENT: &str = "OneCLI (https://onecli.sh)";
+
+/// Refresh config for Basecamp (37signals Launchpad).
+/// The live token doc requires `grant_type=refresh_token`, not the legacy
+/// `type=refresh`. Redirects stay off so the refresh token is not forwarded.
+static BASECAMP_REFRESH: RefreshConfig = RefreshConfig {
+    endpoint: TokenEndpoint::Fixed {
+        url: "https://launchpad.37signals.com/authorization/token",
+        alternates: &[],
+    },
+    requested_lifetimes: None,
+    client_id_env: "BASECAMP_CLIENT_ID",
+    client_secret_env: "BASECAMP_CLIENT_SECRET",
+    body_format: TokenBodyFormat::Form,
+    client_auth: ClientCredentialMethod::Body,
+    max_lifetime_secs: None,
+    stale_token_error_codes: &[],
+    user_agent: Some(BASECAMP_USER_AGENT),
+    disable_redirects: true,
 };
 
 /// Shared refresh config for all Google OAuth APIs.
@@ -355,6 +386,8 @@ static GOOGLE_REFRESH: RefreshConfig = RefreshConfig {
     client_auth: ClientCredentialMethod::Body,
     max_lifetime_secs: None,
     stale_token_error_codes: &[],
+    user_agent: None,
+    disable_redirects: false,
 };
 
 /// Refresh config for GitHub user tokens that expire after eight hours: a
@@ -373,6 +406,8 @@ static GITHUB_REFRESH: RefreshConfig = RefreshConfig {
     client_auth: ClientCredentialMethod::Body,
     max_lifetime_secs: None,
     stale_token_error_codes: &[],
+    user_agent: None,
+    disable_redirects: false,
 };
 
 /// Refresh config for Supabase Management API OAuth (uses Basic auth).
@@ -388,6 +423,8 @@ static SUPABASE_REFRESH: RefreshConfig = RefreshConfig {
     client_auth: ClientCredentialMethod::BasicAuth,
     max_lifetime_secs: None,
     stale_token_error_codes: &[],
+    user_agent: None,
+    disable_redirects: false,
 };
 
 /// Refresh config for GitLab OAuth API.
@@ -403,6 +440,8 @@ static GITLAB_REFRESH: RefreshConfig = RefreshConfig {
     client_auth: ClientCredentialMethod::Body,
     max_lifetime_secs: None,
     stale_token_error_codes: &[],
+    user_agent: None,
+    disable_redirects: false,
 };
 
 /// Refresh config for Bitbucket Cloud OAuth (Basic client auth, form body).
@@ -420,6 +459,8 @@ static BITBUCKET_REFRESH: RefreshConfig = RefreshConfig {
     client_auth: ClientCredentialMethod::BasicAuth,
     max_lifetime_secs: None,
     stale_token_error_codes: &[],
+    user_agent: None,
+    disable_redirects: false,
 };
 
 /// Refresh config for Notion OAuth API (uses Basic auth + token rotation).
@@ -435,6 +476,8 @@ static NOTION_REFRESH: RefreshConfig = RefreshConfig {
     client_auth: ClientCredentialMethod::BasicAuth,
     max_lifetime_secs: None,
     stale_token_error_codes: &[],
+    user_agent: None,
+    disable_redirects: false,
 };
 
 /// Refresh config for Dropbox OAuth API.
@@ -450,6 +493,8 @@ static DROPBOX_REFRESH: RefreshConfig = RefreshConfig {
     client_auth: ClientCredentialMethod::Body,
     max_lifetime_secs: None,
     stale_token_error_codes: &[],
+    user_agent: None,
+    disable_redirects: false,
 };
 
 /// Refresh config for LinkedIn OAuth API.
@@ -465,6 +510,8 @@ static LINKEDIN_REFRESH: RefreshConfig = RefreshConfig {
     client_auth: ClientCredentialMethod::Body,
     max_lifetime_secs: None,
     stale_token_error_codes: &[],
+    user_agent: None,
+    disable_redirects: false,
 };
 
 /// Refresh config for Sentry OAuth API.
@@ -480,6 +527,8 @@ static SENTRY_REFRESH: RefreshConfig = RefreshConfig {
     client_auth: ClientCredentialMethod::Body,
     max_lifetime_secs: None,
     stale_token_error_codes: &[],
+    user_agent: None,
+    disable_redirects: false,
 };
 
 /// Refresh config for Zoom OAuth API (uses Basic auth for client credentials).
@@ -495,6 +544,8 @@ static ZOOM_REFRESH: RefreshConfig = RefreshConfig {
     client_auth: ClientCredentialMethod::BasicAuth,
     max_lifetime_secs: None,
     stale_token_error_codes: &[],
+    user_agent: None,
+    disable_redirects: false,
 };
 
 /// Shared refresh config for all Microsoft 365 OAuth APIs (Outlook Mail, Calendar, Word, OneNote).
@@ -510,6 +561,8 @@ static MICROSOFT_REFRESH: RefreshConfig = RefreshConfig {
     client_auth: ClientCredentialMethod::Body,
     max_lifetime_secs: None,
     stale_token_error_codes: &[],
+    user_agent: None,
+    disable_redirects: false,
 };
 
 /// Refresh config for Linear OAuth API.
@@ -525,6 +578,8 @@ static LINEAR_REFRESH: RefreshConfig = RefreshConfig {
     client_auth: ClientCredentialMethod::Body,
     max_lifetime_secs: None,
     stale_token_error_codes: &[],
+    user_agent: None,
+    disable_redirects: false,
 };
 
 /// Refresh config for Fathom AI OAuth API.
@@ -540,6 +595,8 @@ static FATHOM_REFRESH: RefreshConfig = RefreshConfig {
     client_auth: ClientCredentialMethod::Body,
     max_lifetime_secs: None,
     stale_token_error_codes: &[],
+    user_agent: None,
+    disable_redirects: false,
 };
 
 /// Refresh config for X (Twitter) OAuth API (uses Basic auth for client credentials).
@@ -555,6 +612,8 @@ static X_REFRESH: RefreshConfig = RefreshConfig {
     client_auth: ClientCredentialMethod::BasicAuth,
     max_lifetime_secs: None,
     stale_token_error_codes: &[],
+    user_agent: None,
+    disable_redirects: false,
 };
 
 /// Refresh config for HubSpot OAuth API.
@@ -570,6 +629,8 @@ static HUBSPOT_REFRESH: RefreshConfig = RefreshConfig {
     client_auth: ClientCredentialMethod::Body,
     max_lifetime_secs: None,
     stale_token_error_codes: &[],
+    user_agent: None,
+    disable_redirects: false,
 };
 
 /// Refresh config for Zoho CRM OAuth (BYO clients only — the env vars match
@@ -586,6 +647,8 @@ static ZOHO_CRM_REFRESH: RefreshConfig = RefreshConfig {
     client_auth: ClientCredentialMethod::Body,
     max_lifetime_secs: None,
     stale_token_error_codes: &[],
+    user_agent: None,
+    disable_redirects: false,
 };
 
 /// Zendesk: every account issues and refreshes tokens on its own host, so
@@ -610,6 +673,8 @@ static ZENDESK_REFRESH: RefreshConfig = RefreshConfig {
     client_auth: ClientCredentialMethod::Body,
     max_lifetime_secs: None,
     stale_token_error_codes: &[],
+    user_agent: None,
+    disable_redirects: false,
 };
 
 /// Refresh config for Salesforce (BYO External Client App only — there are no
@@ -636,6 +701,8 @@ static SALESFORCE_REFRESH: RefreshConfig = RefreshConfig {
     // one. The same codes can mean a refusal no refresh fixes (a session
     // policy); `proxy::stale_token` stops recovering when one recurs.
     stale_token_error_codes: &["INVALID_SESSION_ID", "INVALID_AUTH_HEADER"],
+    user_agent: None,
+    disable_redirects: false,
 };
 
 /// Maps a Datadog site code to its regional hostname, preserving the full
@@ -1416,6 +1483,27 @@ static APP_PROVIDERS: &[AppProvider] = &[
         refresh: Some(&TODOIST_REFRESH),
         metadata_headers: &[],
         credential_headers: &[],
+        credential_params: &[],
+        host_rewrite: None,
+        finalizer: None,
+        body_transform: None,
+    },
+    AppProvider {
+        provider: "basecamp",
+        display_name: "Basecamp",
+        host_rules: &[HostRule {
+            pattern: HostPattern::Exact("3.basecampapi.com"),
+            path_prefix: None,
+            strategy: AuthStrategy::Bearer,
+            intercept: false,
+            credential_host_field: None,
+        }],
+        refresh: Some(&BASECAMP_REFRESH),
+        metadata_headers: &[],
+        credential_headers: &[CredentialHeader {
+            credential_field: "user_agent",
+            header_name: "user-agent",
+        }],
         credential_params: &[],
         host_rewrite: None,
         finalizer: None,
@@ -3437,6 +3525,16 @@ pub fn credential_headers(provider: &str) -> &'static [CredentialHeader] {
         .unwrap_or(&[])
 }
 
+/// A safe default for credential-driven headers when older connections lack
+/// a value that the upstream requires.
+#[must_use]
+pub fn credential_header_default(provider: &str, credential_field: &str) -> Option<&'static str> {
+    match (provider, credential_field) {
+        ("basecamp", "user_agent") => Some(BASECAMP_USER_AGENT),
+        _ => None,
+    }
+}
+
 /// Get credential-to-query-param mappings for a provider.
 #[must_use]
 pub fn credential_params(provider: &str) -> &'static [CredentialParam] {
@@ -3660,7 +3758,8 @@ async fn token_endpoint_body(resp: reqwest::Response) -> serde_json::Value {
 ///
 /// Bounded by [`REFRESH_REQUEST_TIMEOUT`]: callers hold a cross-instance lock
 /// for the duration, so a provider that never answers must not hold it forever.
-/// Tenant endpoints never follow redirects. Providers with requested lifetimes
+/// Tenant endpoints, and any config with `disable_redirects`, never follow
+/// redirects. Providers with requested lifetimes
 /// require a successful response, nonempty access and rotated refresh tokens,
 /// and a positive integer expiry (defaulting to, and capped at, the requested
 /// access lifetime). An optional token type must be Bearer. Tokens may not
@@ -3688,7 +3787,7 @@ pub async fn refresh_access_token(
     };
 
     let mut client = reqwest::Client::builder();
-    if matches!(config.endpoint, TokenEndpoint::Tenant(_)) {
+    if matches!(config.endpoint, TokenEndpoint::Tenant(_)) || config.disable_redirects {
         client = client.redirect(reqwest::redirect::Policy::none());
     }
     let mut req = client
@@ -3697,6 +3796,9 @@ pub async fn refresh_access_token(
         // RFC 6749 answers in JSON anyway. GitHub answers in a form unless asked.
         .header("accept", "application/json")
         .timeout(REFRESH_REQUEST_TIMEOUT);
+    if let Some(user_agent) = config.user_agent {
+        req = req.header("user-agent", user_agent);
+    }
 
     if matches!(config.client_auth, ClientCredentialMethod::BasicAuth) {
         let b64 = base64::engine::general_purpose::STANDARD;
@@ -3738,6 +3840,7 @@ pub async fn refresh_access_token(
     let resp = req.send().await.map_err(|error| {
         if matches!(config.endpoint, TokenEndpoint::Tenant(_))
             || config.requested_lifetimes.is_some()
+            || config.disable_redirects
         {
             anyhow::anyhow!("refresh request failed")
         } else {
@@ -3747,6 +3850,15 @@ pub async fn refresh_access_token(
 
     let status = resp.status();
     let body = token_endpoint_body(resp).await;
+
+    if config.requested_lifetimes.is_none() && !status.is_success() {
+        return Err(token_endpoint_error(
+            "token refresh",
+            TokenClient::App,
+            status,
+            &body,
+        ));
+    }
 
     // Expiring, rotating providers must not turn malformed or error replies
     // into a successful credential update. Never echo their response secrets.
@@ -4917,6 +5029,190 @@ mod tests {
     fn todoist_refresh_uses_form_body_format() {
         let config = refresh_config("todoist").expect("todoist should have refresh config");
         assert!(matches!(config.body_format, TokenBodyFormat::Form));
+    }
+
+    // ── Basecamp ──────────────────────────────────────────────────────
+
+    #[test]
+    fn providers_for_basecamp_host() {
+        assert_eq!(providers_for_host("3.basecampapi.com"), vec!["basecamp"]);
+    }
+
+    #[test]
+    fn provider_for_host_basecamp() {
+        let result = provider_for_host("3.basecampapi.com");
+        assert_eq!(result, Some(("basecamp", "Basecamp")));
+    }
+
+    #[test]
+    fn basecamp_does_not_match_the_marketing_hosts() {
+        assert!(providers_for_host("basecamp.com").is_empty());
+        assert!(providers_for_host("3.basecamp.com").is_empty());
+        assert!(providers_for_host("launchpad.37signals.com").is_empty());
+    }
+
+    #[test]
+    fn basecamp_api_uses_bearer() {
+        let injections = build_app_injections("basecamp", "3.basecampapi.com", "test_token_abc");
+        assert_eq!(injections.len(), 1);
+        assert_eq!(
+            injections[0],
+            Injection::SetHeader {
+                name: "authorization".to_string(),
+                value: "Bearer test_token_abc".to_string().into(),
+            }
+        );
+    }
+
+    #[test]
+    fn basecamp_sends_the_stored_user_agent() {
+        let headers = credential_headers("basecamp");
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0].credential_field, "user_agent");
+        assert_eq!(headers[0].header_name, "user-agent");
+        assert_eq!(
+            credential_header_default("basecamp", "user_agent"),
+            Some(BASECAMP_USER_AGENT)
+        );
+        assert_eq!(credential_header_default("basecamp", "client_id"), None);
+    }
+
+    #[test]
+    fn basecamp_refresh_uses_grant_type_and_refuses_redirects() {
+        let config = refresh_config("basecamp").expect("basecamp should have refresh config");
+        assert!(matches!(config.body_format, TokenBodyFormat::Form));
+        assert!(matches!(config.client_auth, ClientCredentialMethod::Body));
+        assert_eq!(
+            config
+                .endpoint_for_connection(&serde_json::json!({}))
+                .as_deref(),
+            Some("https://launchpad.37signals.com/authorization/token")
+        );
+        assert_eq!(config.user_agent, Some(BASECAMP_USER_AGENT));
+        assert!(config.disable_redirects);
+        assert!(config.requested_lifetimes.is_none());
+    }
+
+    #[tokio::test]
+    async fn basecamp_refresh_sends_user_agent_and_rejects_redirects() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let redirect_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind redirect listener");
+        let redirect_addr = redirect_listener.local_addr().expect("redirect addr");
+        let redirect_hit = tokio::spawn(async move {
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(250),
+                redirect_listener.accept(),
+            )
+            .await
+            {
+                Ok(Ok((mut socket, _))) => {
+                    let body = r#"{"access_token":"redirected","expires_in":3600}"#;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    socket
+                        .write_all(response.as_bytes())
+                        .await
+                        .expect("write redirect response");
+                    true
+                }
+                _ => false,
+            }
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind token listener");
+        let addr = listener.local_addr().expect("token addr");
+        let token_server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept token request");
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 4096];
+            loop {
+                let read = socket.read(&mut buffer).await.expect("read token request");
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+                if String::from_utf8_lossy(&request).contains("\r\n\r\n") {
+                    break;
+                }
+            }
+            let request_head = String::from_utf8_lossy(&request)
+                .split("\r\n\r\n")
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let body = r#"{"access_token":"accepted","expires_in":3600}"#;
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nlocation: http://{redirect_addr}/token\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket
+                .write_all(response.as_bytes())
+                .await
+                .expect("write redirect");
+            request_head
+        });
+
+        let token_url: &'static str = Box::leak(format!("http://{addr}/token").into_boxed_str());
+        let config = RefreshConfig {
+            endpoint: TokenEndpoint::Fixed {
+                url: token_url,
+                alternates: &[],
+            },
+            ..BASECAMP_REFRESH
+        };
+        let result = refresh_access_token(
+            &config,
+            "old-refresh-token",
+            Some("client"),
+            Some("secret"),
+            &serde_json::json!({}),
+        )
+        .await;
+
+        let request_head = token_server.await.expect("token server");
+        assert!(request_head.contains("post /token http/1.1"));
+        assert!(request_head.contains("user-agent: onecli (https://onecli.sh)"));
+        assert!(!redirect_hit.await.expect("redirect listener"));
+        assert!(
+            result.is_err(),
+            "a 302 response must not yield an access token"
+        );
+    }
+
+    #[tokio::test]
+    async fn basecamp_refresh_classifies_invalid_grant_as_credential_revoked() {
+        let (url, _) = stub_endpoint(
+            400,
+            r#"{"error":"invalid_grant","access_token":"must-not-be-accepted"}"#,
+        )
+        .await;
+        let config = RefreshConfig {
+            endpoint: TokenEndpoint::Fixed {
+                url: Box::leak(url.into_boxed_str()),
+                alternates: &[],
+            },
+            ..BASECAMP_REFRESH
+        };
+
+        let error = refresh_access_token(
+            &config,
+            "old-refresh-token",
+            Some("client"),
+            Some("secret"),
+            &serde_json::json!({}),
+        )
+        .await
+        .expect_err("HTTP 400 must not yield an access token");
+
+        assert!(is_revoked(&error));
+        assert!(!format!("{error:#}").contains("must-not-be-accepted"));
     }
 
     // ── Stripe ────────────────────────────────────────────────────────
@@ -8169,6 +8465,8 @@ Some("https://test.salesforce.com/services/oauth2/token")
             client_auth: ClientCredentialMethod::Body,
             max_lifetime_secs: None,
             stale_token_error_codes: &[],
+            user_agent: None,
+            disable_redirects: false,
         };
 
         let started = tokio::time::Instant::now();

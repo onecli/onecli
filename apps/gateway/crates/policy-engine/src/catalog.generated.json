@@ -1355,6 +1355,162 @@
       ]
     }
   },
+  "basecamp": {
+    "complete_todo": {
+      "hosts": [
+        "3.basecampapi.com"
+      ],
+      "paths": [
+        "/*/buckets/*/todos/*/completion.json"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "create_comment": {
+      "hosts": [
+        "3.basecampapi.com"
+      ],
+      "paths": [
+        "/*/buckets/*/recordings/*/comments.json"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "create_todo": {
+      "hosts": [
+        "3.basecampapi.com"
+      ],
+      "paths": [
+        "/*/buckets/*/todolists/*/todos.json"
+      ],
+      "methods": [
+        "POST"
+      ]
+    },
+    "get_events": {
+      "hosts": [
+        "3.basecampapi.com"
+      ],
+      "paths": [
+        "/*/buckets/*/recordings/*/events.json"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "get_project": {
+      "hosts": [
+        "3.basecampapi.com"
+      ],
+      "paths": [
+        "/*/projects/*.json"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "get_todo": {
+      "hosts": [
+        "3.basecampapi.com"
+      ],
+      "paths": [
+        "/*/buckets/*/todos/*.json"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "list_messages": {
+      "hosts": [
+        "3.basecampapi.com"
+      ],
+      "paths": [
+        "/*/buckets/*/message_boards/*/messages.json"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "list_projects": {
+      "hosts": [
+        "3.basecampapi.com"
+      ],
+      "paths": [
+        "/*/projects.json"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "list_recordings": {
+      "hosts": [
+        "3.basecampapi.com"
+      ],
+      "paths": [
+        "/*/projects/recordings.json"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "list_todolists": {
+      "hosts": [
+        "3.basecampapi.com"
+      ],
+      "paths": [
+        "/*/buckets/*/todosets/*/todolists.json"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "list_todos": {
+      "hosts": [
+        "3.basecampapi.com"
+      ],
+      "paths": [
+        "/*/buckets/*/todolists/*/todos.json"
+      ],
+      "methods": [
+        "GET"
+      ]
+    },
+    "trash_recording": {
+      "hosts": [
+        "3.basecampapi.com"
+      ],
+      "paths": [
+        "/*/buckets/*/recordings/*/status/trashed.json"
+      ],
+      "methods": [
+        "PUT"
+      ]
+    },
+    "uncomplete_todo": {
+      "hosts": [
+        "3.basecampapi.com"
+      ],
+      "paths": [
+        "/*/buckets/*/todos/*/completion.json"
+      ],
+      "methods": [
+        "DELETE"
+      ]
+    },
+    "update_todo": {
+      "hosts": [
+        "3.basecampapi.com"
+      ],
+      "paths": [
+        "/*/buckets/*/todos/*.json"
+      ],
+      "methods": [
+        "PUT"
+      ]
+    }
+  },
   "bitbucket": {
     "approve_pull_request": {
       "hosts": [

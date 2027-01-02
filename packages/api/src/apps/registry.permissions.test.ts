@@ -35,6 +35,8 @@ const SAYS_NOTHING = [
   "affinity",
   "apollo-io",
   "aws-role",
+  // Launchpad issues one token for the account and takes no scopes.
+  "basecamp",
   "circleback",
   "clay",
   "context-dev",
